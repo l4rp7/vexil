@@ -1,0 +1,31 @@
+name: Vexil CI (v0.8)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run zero-warning Rust workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+      - name: Build release LTO binaries
+        run: cargo build --release
+      - name: Run live Vexil v0.5–v0.7 E2E tests
+        run: |
+          ./target/release/vexil test examples/std_demo.vxl
+          ./target/release/vexil test examples/v05_strings_stdlib.vxl
+          ./target/release/vexil test examples/v06_fs_json.vxl
+          ./target/release/vexil test examples/v06_stdlib_showcase.vxl
+          ./target/release/vexil test examples/v07_concurrency.vxl
+          ./target/release/vexil test examples/v07_net_json.vxl
+          ./target/release/vexil test examples/v07_selfhost_lexer.vxl
+          ./target/release/vexil test examples/v08_selfhost_parser.vxl
+      - name: Run 30-Case AI Self-Repair Oracle Eval
+        run: python3 benchmarks/oracle_eval.py

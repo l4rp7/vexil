@@ -1,0 +1,61 @@
+mod v07_net_json;
+
+import "../std/json.vxl";
+import "../std/http.vxl";
+
+fn fetch_version(url: str) @[net] -> Result[str, str] {
+	let body = http_ok_get(url)?;
+	if not json_validate(body) {
+		return Err("invalid json");
+	}
+	let ver = json_get_str(body, "version");
+	if is_some(ver) {
+		return Ok(unwrap_or(ver, ""));
+	}
+	return Err("missing version");
+}
+
+fn main() @[io, net] -> int {
+	let url = "http://mock.vexil.local/status";
+	let payload = json_build_obj2(json_kv_str("version", "0.7.0"), json_kv_int("crates", 13));
+	let _ok = http_mock_register(url, payload);
+	let body = unwrap_or(http_get(url), "{}");
+	print(unwrap_or(json_get_int(body, "crates"), 0));
+	return 0;
+}
+
+test "v07_mock_http_get_and_json_parse" {
+	let url = "http://mock.vexil.local/api/v07";
+	let payload = json_build_obj2(json_kv_str("lang", "vexil"), json_kv_int("crates", 13));
+	assert(http_mock_register(url, payload) == 1);
+	let res = http_ok_get(url);
+	assert(is_ok(res));
+	let body = unwrap_or(res, "");
+	assert(http_status(body) == 200);
+	assert(json_validate(body));
+	assert(json_has_key(body, "lang"));
+	assert(str_eq(unwrap_or(json_get_str(body, "lang"), ""), "vexil"));
+	assert(unwrap_or(json_get_int(body, "crates"), 0) == 13);
+}
+
+test "v07_mock_http_post_and_array_len" {
+	let url = "http://mock.vexil.local/api/submit";
+	assert(http_mock_register(url, "[10, 20, 30, 40]") == 1);
+	let res = http_ok_post(url, "{\"action\":\"ping\"}");
+	assert(is_ok(res));
+	let body = unwrap_or(res, "");
+	assert(json_validate(body));
+	assert(json_array_len(body) == 4);
+}
+
+test "v07_mock_http_error_and_invalid_json" {
+	let err_url = "http://mock.vexil.local/api/fail";
+	assert(http_mock_register(err_url, "__ERR__:service unavailable") == 1);
+	let r1 = http_get(err_url);
+	assert(is_err(r1));
+	let bad_url = "http://mock.vexil.local/api/bad_json";
+	assert(http_mock_register(bad_url, "{broken") == 1);
+	let r2 = fetch_version(bad_url);
+	assert(is_err(r2));
+	assert(not json_validate("{broken"));
+}

@@ -1,0 +1,103 @@
+{
+  "Vexil Pure Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:x: int}) -> ${3:int} {",
+      "\t${0:return x;}",
+      "}"
+    ],
+    "description": "Define a pure Vexil function"
+  },
+  "Vexil Effectful IO Function": {
+    "prefix": "fn-io",
+    "body": [
+      "fn ${1:main}() @[${2:io}] -> ${3:void} {",
+      "\t${0:print(\"hello vexil\");}",
+      "}"
+    ],
+    "description": "Define a Vexil function with explicit effect annotation"
+  },
+  "Vexil Enum and Match": {
+    "prefix": "enum-match",
+    "body": [
+      "enum ${1:Status} {",
+      "\t${2:Ready},",
+      "\t${3:Busy}(${4:int}),",
+      "\t${5:Failed}(${6:str})",
+      "}",
+      "",
+      "fn ${7:describe}(s: ${1:Status}) -> str {",
+      "\tmatch s {",
+      "\t\t${1:Status}::${2:Ready} => \"ready\",",
+      "\t\t${1:Status}::${3:Busy}(code) => \"busy\",",
+      "\t\t${1:Status}::${5:Failed}(msg) => msg",
+      "\t}",
+      "}"
+    ],
+    "description": "Define a Vexil enum and exhaustive match expression"
+  },
+  "Vexil Result Propagation (?)": {
+    "prefix": "result-try",
+    "body": [
+      "fn ${1:process}(${2:a: int}, ${3:b: int}) -> Result[${4:int}, ${5:str}] {",
+      "\tlet ${6:val} = ${7:step}(${2:a}, ${3:b})?;",
+      "\treturn Ok(${0:${6:val}});",
+      "}"
+    ],
+    "description": "Define a Result-returning function using the ? propagation operator"
+  },
+  "Vexil Dual-Theme Spatial UI": {
+    "prefix": "ui-dual-theme",
+    "body": [
+      "tokens {",
+      "\tpad_page: 16px",
+      "\tgap_md: 16px",
+      "\tradius_md: 12px",
+      "}",
+      "",
+      "tokens light {",
+      "\tbg_page: #F8FAFC",
+      "\tbg_card: #FFFFFF",
+      "\tbg_accent: #1D4ED8",
+      "\tfg_primary: #0F172A",
+      "\tfg_on_accent: #FFFFFF",
+      "}",
+      "",
+      "tokens dark {",
+      "\tbg_page: #0B0F19",
+      "\tbg_card: #151B2B",
+      "\tbg_accent: #2563EB",
+      "\tfg_primary: #F8FAFC",
+      "\tfg_on_accent: #FFFFFF",
+      "}",
+      "",
+      "ui ${1:AppView} {",
+      "\tcol(bg: \\$bg_page, fg: \\$fg_primary, pad: \\$pad_page, gap: \\$gap_md, w: 100%, layer: base) {",
+      "\t\trow(bg: \\$bg_card, fg: \\$fg_primary, pad: \\$pad_page, radius: \\$radius_md, w: 100%) {",
+      "\t\t\ttxt(label: \"${2:Hello Vexil}\", fg: \\$fg_primary)",
+      "\t\t\tbtn(label: \"${3:Action}\", bg: \\$bg_accent, fg: \\$fg_on_accent, w: 120px, h: 48px)",
+      "\t\t}",
+      "\t}",
+      "}"
+    ],
+    "description": "Scaffold a WCAG AA dual-theme light/dark Spatial UI component"
+  },
+  "Vexil Test Block": {
+    "prefix": "test",
+    "body": [
+      "test \"${1:test_name}\" {",
+      "\t${0:assert(true);}",
+      "}"
+    ],
+    "description": "Create an inline Vexil test block"
+  },
+  "Vexil Contract Function": {
+    "prefix": "contract",
+    "body": [
+      "fn ${1:checked_fn}(${2:x: int}) -> ${3:int} pre(${4:x >= 0}) post(${5:result >= 0}) {",
+      "\t${0:return x;}",
+      "}"
+    ],
+    "description": "Define a Vexil function with pre/post formal verification contracts"
+  }
+}

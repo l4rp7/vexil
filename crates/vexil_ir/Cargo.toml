@@ -1,0 +1,8 @@
+[package]
+name = "vexil_ir"
+version = "0.1.0"
+edition = "2021"
+description = "Vexil SSA IR & Bit-Exact 1.58-bit Ternary JEPA-IR + Fixed-Point GBDT Compiler Decision Policy"
+
+[dependencies]
+vexil_ast = { path = "../vexil_ast" }

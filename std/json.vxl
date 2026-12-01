@@ -1,0 +1,230 @@
+mod std_json;
+
+fn json_is_ws(ch: str) -> bool {
+	return str_eq(ch, " ") or str_eq(ch, "\n") or str_eq(ch, "\r") or str_eq(ch, "\t");
+}
+
+fn json_skip_ws(s: str, pos: int) -> int {
+	let n = str_len(s);
+	mut i = pos;
+	while i < n {
+		if json_is_ws(str_slice(s, i, i + 1)) {
+			i = i + 1;
+		} else {
+			return i;
+		}
+	}
+	return i;
+}
+
+fn json_digit_val(ch: str) -> int {
+	if str_eq(ch, "0") { return 0; }
+	if str_eq(ch, "1") { return 1; }
+	if str_eq(ch, "2") { return 2; }
+	if str_eq(ch, "3") { return 3; }
+	if str_eq(ch, "4") { return 4; }
+	if str_eq(ch, "5") { return 5; }
+	if str_eq(ch, "6") { return 6; }
+	if str_eq(ch, "7") { return 7; }
+	if str_eq(ch, "8") { return 8; }
+	if str_eq(ch, "9") { return 9; }
+	return -1;
+}
+
+fn json_scan_string(s: str, pos: int) -> int {
+	let n = str_len(s);
+	if pos >= n or not str_eq(str_slice(s, pos, pos + 1), "\"") {
+		return -1;
+	}
+	mut i = pos + 1;
+	while i < n {
+		let ch = str_slice(s, i, i + 1);
+		if str_eq(ch, "\"") {
+			return i + 1;
+		}
+		if str_eq(ch, "\\") {
+			if i + 1 >= n { return -1; }
+			i = i + 2;
+		} else {
+			i = i + 1;
+		}
+	}
+	return -1;
+}
+
+fn json_scan_number(s: str, pos: int) -> int {
+	let n = str_len(s);
+	mut i = pos;
+	if i < n and str_eq(str_slice(s, i, i + 1), "-") {
+		i = i + 1;
+	}
+	if i >= n or json_digit_val(str_slice(s, i, i + 1)) < 0 {
+		return -1;
+	}
+	while i < n and json_digit_val(str_slice(s, i, i + 1)) >= 0 {
+		i = i + 1;
+	}
+	return i;
+}
+
+fn json_scan_value(s: str, pos: int) -> int {
+	let n = str_len(s);
+	let i = json_skip_ws(s, pos);
+	if i >= n { return -1; }
+	let ch = str_slice(s, i, i + 1);
+	if str_eq(ch, "\"") { return json_scan_string(s, i); }
+	if str_eq(ch, "{") { return json_scan_object(s, i); }
+	if str_eq(ch, "[") { return json_scan_array(s, i); }
+	if i + 4 <= n and str_eq(str_slice(s, i, i + 4), "true") { return i + 4; }
+	if i + 5 <= n and str_eq(str_slice(s, i, i + 5), "false") { return i + 5; }
+	if i + 4 <= n and str_eq(str_slice(s, i, i + 4), "null") { return i + 4; }
+	return json_scan_number(s, i);
+}
+
+fn json_scan_object(s: str, pos: int) -> int {
+	let n = str_len(s);
+	mut i = json_skip_ws(s, pos + 1);
+	if i >= n { return -1; }
+	if str_eq(str_slice(s, i, i + 1), "}") { return i + 1; }
+	while i < n {
+		i = json_skip_ws(s, i);
+		let key_end = json_scan_string(s, i);
+		if key_end < 0 { return -1; }
+		i = json_skip_ws(s, key_end);
+		if i >= n or not str_eq(str_slice(s, i, i + 1), ":") { return -1; }
+		let val_end = json_scan_value(s, i + 1);
+		if val_end < 0 { return -1; }
+		i = json_skip_ws(s, val_end);
+		if i >= n { return -1; }
+		let sep = str_slice(s, i, i + 1);
+		if str_eq(sep, "}") { return i + 1; }
+		if str_eq(sep, ",") {
+			i = i + 1;
+		} else {
+			return -1;
+		}
+	}
+	return -1;
+}
+
+fn json_scan_array(s: str, pos: int) -> int {
+	let n = str_len(s);
+	mut i = json_skip_ws(s, pos + 1);
+	if i >= n { return -1; }
+	if str_eq(str_slice(s, i, i + 1), "]") { return i + 1; }
+	while i < n {
+		let val_end = json_scan_value(s, i);
+		if val_end < 0 { return -1; }
+		i = json_skip_ws(s, val_end);
+		if i >= n { return -1; }
+		let sep = str_slice(s, i, i + 1);
+		if str_eq(sep, "]") { return i + 1; }
+		if str_eq(sep, ",") {
+			i = i + 1;
+		} else {
+			return -1;
+		}
+	}
+	return -1;
+}
+
+fn json_validate(s: str) -> bool {
+	let end = json_scan_value(s, 0);
+	if end < 0 { return false; }
+	return json_skip_ws(s, end) == str_len(s);
+}
+
+fn json_find_key_val_pos(s: str, target_key: str) -> int {
+	let n = str_len(s);
+	mut i = json_skip_ws(s, 0);
+	if i >= n or not str_eq(str_slice(s, i, i + 1), "{") { return -1; }
+	i = json_skip_ws(s, i + 1);
+	if i < n and str_eq(str_slice(s, i, i + 1), "}") { return -1; }
+	while i < n {
+		i = json_skip_ws(s, i);
+		let key_end = json_scan_string(s, i);
+		if key_end < 0 { return -1; }
+		let k = str_slice(s, i + 1, key_end - 1);
+		i = json_skip_ws(s, key_end);
+		if i >= n or not str_eq(str_slice(s, i, i + 1), ":") { return -1; }
+		let val_start = json_skip_ws(s, i + 1);
+		if str_eq(k, target_key) {
+			return val_start;
+		}
+		let val_end = json_scan_value(s, val_start);
+		if val_end < 0 { return -1; }
+		i = json_skip_ws(s, val_end);
+		if i >= n { return -1; }
+		let sep = str_slice(s, i, i + 1);
+		if str_eq(sep, ",") {
+			i = i + 1;
+		} else {
+			return -1;
+		}
+	}
+	return -1;
+}
+
+fn json_has_key(s: str, key: str) -> bool {
+	return json_find_key_val_pos(s, key) >= 0;
+}
+
+fn json_get_str(s: str, key: str) -> Option[str] {
+	let pos = json_find_key_val_pos(s, key);
+	if pos < 0 { return None; }
+	let end = json_scan_string(s, pos);
+	if end < 0 { return None; }
+	return Some(str_slice(s, pos + 1, end - 1));
+}
+
+fn json_get_int(s: str, key: str) -> Option[int] {
+	let pos = json_find_key_val_pos(s, key);
+	if pos < 0 { return None; }
+	let end = json_scan_number(s, pos);
+	if end < 0 { return None; }
+	mut i = pos;
+	mut neg = false;
+	if str_eq(str_slice(s, i, i + 1), "-") {
+		neg = true;
+		i = i + 1;
+	}
+	mut acc = 0;
+	while i < end {
+		let d = json_digit_val(str_slice(s, i, i + 1));
+		if d < 0 { return None; }
+		acc = acc * 10 + d;
+		i = i + 1;
+	}
+	if neg { return Some(-acc); }
+	return Some(acc);
+}
+
+fn json_array_len(s: str) -> int {
+	let n = str_len(s);
+	mut i = json_skip_ws(s, 0);
+	if i >= n or not str_eq(str_slice(s, i, i + 1), "[") { return -1; }
+	i = json_skip_ws(s, i + 1);
+	if i >= n { return -1; }
+	if str_eq(str_slice(s, i, i + 1), "]") { return 0; }
+	mut count = 0;
+	while i < n {
+		let val_end = json_scan_value(s, i);
+		if val_end < 0 { return -1; }
+		count = count + 1;
+		i = json_skip_ws(s, val_end);
+		if i >= n { return -1; }
+		let sep = str_slice(s, i, i + 1);
+		if str_eq(sep, "]") { return count; }
+		if str_eq(sep, ",") {
+			i = i + 1;
+		} else {
+			return -1;
+		}
+	}
+	return -1;
+}
+
+fn json_build_obj2(kv1: str, kv2: str) -> str {
+	let inner = str_concat(kv1, str_concat(",", kv2));
+	return str_concat("{", str_concat(inner, "}"));
+}

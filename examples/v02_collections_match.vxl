@@ -1,0 +1,63 @@
+mod v02_collections_match;
+
+enum Color {
+	Red,
+	Green,
+	Blue,
+}
+
+fn color_weight(c: Color) -> int {
+	match c {
+		Color::Red => {
+			return 10;
+		}
+		Color::Green => {
+			return 20;
+		}
+		Color::Blue => {
+			return 30;
+		}
+	}
+	return 0;
+}
+
+fn sum_list(xs: List[int]) -> int {
+	mut total = 0;
+	for i in 0..len(xs) {
+		total = total + xs[i];
+	}
+	return total;
+}
+
+fn palette_score(colors: List[Color]) -> int {
+	mut score = 0;
+	for i in 0..len(colors) {
+		score = score + color_weight(colors[i]);
+	}
+	return score;
+}
+
+fn main() @[io] -> void {
+	let nums: List[int] = [1, 2, 3, 4, 5];
+	let palette: List[Color] = [Color::Red, Color::Green, Color::Blue, Color::Red];
+	print(len(nums));
+	print(sum_list(nums));
+	print(palette_score(palette));
+}
+
+test "list_indexing_and_for_range" {
+	let nums = [10, 20, 30, 40];
+	assert(len(nums) == 4);
+	assert(nums[0] == 10);
+	assert(nums[3] == 40);
+	assert(sum_list(nums) == 100);
+}
+
+test "enum_and_exhaustive_match" {
+	assert(color_weight(Color::Red) == 10);
+	assert(color_weight(Color::Green) == 20);
+	assert(color_weight(Color::Blue) == 30);
+	let palette: List[Color] = [Color::Red, Color::Green, Color::Blue];
+	assert(len(palette) == 3);
+	assert(palette_score(palette) == 60);
+}

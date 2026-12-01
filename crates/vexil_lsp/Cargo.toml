@@ -1,0 +1,19 @@
+[package]
+name = "vexil_lsp"
+version = "0.4.0"
+edition = "2021"
+description = "vexild — Vexil's AI-First Language Server Protocol (LSP 3.17) daemon"
+
+[lib]
+name = "vexil_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vexild"
+path = "src/main.rs"
+
+[dependencies]
+vexil_lexer = { path = "../vexil_lexer" }
+vexil_ast = { path = "../vexil_ast" }
+vexil_parser = { path = "../vexil_parser" }
+vexil_typeck = { path = "../vexil_typeck" }

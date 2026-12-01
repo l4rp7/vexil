@@ -1,0 +1,99 @@
+{
+  "name": "vexil-lang",
+  "displayName": "Vexil Language",
+  "description": "Zero-dependency language support, TextMate grammar, snippets, and vexild LSP integration for Vexil (.vxl).",
+  "version": "0.5.0",
+  "publisher": "vexil-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "keywords": [
+    "vexil",
+    "vxl",
+    "lsp",
+    "vexild",
+    "ai-native",
+    "spatial-ui"
+  ],
+  "activationEvents": [
+    "onLanguage:vexil",
+    "onCommand:vexil.checkOracleJson",
+    "onCommand:vexil.uiRenderDiff",
+    "onCommand:vexil.restartServer"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "vexil",
+        "aliases": [
+          "Vexil",
+          "vexil"
+        ],
+        "extensions": [
+          ".vxl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vexil",
+        "scopeName": "source.vexil",
+        "path": "./syntaxes/vexil.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "vexil",
+        "path": "./snippets/vexil.code-snippets"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vexil.checkOracleJson",
+        "title": "Vexil: Check Oracle JSON"
+      },
+      {
+        "command": "vexil.uiRenderDiff",
+        "title": "Vexil: UI Render Diff"
+      },
+      {
+        "command": "vexil.restartServer",
+        "title": "Vexil: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Vexil",
+      "properties": {
+        "vexil.serverPath": {
+          "type": "string",
+          "default": "vexild",
+          "description": "Path to the vexild Language Server Protocol executable."
+        },
+        "vexil.cliPath": {
+          "type": "string",
+          "default": "vexil",
+          "description": "Path to the vexil CLI executable used for UI render diff and fallback oracle checks."
+        },
+        "vexil.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Trace JSON-RPC communication between VS Code and vexild."
+        }
+      }
+    }
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,40 @@
+// Vexil Spatial UI Example: Checkout Card
+// Zero-cascade atomic CSS, WCAG 2.2 AA verified, 44px+ touch targets, 3-viewport clean.
+
+tokens {
+  bg_page: #0B0F19
+  bg_card: #151B2B
+  bg_input: #0F172A
+  bg_accent: #2563EB
+  bg_toast: #1E293B
+  fg_primary: #F8FAFC
+  fg_muted: #94A3B8
+  fg_on_accent: #FFFFFF
+  gap_sm: 8px
+  gap_md: 16px
+  pad_page: 16px
+  pad_card: 20px
+}
+
+ui CheckoutCard {
+  col(bg: $bg_page, fg: $fg_primary, pad: $pad_page, gap: $gap_md, w: 100%, layer: base) {
+    box(bg: $bg_card, fg: $fg_primary, pad: $pad_card, w: 100%, layer: raised) {
+      col(gap: $gap_md, w: 100%) {
+        txt(label: "Vexil Pro Checkout", fg: $fg_primary)
+        txt(label: "Zero-cascade spatial UI bundle", fg: $fg_muted)
+        row(gap: $gap_sm, w: 100%) {
+          input(label: "Promo code", state: promo_code, bg: $bg_input, fg: $fg_primary, w: 62%, h: 48px)
+          btn(label: "Apply", state: apply_promo, bg: $bg_accent, fg: $fg_on_accent, w: 34%, h: 48px)
+        }
+        grid(gap: $gap_sm, w: 100%) {
+          txt(label: "Plan: Pro Monthly", fg: $fg_muted)
+          txt(label: "Total: $29.00", fg: $fg_primary)
+          btn(label: "Pay Now", state: submit_order, bg: $bg_accent, fg: $fg_on_accent, w: 100%, h: 48px)
+        }
+      }
+    }
+    stack(bg: $bg_toast, fg: $fg_primary, pad: $gap_sm, w: 100%, layer: toast) {
+      txt(label: "256-bit encrypted checkout", fg: $fg_primary)
+    }
+  }
+}

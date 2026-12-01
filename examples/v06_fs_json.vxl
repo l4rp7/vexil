@@ -1,0 +1,52 @@
+mod v06_fs_json;
+
+fn build_record_json(name: str, version: int, note: str) -> str {
+	let f1 = json_kv_str("name", name);
+	let f2 = json_kv_int("version", version);
+	let f3 = json_kv_str("note", note);
+	let body = str_concat(f1, str_concat(",", str_concat(f2, str_concat(",", f3))));
+	return str_concat("{", str_concat(body, "}"));
+}
+
+fn write_and_verify(path: str, payload: str) @[fs] -> Result[str, str] {
+	let written = fs_write(path, payload)?;
+	assert(written == str_len(payload));
+	assert(fs_exists(path));
+	let loaded = fs_read(path)?;
+	return Ok(loaded);
+}
+
+fn main() @[io, fs] -> void {
+	let path = "/tmp/vexil_v06_fs_json_demo.json";
+	let payload = build_record_json("Vexil", 6, "effect-checked fs + pure json");
+	let res = write_and_verify(path, payload);
+	if is_ok(res) {
+		let loaded = unwrap_or(res, "");
+		print(str_len(loaded));
+	} else {
+		print(-1);
+	}
+}
+
+test "v06_pure_json_builders" {
+	assert(str_eq(json_escape("plain"), "plain"));
+	assert(str_eq(json_escape("a\"b\\c"), "a\\\"b\\\\c"));
+	assert(str_eq(json_kv_str("lang", "Vexil"), "\"lang\":\"Vexil\""));
+	assert(str_eq(json_kv_int("version", 6), "\"version\":6"));
+	let rec = build_record_json("Vexil", 6, "ok");
+	assert(str_eq(rec, "{\"name\":\"Vexil\",\"version\":6,\"note\":\"ok\"}"));
+}
+
+test "v06_fs_roundtrip_and_missing_file" {
+	let path = "/tmp/vexil_v06_fs_json_test.json";
+	let payload = build_record_json("Vexil", 6, "hello \"world\"");
+	let res = write_and_verify(path, payload);
+	assert(is_ok(res));
+	let loaded = unwrap_or(res, "");
+	assert(str_eq(loaded, payload));
+
+	let missing = "/tmp/vexil_v06_definitely_missing_99999.json";
+	assert(not fs_exists(missing));
+	let err_res = fs_read(missing);
+	assert(is_err(err_res));
+}

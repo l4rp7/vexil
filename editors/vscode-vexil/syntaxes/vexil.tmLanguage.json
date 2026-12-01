@@ -1,0 +1,245 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vexil",
+  "scopeName": "source.vexil",
+  "fileTypes": [
+    "vxl"
+  ],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#effects" },
+    { "include": "#hex-colors" },
+    { "include": "#ui-token-refs" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#booleans" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#function-calls" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.vexil",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.vexil",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "captures": {
+            "0": { "name": "punctuation.definition.comment.vexil" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.vexil",
+          "begin": "\"",
+          "end": "\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.vexil" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.vexil" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.vexil",
+              "match": "\\\\(?:[\\\\\"'nrt0]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
+            }
+          ]
+        }
+      ]
+    },
+    "effects": {
+      "name": "meta.annotation.effect.vexil",
+      "begin": "@\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.annotation.begin.vexil" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.annotation.end.vexil" }
+      },
+      "patterns": [
+        {
+          "name": "entity.name.tag.effect.vexil",
+          "match": "\\b(?:io|net|fs|dom|rand|clock)\\b"
+        },
+        {
+          "name": "variable.parameter.effect.vexil",
+          "match": "\\b[a-z_][a-zA-Z0-9_]*\\b"
+        },
+        {
+          "name": "punctuation.separator.comma.vexil",
+          "match": ","
+        }
+      ]
+    },
+    "hex-colors": {
+      "name": "constant.other.color.rgb-value.vexil",
+      "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\\b"
+    },
+    "ui-token-refs": {
+      "name": "variable.other.token.vexil",
+      "match": "\\$[a-zA-Z_][a-zA-Z0-9_]*"
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.vexil" },
+            "2": { "name": "entity.name.function.vexil" }
+          }
+        },
+        {
+          "match": "\\b(type|enum|ui)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.vexil" },
+            "2": { "name": "entity.name.type.vexil" }
+          }
+        },
+        {
+          "match": "\\b(mod|import|use)\\s+([a-zA-Z_][a-zA-Z0-9_.:/]*)",
+          "captures": {
+            "1": { "name": "keyword.control.import.vexil" },
+            "2": { "name": "entity.name.namespace.vexil" }
+          }
+        },
+        {
+          "match": "\\b(tokens)(?:\\s+(light|dark))?\\b",
+          "captures": {
+            "1": { "name": "keyword.other.tokens.vexil" },
+            "2": { "name": "constant.language.theme.vexil" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vexil",
+          "match": "\\b(?:if|else|match|for|in|while|return|guard|fail|import|use|mod)\\b"
+        },
+        {
+          "name": "keyword.declaration.vexil",
+          "match": "\\b(?:fn|let|mut|own|ref|type|enum|test|tokens|ui|new)\\b"
+        },
+        {
+          "name": "keyword.other.contract.vexil",
+          "match": "\\b(?:req|ens|pre|post)\\b"
+        },
+        {
+          "name": "keyword.other.theme.vexil",
+          "match": "\\b(?:light|dark)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.vexil",
+          "match": "\\b(?:and|or|not)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.vexil",
+          "match": "\\b(?:int|uint|float|bool|str|void)\\b"
+        },
+        {
+          "name": "support.type.generic.vexil",
+          "match": "\\b(?:List|Map|Option|Result)\\b"
+        },
+        {
+          "name": "entity.name.type.vexil",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.class.variant.vexil",
+          "match": "\\b(?:Some|None|Ok|Err)\\b"
+        },
+        {
+          "name": "support.function.builtin.vexil",
+          "match": "\\b(?:print|println|eprint|assert|panic|len|push|pop|is_some|is_none|is_ok|is_err|unwrap_or|map_new|map_set|map_get|map_has|map_remove|map_keys|map_values|str_len|str_concat|str_slice|str_contains|str_split|str_trim|str_replace|str_starts_with|str_ends_with|parse_int|parse_float|to_str|fs_read|fs_write|fs_exists|http_get|http_post|rand_int|rand_float|clock_now|env_get|json_parse|json_stringify)\\b"
+        },
+        {
+          "name": "support.function.ui.vexil",
+          "match": "\\b(?:col|row|grid|txt|btn|input|img|card|badge|list|modal|nav|spacer)(?=\\s*\\()"
+        }
+      ]
+    },
+    "booleans": {
+      "name": "constant.language.boolean.vexil",
+      "match": "\\b(?:true|false)\\b"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.unit.vexil",
+          "match": "\\b\\d+(?:\\.\\d+)?(?:px|rem|em|vh|vw|%)\\b"
+        },
+        {
+          "name": "constant.numeric.hex.vexil",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.vexil",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.vexil",
+          "match": "\\b\\d[\\d_]*\\.\\d[\\d_]*(?:[eE][+-]?\\d[\\d_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.vexil",
+          "match": "\\b\\d[\\d_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.try.vexil",
+          "match": "\\?"
+        },
+        {
+          "name": "keyword.operator.arrow.vexil",
+          "match": "->|=>"
+        },
+        {
+          "name": "keyword.operator.comparison.vexil",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.arithmetic.vexil",
+          "match": "\\+|-|\\*|/|%"
+        },
+        {
+          "name": "keyword.operator.assignment.vexil",
+          "match": "="
+        },
+        {
+          "name": "keyword.operator.error.vexil",
+          "match": "!"
+        }
+      ]
+    },
+    "function-calls": {
+      "match": "\\b([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.call.vexil" }
+      }
+    }
+  }
+}

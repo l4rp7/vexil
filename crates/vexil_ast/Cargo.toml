@@ -1,0 +1,8 @@
+[package]
+name = "vexil_ast"
+version = "0.1.0"
+edition = "2021"
+description = "Typed AST and Split-Hash Content-Addressed Hashing for Vexil (.vxl)"
+
+[dependencies]
+vexil_lexer = { path = "../vexil_lexer" }

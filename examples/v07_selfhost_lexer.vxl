@@ -1,0 +1,278 @@
+mod v07_selfhost_lexer;
+
+enum TokenKind {
+	Keyword,
+	Ident,
+	IntLit,
+	StrLit,
+	Symbol,
+	Unknown,
+}
+
+fn kind_tag(k: TokenKind) -> int {
+	match k {
+		TokenKind::Keyword => { return 0; }
+		TokenKind::Ident => { return 1; }
+		TokenKind::IntLit => { return 2; }
+		TokenKind::StrLit => { return 3; }
+		TokenKind::Symbol => { return 4; }
+		TokenKind::Unknown => { return 5; }
+	}
+	return -1;
+}
+
+fn kind_name(k: TokenKind) -> str {
+	match k {
+		TokenKind::Keyword => { return "KW"; }
+		TokenKind::Ident => { return "IDENT"; }
+		TokenKind::IntLit => { return "INT"; }
+		TokenKind::StrLit => { return "STR"; }
+		TokenKind::Symbol => { return "SYM"; }
+		TokenKind::Unknown => { return "UNK"; }
+	}
+	return "UNK";
+}
+
+fn char_at(s: str, i: int) -> str {
+	return str_slice(s, i, i + 1);
+}
+
+fn is_printable_non_ws(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", c);
+}
+
+fn is_whitespace(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return not is_printable_non_ws(c);
+}
+
+fn is_line_break(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return not is_printable_non_ws(c) and not str_eq(c, " ") and not str_eq(c, "\t");
+}
+
+fn is_digit(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("0123456789", c);
+}
+
+fn is_ident_start(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c);
+}
+
+fn is_ident_continue(c: str) -> bool {
+	return is_ident_start(c) or is_digit(c);
+}
+
+fn is_keyword(word: str) -> bool {
+	if str_eq(word, "fn") or str_eq(word, "let") or str_eq(word, "mut") { return true; }
+	if str_eq(word, "return") or str_eq(word, "if") or str_eq(word, "else") { return true; }
+	if str_eq(word, "while") or str_eq(word, "for") or str_eq(word, "match") { return true; }
+	if str_eq(word, "enum") or str_eq(word, "test") or str_eq(word, "mod") { return true; }
+	return false;
+}
+
+fn is_two_char_symbol(pair: str) -> bool {
+	if str_eq(pair, "->") or str_eq(pair, "=>") or str_eq(pair, "::") { return true; }
+	if str_eq(pair, "==") or str_eq(pair, "!=") or str_eq(pair, "<=") { return true; }
+	if str_eq(pair, ">=") or str_eq(pair, "..") { return true; }
+	return false;
+}
+
+fn is_single_symbol(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("(){}[]:;,.+-*/=<>?@!", c);
+}
+
+fn skip_ws_and_comments(src: str, start: int) -> int {
+	let n = str_len(src);
+	mut i = start;
+	mut advancing = true;
+	while i < n and advancing {
+		let c = char_at(src, i);
+		if is_whitespace(c) {
+			i = i + 1;
+		} else {
+			if i + 1 < n and str_eq(str_slice(src, i, i + 2), "//") {
+				i = i + 2;
+				while i < n and not is_line_break(char_at(src, i)) {
+					i = i + 1;
+				}
+			} else {
+				if i + 1 < n and str_eq(str_slice(src, i, i + 2), "/*") {
+					i = i + 2;
+					mut closed = false;
+					while i + 1 < n and not closed {
+						if str_eq(str_slice(src, i, i + 2), "*/") {
+							i = i + 2;
+							closed = true;
+						} else {
+							i = i + 1;
+						}
+					}
+					if not closed { i = n; }
+				} else {
+					advancing = false;
+				}
+			}
+		}
+	}
+	return i;
+}
+
+fn scan_ident_end(src: str, start: int) -> int {
+	let n = str_len(src);
+	mut i = start;
+	while i < n and is_ident_continue(char_at(src, i)) { i = i + 1; }
+	return i;
+}
+
+fn scan_int_end(src: str, start: int) -> int {
+	let n = str_len(src);
+	mut i = start;
+	while i < n and is_digit(char_at(src, i)) { i = i + 1; }
+	return i;
+}
+
+fn scan_string_end(src: str, start: int) -> int {
+	let n = str_len(src);
+	mut i = start + 1;
+	while i < n {
+		let c = char_at(src, i);
+		if str_eq(c, "\\") {
+			if i + 1 < n { i = i + 2; } else { return -1; }
+		} else {
+			if str_eq(c, "\"") { return i + 1; }
+			i = i + 1;
+		}
+	}
+	return -1;
+}
+
+fn tokenize_strict(src: str) -> Result[List[TokenKind], str] {
+	let n = str_len(src);
+	mut out: List[TokenKind] = [];
+	mut i = skip_ws_and_comments(src, 0);
+	while i < n {
+		let c = char_at(src, i);
+		if is_ident_start(c) {
+			let end = scan_ident_end(src, i);
+			let word = str_slice(src, i, end);
+			if is_keyword(word) { out = list_push(out, TokenKind::Keyword); }
+			else { out = list_push(out, TokenKind::Ident); }
+			i = end;
+		} else {
+			if is_digit(c) {
+				let end = scan_int_end(src, i);
+				out = list_push(out, TokenKind::IntLit);
+				i = end;
+			} else {
+				if str_eq(c, "\"") {
+					let end = scan_string_end(src, i);
+					if end < 0 { return Err(str_concat("unterminated string at ", int_to_str(i))); }
+					out = list_push(out, TokenKind::StrLit);
+					i = end;
+				} else {
+					if i + 1 < n and is_two_char_symbol(str_slice(src, i, i + 2)) {
+						out = list_push(out, TokenKind::Symbol);
+						i = i + 2;
+					} else {
+						if is_single_symbol(c) {
+							out = list_push(out, TokenKind::Symbol);
+							i = i + 1;
+						} else {
+							return Err(str_concat("unexpected char at ", int_to_str(i)));
+						}
+					}
+				}
+			}
+		}
+		i = skip_ws_and_comments(src, i);
+	}
+	return Ok(out);
+}
+
+fn tokenize_kinds(src: str) -> List[TokenKind] {
+	let n = str_len(src);
+	mut out: List[TokenKind] = [];
+	mut i = skip_ws_and_comments(src, 0);
+	while i < n {
+		let c = char_at(src, i);
+		if is_ident_start(c) {
+			let end = scan_ident_end(src, i);
+			let word = str_slice(src, i, end);
+			if is_keyword(word) { out = list_push(out, TokenKind::Keyword); }
+			else { out = list_push(out, TokenKind::Ident); }
+			i = end;
+		} else {
+			if is_digit(c) {
+				let end = scan_int_end(src, i);
+				out = list_push(out, TokenKind::IntLit);
+				i = end;
+			} else {
+				if str_eq(c, "\"") {
+					let end = scan_string_end(src, i);
+					if end < 0 { out = list_push(out, TokenKind::Unknown); i = n; }
+					else { out = list_push(out, TokenKind::StrLit); i = end; }
+				} else {
+					if i + 1 < n and is_two_char_symbol(str_slice(src, i, i + 2)) {
+						out = list_push(out, TokenKind::Symbol);
+						i = i + 2;
+					} else {
+						if is_single_symbol(c) { out = list_push(out, TokenKind::Symbol); i = i + 1; }
+						else { out = list_push(out, TokenKind::Unknown); i = i + 1; }
+					}
+				}
+			}
+		}
+		i = skip_ws_and_comments(src, i);
+	}
+	return out;
+}
+
+fn count_by_kind(kinds: List[TokenKind], target: TokenKind) -> int {
+	let target_tag = kind_tag(target);
+	mut count = 0;
+	for i in 0..len(kinds) {
+		if kind_tag(kinds[i]) == target_tag { count = count + 1; }
+	}
+	return count;
+}
+
+fn main() @[io] -> int {
+	let sample = "fn add(a: int, b: int) -> int { let s = a + b; return s; }";
+	let kinds = tokenize_kinds(sample);
+	print(len(kinds));
+	return 0;
+}
+
+test "lex_fn_and_let_snippet" {
+	let src = "fn add(a: int, b: int) -> int { let sum = a + b; return sum; }";
+	let kinds = tokenize_kinds(src);
+	assert(len(kinds) == 25);
+	assert(count_by_kind(kinds, TokenKind::Keyword) == 3);
+	assert(count_by_kind(kinds, TokenKind::Ident) == 10);
+	assert(count_by_kind(kinds, TokenKind::Symbol) == 12);
+}
+
+test "lex_comments_whitespace_and_strings" {
+	let src = "/* header */ \t let msg = \"hello \\\"vexil\\\"\"; // trailing";
+	let kinds = tokenize_kinds(src);
+	assert(len(kinds) == 5);
+	assert(count_by_kind(kinds, TokenKind::Keyword) == 1);
+	assert(count_by_kind(kinds, TokenKind::StrLit) == 1);
+}
+
+test "lex_enum_match_and_int_literals" {
+	let src = "enum Kind { A, B } fn f(k: Kind) -> int { match k { Kind::A => { if 1 == 1 { return 42; } else { return 0; } } } }";
+	let kinds = tokenize_kinds(src);
+	assert(count_by_kind(kinds, TokenKind::Keyword) == 7);
+	assert(count_by_kind(kinds, TokenKind::IntLit) == 4);
+}
+
+test "lex_strict_result_and_errors" {
+	assert(is_ok(tokenize_strict("test \"ok\" { assert(10 >= 5); }")));
+	assert(is_err(tokenize_strict("let s = \"unterminated;")));
+}

@@ -1,0 +1,92 @@
+mod v06_stdlib_showcase;
+
+import "../std/str.vxl";
+import "../std/collections.vxl";
+
+fn main() @[io] -> int {
+	// std/str
+	let banner = repeat_str("vxl-", 3);
+	let joined = join_two("vexil", ":", "v0.6");
+	let kv = format_kv("version", "0.6");
+	print(str_len(banner));
+	print(str_len(joined));
+	print(str_len(kv));
+
+	// std/collections
+	let xs: List[int] = [3, 1, 4, 1, 5, 9, 1];
+	let rev = list_reverse(xs);
+	print(list_count_eq(xs, 1));
+	print(rev[0]);
+
+	let freq: Map[int, int] = map_new();
+	for i in 0..len(xs) {
+		map_inc(freq, xs[i]);
+	}
+	print(map_get_or(freq, 1, 0));
+	print(map_get_or(freq, 99, -1));
+	return 0;
+}
+
+test "std_str" {
+	assert(is_empty_str(""));
+	assert(not is_empty_str("vexil"));
+
+	assert(starts_with("vexil_v06", "vexil"));
+	assert(starts_with("vexil_v06", ""));
+	assert(not starts_with("vexil_v06", "rust"));
+	assert(not starts_with("hi", "hello"));
+
+	assert(ends_with("vexil_v06", "v06"));
+	assert(ends_with("vexil_v06", ""));
+	assert(not ends_with("vexil_v06", "v05"));
+	assert(not ends_with("hi", "hello"));
+
+	assert(str_eq(repeat_str("ab", 0), ""));
+	assert(str_eq(repeat_str("ab", 1), "ab"));
+	assert(str_eq(repeat_str("ab", 3), "ababab"));
+
+	assert(str_eq(join_two("foo", "::", "bar"), "foo::bar"));
+	assert(str_eq(join_two("a", "", "b"), "ab"));
+
+	assert(str_eq(format_kv("lang", "vexil"), "lang=vexil"));
+	assert(str_eq(format_kv("count", int_to_str(42)), "count=42"));
+}
+
+test "std_collections" {
+	let empty: List[int] = [];
+	let single: List[int] = [7];
+	let xs: List[int] = [2, 5, 2, 8, 2];
+
+	assert(not list_contains(empty, 2));
+	assert(list_contains(xs, 2));
+	assert(list_contains(xs, 8));
+	assert(not list_contains(xs, 99));
+
+	assert(list_count_eq(empty, 2) == 0);
+	assert(list_count_eq(xs, 2) == 3);
+	assert(list_count_eq(xs, 8) == 1);
+	assert(list_count_eq(xs, 99) == 0);
+
+	let rev_empty = list_reverse(empty);
+	assert(len(rev_empty) == 0);
+	let rev_single = list_reverse(single);
+	assert(len(rev_single) == 1);
+	assert(rev_single[0] == 7);
+
+	let seq: List[int] = [10, 20, 30, 40];
+	let rev_seq = list_reverse(seq);
+	assert(len(rev_seq) == 4);
+	assert(rev_seq[0] == 40);
+	assert(rev_seq[1] == 30);
+	assert(rev_seq[2] == 20);
+	assert(rev_seq[3] == 10);
+
+	let m: Map[int, int] = map_new();
+	assert(map_get_or(m, 10, -1) == -1);
+	assert(map_inc(m, 10) == 1);
+	assert(map_inc(m, 10) == 2);
+	assert(map_inc(m, 20) == 1);
+	assert(map_get_or(m, 10, 0) == 2);
+	assert(map_get_or(m, 20, 0) == 1);
+	assert(map_get_or(m, 30, 99) == 99);
+}

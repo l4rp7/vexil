@@ -1,0 +1,47 @@
+mod demo;
+
+type Point {
+	x: int;
+	y: int;
+}
+
+fn manhattan(p: Point) -> int {
+	return p.x + p.y;
+}
+
+fn fib(n: int) -> int pre(n >= 0) post(result >= 0) {
+	guard n > 1 else return n;
+	mut a = 0;
+	mut b = 1;
+	mut i = 2;
+	while i <= n {
+		let next = a + b;
+		a = b;
+		b = next;
+		i = i + 1;
+	}
+	return b;
+}
+
+fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {
+	guard b > 0 else fail 1;
+	return a / b;
+}
+
+fn compute_pipeline(x: int) -> int ! int {
+	let d = safe_div(x * 1 + 0, 2)?;
+	return d + fib(10);
+}
+
+fn main() @[io] -> void {
+	let p = new Point { x: 12, y: 30 };
+	print(manhattan(p));
+	print(fib(30));
+}
+
+test "core_semantics" {
+	let p = new Point { x: 3, y: 4 };
+	assert(manhattan(p) == 7);
+	assert(fib(10) == 55);
+	assert(fib(20) == 6765);
+}

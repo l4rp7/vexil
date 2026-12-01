@@ -1,0 +1,39 @@
+// Vexil Standard Library: String Helpers (std/str.vxl)
+
+fn is_empty_str(s: str) -> bool {
+	return str_len(s) == 0;
+}
+
+fn starts_with(s: str, prefix: str) -> bool {
+	let n = str_len(s);
+	let p = str_len(prefix);
+	if p > n {
+		return false;
+	}
+	return str_eq(str_slice(s, 0, p), prefix);
+}
+
+fn ends_with(s: str, suffix: str) -> bool {
+	let n = str_len(s);
+	let k = str_len(suffix);
+	if k > n {
+		return false;
+	}
+	return str_eq(str_slice(s, n - k, n), suffix);
+}
+
+fn repeat_str(s: str, count: int) -> str pre(count >= 0) {
+	mut out = "";
+	for i in 0..count {
+		out = str_concat(out, s);
+	}
+	return out;
+}
+
+fn join_two(a: str, sep: str, b: str) -> str {
+	return str_concat(str_concat(a, sep), b);
+}
+
+fn format_kv(key: str, val: str) -> str {
+	return join_two(key, "=", val);
+}

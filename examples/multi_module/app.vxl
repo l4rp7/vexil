@@ -1,0 +1,22 @@
+mod app;
+
+import "./math_lib.vxl";
+
+fn sum_of_squares(a: int, b: int) -> int {
+	return add(square(a), square(b));
+}
+
+fn main() @[io] -> int {
+	let s = sum_of_squares(3, 4);
+	print(s);
+	print(clamp_nonneg(-5));
+	return 0;
+}
+
+test "multi_module_math" {
+	assert(add(10, 32) == 42);
+	assert(square(6) == 36);
+	assert(sum_of_squares(3, 4) == 25);
+	assert(clamp_nonneg(-7) == 0);
+	assert(clamp_nonneg(9) == 9);
+}

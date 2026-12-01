@@ -1,0 +1,8 @@
+[package]
+name = "vexil_verify"
+version = "0.1.0"
+edition = "2021"
+description = "Tier-1 Static Interval Prover & Tier-3 Shrinking Property Fuzzer for Vexil contracts"
+
+[dependencies]
+vexil_ast = { path = "../vexil_ast" }

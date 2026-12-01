@@ -1,0 +1,22 @@
+[package]
+name = "vexil_cli"
+version = "0.6.0"
+edition = "2021"
+description = "Vexil (.vxl) compiler CLI, REPL, multi-file bundler & AI-first self-repair oracle"
+
+[[bin]]
+name = "vexil"
+path = "src/main.rs"
+
+[dependencies]
+vexil_lexer = { path = "../vexil_lexer" }
+vexil_ast = { path = "../vexil_ast" }
+vexil_parser = { path = "../vexil_parser" }
+vexil_typeck = { path = "../vexil_typeck" }
+vexil_verify = { path = "../vexil_verify" }
+vexil_ir = { path = "../vexil_ir" }
+vexil_codegen_c = { path = "../vexil_codegen_c" }
+vexil_codegen_wasm = { path = "../vexil_codegen_wasm" }
+vexil_ui = { path = "../vexil_ui" }
+vexil_repl = { path = "../vexil_repl" }
+vexil_pkg = { path = "../vexil_pkg" }

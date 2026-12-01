@@ -1,0 +1,8 @@
+mod buggy_contract;
+
+fn buggy_abs(x: int) -> int post(result >= 0) {
+	if x > 0 {
+		return x;
+	}
+	return x + 5;
+}

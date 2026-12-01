@@ -1,0 +1,351 @@
+//! Vexil (`vexil`) CLI — AI-First Compiler, Self-Repair JSON Oracle, Verifier, Spatial UI Compiler, REPL, Multi-File Bundler, Formatter, and Dual Native/WASM Builder.
+
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process::{self, Command};
+use std::time::Instant;
+use vexil_ast::split_hash_fn;
+use vexil_ir::{optimize_module, OptPolicyMode};
+use vexil_repl::{ReplOutputKind, ReplSession};
+
+fn usage() {
+    eprintln!(
+"Vexil v0.6 — AI-Native, Effect-Verified Systems, Spatial UI & WASM Compiler
+
+USAGE:
+  vexil check  <file.vxl> [--json]
+  vexil build  <file.vxl> [--target native|wasm] [--opt-policy deterministic|learned] [-o <out>]
+  vexil run    <file.vxl> [--opt-policy deterministic|learned]
+  vexil test   <file.vxl>
+  vexil verify <file.vxl>
+  vexil ui     <file.vxl> [--out <dir>] [--svg-out <dir>] [--diff-json]
+  vexil bundle <entry.vxl> [--out <bundled.vxl>] [--lock <vexil.lock>]
+  vexil repl
+  vexil fmt    <file.vxl> [--wire]
+  vexil emit   --human <file.vxl>
+  vexil grammar --format gbnf|lark
+  vexil hash   <file.vxl>"
+    );
+}
+
+fn load_vxl_source(path: &str) -> String {
+    let raw = fs::read_to_string(path).expect("failed to read file");
+    if vexil_pkg::parse_imports(&raw).is_empty() {
+        return raw;
+    }
+    match vexil_pkg::bundle_file(Path::new(path)) {
+        Ok(b) => b.bundled_source,
+        Err(e) => {
+            eprintln!("[{}] {}", e.code, e.message);
+            process::exit(1);
+        }
+    }
+}
+
+fn find_c_compiler() -> &'static str {
+    if Command::new("clang").arg("--version").output().is_ok() {
+        "clang"
+    } else {
+        "gcc"
+    }
+}
+
+fn compile_c_to_bin(c_code: &str, out_bin: &str) -> Result<(), String> {
+    let c_path = format!("{}.c", out_bin);
+    fs::write(&c_path, c_code).map_err(|e| format!("failed to write C file: {}", e))?;
+    let cc = find_c_compiler();
+    let status = Command::new(cc)
+        .args(&["-std=gnu11", "-O3", "-march=native", "-pthread", &c_path, "-o", out_bin])
+        .status()
+        .map_err(|e| format!("failed to invoke {}: {}", cc, e))?;
+    let _ = fs::remove_file(&c_path);
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} failed with status {:?}", cc, status.code()))
+    }
+}
+
+fn run_repl() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut reader = stdin.lock();
+    let _ = writeln!(out, "Vexil v0.7 Interactive REPL & Live Oracle (type :help for commands, :quit to exit)");
+    let _ = out.flush();
+    let mut session = ReplSession::new();
+    let mut buf = String::new();
+    loop {
+        let _ = write!(out, "vxl> ");
+        let _ = out.flush();
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = buf.trim_end_matches(&['\r', '\n'][..]);
+                let res = session.eval_line(line);
+                match res.kind {
+                    ReplOutputKind::Empty => {}
+                    ReplOutputKind::Diagnostic => {
+                        if !res.text.is_empty() {
+                            let _ = writeln!(out, "{}", res.text);
+                        }
+                        if let Some(json) = res.oracle_json {
+                            let _ = writeln!(out, "{}", json);
+                        }
+                    }
+                    _ => {
+                        if !res.text.is_empty() {
+                            let _ = writeln!(out, "{}", res.text);
+                        }
+                    }
+                }
+                if res.should_quit {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "stdin read error: {}", e);
+                break;
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+        process::exit(1);
+    }
+
+    match args[1].as_str() {
+        "repl" => {
+            run_repl();
+        }
+        "bundle" => {
+            let path = args.get(2).expect("missing <entry.vxl>");
+            let out_file = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).cloned();
+            let lock_file = args.iter().position(|a| a == "--lock").and_then(|i| args.get(i + 1)).cloned();
+            match vexil_pkg::bundle_file(Path::new(path)) {
+                Ok(b) => {
+                    if let Some(of) = &out_file {
+                        fs::write(of, &b.bundled_source).expect("failed to write bundled file");
+                    }
+                    if let Some(lf) = &lock_file {
+                        vexil_pkg::write_lockfile(Path::new(lf), &b.lockfile_json).expect("failed to write lockfile");
+                    }
+                    println!(
+                        "Bundled {} module(s) from `{}` ({} bytes){}{}",
+                        b.modules.len(),
+                        b.entry,
+                        b.bundled_source.len(),
+                        out_file.as_ref().map(|f| format!(" -> {}", f)).unwrap_or_default(),
+                        lock_file.as_ref().map(|f| format!(" [lock: {}]", f)).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[{}] {}", e.code, e.message);
+                    process::exit(1);
+                }
+            }
+        }
+        "grammar" => {
+            let fmt = args.iter().position(|a| a == "--format").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("gbnf");
+            match fmt {
+                "gbnf" => print!("{}", vexil_parser::export_gbnf()),
+                "lark" => print!("{}", vexil_parser::export_lark()),
+                other => { eprintln!("unknown grammar format `{}` (use gbnf or lark)", other); process::exit(1); }
+            }
+        }
+        "check" => {
+            let path = args.get(2).expect("missing <file.vxl>");
+            let json_mode = args.iter().any(|a| a == "--json");
+            let src = load_vxl_source(path);
+            let t0 = Instant::now();
+            let (_module, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&src);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if json_mode {
+                println!("{}", vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
+            } else if pre_errs.is_empty() && res.diagnostics.is_empty() {
+                println!("OK ({:.2} ms, 0 errors, {} cascades suppressed)", elapsed_ms, res.total_cascades_suppressed);
+            } else {
+                for e in &pre_errs { eprintln!("ERROR: {}", e); }
+                for d in &res.diagnostics {
+                    eprintln!("[{}] L{}:{}: {} (cascades suppressed: {})", d.code, d.span.line, d.span.col, d.message, d.cascades_suppressed);
+                    for p in &d.patches {
+                        eprintln!("  -> verified patch: {} (replace [{}..{}] with `{}`)", p.description, p.start, p.end, p.replacement);
+                    }
+                }
+            }
+            if !pre_errs.is_empty() || !res.diagnostics.is_empty() {
+                process::exit(1);
+            }
+        }
+        "verify" => {
+            let path = args.get(2).expect("missing <file.vxl>");
+            let src = load_vxl_source(path);
+            let (module, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&src);
+            if !pre_errs.is_empty() || !res.diagnostics.is_empty() {
+                eprintln!("{}", vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
+                process::exit(1);
+            }
+            let reports = vexil_verify::verify_module(&module);
+            let mut failed = false;
+            for r in &reports {
+                println!(
+                    "[VERIFY] fn `{}`: tier1_div_proven={}, tier1_warnings={}, tier3_tested={}",
+                    r.fn_name, r.tier1_div_checks_proven, r.tier1_warnings.len(), r.tier3_cases_tested
+                );
+                for w in &r.tier1_warnings {
+                    println!("  [WARN] {}", w);
+                }
+                if let Some((inputs, ret)) = &r.counterexample {
+                    failed = true;
+                    let kv: Vec<String> = inputs.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
+                    println!("  [COUNTEREXAMPLE JSON] {{\"fn\":\"{}\",\"inputs\":{{{}}},\"returned\":{}}}", r.fn_name, kv.join(","), ret);
+                }
+            }
+            if failed { process::exit(1); }
+        }
+        "ui" => {
+            let path = args.get(2).expect("missing <file.vxl>");
+            let diff_json = args.iter().any(|a| a == "--diff-json");
+            let out_dir = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).cloned();
+            let svg_dir = args.iter().position(|a| a == "--svg-out").and_then(|i| args.get(i + 1)).cloned();
+            let src = fs::read_to_string(path).expect("failed to read UI file");
+            match vexil_ui::compile_ui(&src) {
+                Ok(res) => {
+                    if let Some(dir) = &out_dir {
+                        fs::create_dir_all(dir).expect("failed to create --out directory");
+                        fs::write(Path::new(dir).join("index.html"), &res.bundle.full_document).expect("failed to write index.html");
+                        fs::write(Path::new(dir).join("atomic.css"), &res.bundle.atomic_css.css).expect("failed to write atomic.css");
+                        fs::write(Path::new(dir).join("render_diff.json"), &res.oracle.render_diff_json).expect("failed to write render_diff.json");
+                    }
+                    if let Some(dir) = &svg_dir {
+                        fs::create_dir_all(dir).expect("failed to create --svg-out directory");
+                        for vp in &vexil_ui::VIEWPORTS {
+                            let svg = vexil_ui::emit_svg_wireframe(&res.oracle, &vp.label());
+                            fs::write(Path::new(dir).join(format!("wireframe_{}.svg", vp.label())), svg)
+                                .expect("failed to write wireframe svg");
+                        }
+                    }
+                    if diff_json {
+                        println!("{}", res.oracle.render_diff_json);
+                    } else {
+                        println!(
+                            "UI OK: {} component(s), {} diagnostic(s), {} spatial issue(s), bundle {} B raw / {} B gzip",
+                            res.components.len(),
+                            res.diagnostics.len(),
+                            res.oracle.collapsed_issues.len(),
+                            res.bundle.raw_bytes,
+                            res.bundle.gzip_bytes
+                        );
+                        for d in &res.diagnostics {
+                            eprintln!("[{}] L{}:{}: {}", d.code, d.span.line, d.span.col, d.message);
+                        }
+                        if let Some(dir) = &out_dir {
+                            println!("Wrote UI artifacts to {}/ (index.html, atomic.css, render_diff.json)", dir);
+                        }
+                        if let Some(dir) = &svg_dir {
+                            println!("Wrote 3-viewport SVG wireframes to {}/", dir);
+                        }
+                    }
+                    if res.has_errors() {
+                        process::exit(1);
+                    }
+                }
+                Err(d) => {
+                    eprintln!("[{}] L{}:{}: {}", d.code, d.span.line, d.span.col, d.message);
+                    process::exit(1);
+                }
+            }
+        }
+        "fmt" => {
+            let path = args.get(2).expect("missing <file.vxl>");
+            let wire = args.iter().any(|a| a == "--wire");
+            let src = fs::read_to_string(path).expect("failed to read file");
+            let (toks, _) = vexil_lexer::tokenize(&src);
+            let (module, perrs) = vexil_parser::parse(&toks);
+            if !perrs.is_empty() {
+                for e in perrs { eprintln!("parse error L{}:{}: {}", e.span.line, e.span.col, e.message); }
+                process::exit(1);
+            }
+            print!("{}", vexil_parser::format_module(&module, wire));
+        }
+        "emit" => {
+            let path = args.iter().skip(2).find(|a| !a.starts_with("--")).expect("missing <file.vxl>");
+            let src = load_vxl_source(path);
+            let (toks, _) = vexil_lexer::tokenize(&src);
+            let (module, _) = vexil_parser::parse(&toks);
+            print!("{}", vexil_parser::emit_human(&module));
+        }
+        "hash" => {
+            let path = args.get(2).expect("missing <file.vxl>");
+            let src = load_vxl_source(path);
+            let (toks, _) = vexil_lexer::tokenize(&src);
+            let (module, _) = vexil_parser::parse(&toks);
+            for f in &module.functions {
+                let h = split_hash_fn(f);
+                println!("{}: sig={:016x} body={:016x}", f.name, h.sig_hash, h.body_hash);
+            }
+        }
+        "build" | "run" | "test" => {
+            let subcmd = args[1].as_str();
+            let path = args.get(2).expect("missing <file.vxl>");
+            let target = args.iter().position(|a| a == "--target").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("native");
+            let policy_str = args.iter().position(|a| a == "--opt-policy").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("learned");
+            let policy = if policy_str == "deterministic" { OptPolicyMode::Deterministic } else { OptPolicyMode::Learned };
+
+            let src = load_vxl_source(path);
+            let (mut module, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&src);
+            if !pre_errs.is_empty() || !res.diagnostics.is_empty() {
+                eprintln!("{}", vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
+                process::exit(1);
+            }
+
+            let decisions = optimize_module(&mut module, policy);
+            if target == "wasm" {
+                let out_wasm = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| format!("{}.wasm", path));
+                match vexil_codegen_wasm::emit_wasm(&module) {
+                    Ok(bytes) => {
+                        fs::write(&out_wasm, &bytes).expect("failed to write wasm");
+                        println!("Built WASM 2.0 binary: {} ({} bytes)", out_wasm, bytes.len());
+                    }
+                    Err(e) => { eprintln!("WASM codegen error: {}", e); process::exit(1); }
+                }
+                return;
+            }
+
+            let test_mode = subcmd == "test";
+            let c_code = vexil_codegen_c::emit_c(&module, &decisions, test_mode);
+            let out_bin = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned()
+                .unwrap_or_else(|| format!("/working_dir/c_c32684163e7b542a/vexil/target/vxl_out_{}", process::id()));
+
+            if let Err(e) = compile_c_to_bin(&c_code, &out_bin) {
+                eprintln!("Native build error: {}", e);
+                process::exit(1);
+            }
+
+            if subcmd == "build" {
+                println!("Built native binary: {} (policy={})", out_bin, policy_str);
+                for d in &decisions {
+                    println!("  [OPT] {}: policy={}, inline={}, unroll={}, folds={}, rewrites={}, latent={:016x}",
+                        d.fn_name, d.policy_used, d.inline_hint, d.unroll_hint, d.const_folds, d.algebraic_rewrites, d.latent_hash);
+                }
+            } else {
+                let status = Command::new(&out_bin).status().expect("failed to execute binary");
+                let _ = fs::remove_file(&out_bin);
+                if !status.success() {
+                    process::exit(status.code().unwrap_or(1));
+                }
+            }
+        }
+        _ => {
+            usage();
+            process::exit(1);
+        }
+    }
+}

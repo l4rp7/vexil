@@ -1,0 +1,41 @@
+// Vexil Standard Library: Collection Helpers (std/collections.vxl)
+
+fn list_contains(xs: List[int], target: int) -> bool {
+	for i in 0..len(xs) {
+		if xs[i] == target {
+			return true;
+		}
+	}
+	return false;
+}
+
+fn list_count_eq(xs: List[int], target: int) -> int post(result >= 0) {
+	mut count = 0;
+	for i in 0..len(xs) {
+		if xs[i] == target {
+			count = count + 1;
+		}
+	}
+	return count;
+}
+
+fn list_reverse(xs: List[int]) -> List[int] {
+	let n = len(xs);
+	mut out: List[int] = [];
+	mut i = n - 1;
+	while i >= 0 {
+		out = list_push(out, xs[i]);
+		i = i - 1;
+	}
+	return out;
+}
+
+fn map_get_or(m: Map[int, int], k: int, fallback: int) -> int {
+	return unwrap_or(map_get(m, k), fallback);
+}
+
+fn map_inc(m: Map[int, int], k: int) -> int {
+	let next = map_get_or(m, k, 0) + 1;
+	map_set(m, k, next);
+	return next;
+}

@@ -1,0 +1,204 @@
+mod v08_selfhost_parser;
+
+type ParseRes {
+	ok: bool;
+	val: int;
+	pos: int;
+}
+
+fn p_skip_ws(s: str, pos: int) -> int {
+	let n = str_len(s);
+	mut i = pos;
+	while i < n {
+		let c = str_slice(s, i, i + 1);
+		if str_eq(c, " ") or str_eq(c, "\t") or str_eq(c, "\n") or str_eq(c, "\r") {
+			i = i + 1;
+		} else {
+			return i;
+		}
+	}
+	return i;
+}
+
+fn p_digit(c: str) -> int {
+	if str_eq(c, "0") { return 0; }
+	if str_eq(c, "1") { return 1; }
+	if str_eq(c, "2") { return 2; }
+	if str_eq(c, "3") { return 3; }
+	if str_eq(c, "4") { return 4; }
+	if str_eq(c, "5") { return 5; }
+	if str_eq(c, "6") { return 6; }
+	if str_eq(c, "7") { return 7; }
+	if str_eq(c, "8") { return 8; }
+	if str_eq(c, "9") { return 9; }
+	return -1;
+}
+
+fn p_is_ident(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789", c);
+}
+
+fn parse_primary(s: str, pos: int, env: Map[str, int]) -> ParseRes {
+	let n = str_len(s);
+	mut i = p_skip_ws(s, pos);
+	if i >= n { return new ParseRes { ok: false, val: 0, pos: i }; }
+	let c = str_slice(s, i, i + 1);
+	if str_eq(c, "-") {
+		let inner = parse_primary(s, i + 1, env);
+		if not inner.ok { return inner; }
+		return new ParseRes { ok: true, val: -inner.val, pos: inner.pos };
+	}
+	if str_eq(c, "(") {
+		let inner = parse_expr(s, i + 1, env);
+		if not inner.ok { return inner; }
+		let j = p_skip_ws(s, inner.pos);
+		if j >= n or not str_eq(str_slice(s, j, j + 1), ")") {
+			return new ParseRes { ok: false, val: 0, pos: j };
+		}
+		return new ParseRes { ok: true, val: inner.val, pos: j + 1 };
+	}
+	if p_digit(c) >= 0 {
+		mut acc = 0;
+		while i < n and p_digit(str_slice(s, i, i + 1)) >= 0 {
+			acc = acc * 10 + p_digit(str_slice(s, i, i + 1));
+			i = i + 1;
+		}
+		return new ParseRes { ok: true, val: acc, pos: i };
+	}
+	if str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c) {
+		let start = i;
+		while i < n and p_is_ident(str_slice(s, i, i + 1)) {
+			i = i + 1;
+		}
+		let name = str_slice(s, start, i);
+		let v = map_get(env, name);
+		if is_some(v) {
+			return new ParseRes { ok: true, val: unwrap_or(v, 0), pos: i };
+		}
+		return new ParseRes { ok: false, val: 0, pos: start };
+	}
+	return new ParseRes { ok: false, val: 0, pos: i };
+}
+
+fn parse_term(s: str, pos: int, env: Map[str, int]) -> ParseRes {
+	let n = str_len(s);
+	mut cur = parse_primary(s, pos, env);
+	if not cur.ok { return cur; }
+	mut running = true;
+	while running {
+		let i = p_skip_ws(s, cur.pos);
+		if i < n {
+			let op = str_slice(s, i, i + 1);
+			if str_eq(op, "*") or str_eq(op, "/") {
+				let rhs = parse_primary(s, i + 1, env);
+				if not rhs.ok { return rhs; }
+				if str_eq(op, "*") {
+					cur = new ParseRes { ok: true, val: cur.val * rhs.val, pos: rhs.pos };
+				} else {
+					if rhs.val == 0 { return new ParseRes { ok: false, val: 0, pos: rhs.pos }; }
+					cur = new ParseRes { ok: true, val: cur.val / rhs.val, pos: rhs.pos };
+				}
+			} else {
+				running = false;
+			}
+		} else {
+			running = false;
+		}
+	}
+	return cur;
+}
+
+fn parse_expr(s: str, pos: int, env: Map[str, int]) -> ParseRes {
+	let n = str_len(s);
+	mut cur = parse_term(s, pos, env);
+	if not cur.ok { return cur; }
+	mut running = true;
+	while running {
+		let i = p_skip_ws(s, cur.pos);
+		if i < n {
+			let op = str_slice(s, i, i + 1);
+			if str_eq(op, "+") or str_eq(op, "-") {
+				let rhs = parse_term(s, i + 1, env);
+				if not rhs.ok { return rhs; }
+				if str_eq(op, "+") {
+					cur = new ParseRes { ok: true, val: cur.val + rhs.val, pos: rhs.pos };
+				} else {
+					cur = new ParseRes { ok: true, val: cur.val - rhs.val, pos: rhs.pos };
+				}
+			} else {
+				running = false;
+			}
+		} else {
+			running = false;
+		}
+	}
+	return cur;
+}
+
+fn eval_program(src: str) -> Result[int, str] {
+	let n = str_len(src);
+	let env: Map[str, int] = map_new();
+	mut i = p_skip_ws(src, 0);
+	while i < n {
+		if i + 4 <= n and str_eq(str_slice(src, i, i + 4), "let ") {
+			i = p_skip_ws(src, i + 4);
+			let name_start = i;
+			while i < n and p_is_ident(str_slice(src, i, i + 1)) { i = i + 1; }
+			let var_name = str_slice(src, name_start, i);
+			i = p_skip_ws(src, i);
+			if i >= n or not str_eq(str_slice(src, i, i + 1), "=") {
+				return Err("expected `=` in let binding");
+			}
+			let r = parse_expr(src, i + 1, env);
+			if not r.ok { return Err("failed to parse let initializer"); }
+			map_set(env, var_name, r.val);
+			i = p_skip_ws(src, r.pos);
+			if i < n and str_eq(str_slice(src, i, i + 1), ";") { i = i + 1; }
+			i = p_skip_ws(src, i);
+		} else {
+			if i + 7 <= n and str_eq(str_slice(src, i, i + 7), "return ") {
+				let r = parse_expr(src, i + 7, env);
+				if not r.ok { return Err("failed to parse return expression"); }
+				return Ok(r.val);
+			}
+			let r = parse_expr(src, i, env);
+			if not r.ok { return Err("syntax error"); }
+			return Ok(r.val);
+		}
+	}
+	return Err("empty program");
+}
+
+fn main() @[io] -> int {
+	let prog = "let x = 6; let y = x * 7; return y + (10 - 2) / 2;";
+	print(unwrap_or(eval_program(prog), -1));
+	return 0;
+}
+
+test "v08_parser_operator_precedence_and_parens" {
+	let r1 = eval_program("2 + 3 * 4");
+	assert(is_ok(r1) and unwrap_or(r1, 0) == 14);
+	let r2 = eval_program("(2 + 3) * (10 - 4) / 3");
+	assert(is_ok(r2) and unwrap_or(r2, 0) == 10);
+	let r3 = eval_program("-5 + 12 * 2");
+	assert(is_ok(r3) and unwrap_or(r3, 0) == 19);
+}
+
+test "v08_parser_let_bindings_and_return" {
+	let prog = "let a = 10; let b = a * 3 + 5; return b - a;";
+	let r = eval_program(prog);
+	assert(is_ok(r) and unwrap_or(r, 0) == 25);
+}
+
+test "v08_parser_nested_expressions_with_env" {
+	let prog = "let base = 8; let scale = (base + 2) * 4; return (scale - 4) / 6;";
+	let r = eval_program(prog);
+	assert(is_ok(r) and unwrap_or(r, 0) == 6);
+}
+
+test "v08_parser_rejects_bad_syntax_and_div_zero" {
+	assert(is_err(eval_program("let x = (1 + 2; return x;")));
+	assert(is_err(eval_program("10 / (5 - 5)")));
+	assert(is_err(eval_program("return unknown_var + 1;")));
+}

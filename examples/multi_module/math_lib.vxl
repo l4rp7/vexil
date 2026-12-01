@@ -1,0 +1,16 @@
+// Vexil Multi-Module Example: Math Helper Library
+
+fn add(a: int, b: int) -> int {
+	return a + b;
+}
+
+fn square(x: int) -> int {
+	return x * x;
+}
+
+fn clamp_nonneg(x: int) -> int {
+	if x < 0 {
+		return 0;
+	}
+	return x;
+}

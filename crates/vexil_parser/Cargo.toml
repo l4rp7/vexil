@@ -1,0 +1,9 @@
+[package]
+name = "vexil_parser"
+version = "0.1.0"
+edition = "2021"
+description = "Strict LL(1) + Pratt parser, GBNF/Lark exporter, canonical/--wire formatter, and human decompiler for Vexil"
+
+[dependencies]
+vexil_lexer = { path = "../vexil_lexer" }
+vexil_ast = { path = "../vexil_ast" }

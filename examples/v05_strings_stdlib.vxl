@@ -1,0 +1,74 @@
+mod v05_strings_stdlib;
+
+fn build_greeting(name: str, count: int) -> str {
+	let prefix = str_concat("Hello, ", name);
+	let tag = str_concat(" #", int_to_str(count));
+	return str_concat(prefix, tag);
+}
+
+fn measure_elapsed_ms() @[clock] -> int {
+	let t0 = now_ms();
+	let xs: List[int] = [10, 20, 30];
+	let ys = list_push(xs, 40);
+	let s = list_sum(ys);
+	assert(s == 100);
+	let t1 = now_ms();
+	return t1 - t0;
+}
+
+fn main() @[io, clock] -> void {
+	let msg = build_greeting("Vexil", 5);
+	print(str_len(msg));
+
+	let xs: List[int] = [4, 2, 9];
+	let ys = list_push(xs, 1);
+	print(list_sum(ys));
+	print(unwrap_or(list_min(ys), -1));
+	print(unwrap_or(list_max(ys), -1));
+
+	let dt = measure_elapsed_ms();
+	print(dt);
+}
+
+test "v05_string_builtins" {
+	let g = build_greeting("Vexil", 5);
+	assert(str_eq(g, "Hello, Vexil #5"));
+	assert(str_len(g) == 15);
+	assert(str_contains(g, "Vexil"));
+	assert(not str_contains(g, "Rust"));
+	assert(str_eq(str_slice(g, 7, 12), "Vexil"));
+	assert(str_eq(str_slice(g, 0, 5), "Hello"));
+	assert(str_eq(int_to_str(-42), "-42"));
+	assert(str_eq(int_to_str(0), "0"));
+}
+
+test "v05_list_builtins" {
+	let empty: List[int] = [];
+	assert(list_sum(empty) == 0);
+	assert(is_none(list_min(empty)));
+	assert(is_none(list_max(empty)));
+
+	let a: List[int] = [10, 3, 25];
+	let b = list_push(a, -7);
+	assert(len(a) == 3);
+	assert(len(b) == 4);
+	assert(list_sum(b) == 31);
+	assert(is_some(list_min(b)));
+	assert(unwrap_or(list_min(b), 0) == -7);
+	assert(is_some(list_max(b)));
+	assert(unwrap_or(list_max(b), 0) == 25);
+
+	let words: List[str] = ["alpha"];
+	let words2 = list_push(words, "beta");
+	assert(len(words2) == 2);
+	assert(str_eq(words2[1], "beta"));
+}
+
+test "v05_clock_builtin" {
+	let t0 = now_ms();
+	let elapsed = measure_elapsed_ms();
+	let t1 = now_ms();
+	assert(t0 >= 0);
+	assert(t1 >= t0);
+	assert(elapsed >= 0);
+}

@@ -1,0 +1,581 @@
+//! Vexil AST & Split-Hash Content-Addressed AST Hashing (sig_hash + body_hash).
+
+pub use vexil_lexer::Span;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    Let,  // immutable borrow / value
+    Mut,  // local mutable
+    Own,  // affine move
+    Ref,  // lexical shared reference
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeExpr {
+    Int,
+    Uint,
+    Float,
+    Bool,
+    Str,
+    Void,
+    Named(String, Vec<TypeExpr>),
+    Result(Box<TypeExpr>, Box<TypeExpr>), // T ! E
+}
+
+impl TypeExpr {
+    pub fn display_str(&self) -> String {
+        match self {
+            TypeExpr::Int => "int".into(),
+            TypeExpr::Uint => "uint".into(),
+            TypeExpr::Float => "float".into(),
+            TypeExpr::Bool => "bool".into(),
+            TypeExpr::Str => "str".into(),
+            TypeExpr::Void => "void".into(),
+            TypeExpr::Named(n, args) => {
+                if args.is_empty() {
+                    n.clone()
+                } else {
+                    let a: Vec<String> = args.iter().map(|x| x.display_str()).collect();
+                    format!("{}[{}]", n, a.join(", "))
+                }
+            }
+            TypeExpr::Result(ok, err) => format!("{} ! {}", ok.display_str(), err.display_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub ownership: Ownership,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub effects: Vec<String>,
+    pub ret_ty: TypeExpr,
+    pub pre_conds: Vec<Expr>,
+    pub post_conds: Vec<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    pub name: String,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Module {
+    pub name: Option<String>,
+    pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub functions: Vec<FnDecl>,
+    pub tests: Vec<TestDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchPattern {
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+    },
+    Wildcard,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: MatchPattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Let {
+        name: String,
+        ownership: Ownership,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    Assign {
+        name: String,
+        value: Expr,
+        span: Span,
+    },
+    Guard {
+        cond: Expr,
+        else_stmt: Box<Stmt>,
+        span: Span,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    ForRange {
+        var: String,
+        start: Expr,
+        end: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Fail {
+        value: Expr,
+        span: Span,
+    },
+    ExprStmt {
+        expr: Expr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "and",
+            BinOp::Or => "or",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Var(String),
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Call {
+        callee: String,
+        args: Vec<Expr>,
+    },
+    Field {
+        target: Box<Expr>,
+        field: String,
+    },
+    StructInit {
+        ty_name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    ListLit(Vec<Expr>),
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+    },
+    Try(Box<Expr>), // expr?
+}
+
+// ============================================================================
+// Split-Hash Content-Addressed AST Hashing (FNV-1a 64-bit)
+// Keeps KV-cache prefix stable by separating signature hash from body hash.
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitHash {
+    pub sig_hash: u64,
+    pub body_hash: u64,
+}
+
+fn fnv1a_init() -> u64 {
+    0xcbf29ce484222325
+}
+
+fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn hash_type(mut h: u64, ty: &TypeExpr) -> u64 {
+    h = fnv1a_mix(h, ty.display_str().as_bytes());
+    fnv1a_mix(h, b"|")
+}
+
+fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String]) -> u64 {
+    match &expr.kind {
+        ExprKind::Int(v) => fnv1a_mix(fnv1a_mix(h, b"I"), &v.to_le_bytes()),
+        ExprKind::Float(v) => fnv1a_mix(fnv1a_mix(h, b"F"), &v.to_bits().to_le_bytes()),
+        ExprKind::Bool(b) => fnv1a_mix(h, if *b { b"B1" } else { b"B0" }),
+        ExprKind::Str(s) => fnv1a_mix(fnv1a_mix(h, b"S"), s.as_bytes()),
+        ExprKind::Var(name) => {
+            if let Some(idx) = env.iter().rposition(|n| n == name) {
+                fnv1a_mix(fnv1a_mix(h, b"V#"), &(idx as u32).to_le_bytes())
+            } else {
+                fnv1a_mix(fnv1a_mix(h, b"G:"), name.as_bytes())
+            }
+        }
+        ExprKind::Unary { op, expr } => {
+            h = fnv1a_mix(h, match op { UnOp::Neg => b"U-", UnOp::Not => b"U!" });
+            hash_expr_alpha(h, expr, env)
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            h = fnv1a_mix(h, op.as_str().as_bytes());
+            h = hash_expr_alpha(h, lhs, env);
+            hash_expr_alpha(h, rhs, env)
+        }
+        ExprKind::Call { callee, args } => {
+            h = fnv1a_mix(fnv1a_mix(h, b"C:"), callee.as_bytes());
+            for a in args {
+                h = hash_expr_alpha(h, a, env);
+            }
+            h
+        }
+        ExprKind::Field { target, field } => {
+            h = fnv1a_mix(fnv1a_mix(h, b"."), field.as_bytes());
+            hash_expr_alpha(h, target, env)
+        }
+        ExprKind::StructInit { ty_name, fields } => {
+            h = fnv1a_mix(fnv1a_mix(h, b"N:"), ty_name.as_bytes());
+            for (k, v) in fields {
+                h = fnv1a_mix(h, k.as_bytes());
+                h = hash_expr_alpha(h, v, env);
+            }
+            h
+        }
+        ExprKind::ListLit(elems) => {
+            h = fnv1a_mix(h, b"L[");
+            for el in elems {
+                h = hash_expr_alpha(h, el, env);
+            }
+            fnv1a_mix(h, b"]")
+        }
+        ExprKind::Index { target, index } => {
+            h = fnv1a_mix(h, b"IDX");
+            h = hash_expr_alpha(h, target, env);
+            hash_expr_alpha(h, index, env)
+        }
+        ExprKind::EnumVariant { enum_name, variant } => {
+            h = fnv1a_mix(fnv1a_mix(h, b"EV:"), enum_name.as_bytes());
+            fnv1a_mix(fnv1a_mix(h, b"::"), variant.as_bytes())
+        }
+        ExprKind::Try(inner) => hash_expr_alpha(fnv1a_mix(h, b"?"), inner, env),
+    }
+}
+
+fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>) -> u64 {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, ownership, ty, value, .. } => {
+                h = fnv1a_mix(h, b"LET");
+                h = fnv1a_mix(h, &[*ownership as u8]);
+                if let Some(t) = ty {
+                    h = hash_type(h, t);
+                }
+                h = hash_expr_alpha(h, value, env);
+                env.push(name.clone());
+            }
+            Stmt::Assign { name, value, .. } => {
+                h = fnv1a_mix(h, b"SET");
+                if let Some(idx) = env.iter().rposition(|n| n == name) {
+                    h = fnv1a_mix(h, &(idx as u32).to_le_bytes());
+                } else {
+                    h = fnv1a_mix(h, name.as_bytes());
+                }
+                h = hash_expr_alpha(h, value, env);
+            }
+            Stmt::Guard { cond, else_stmt, .. } => {
+                h = fnv1a_mix(h, b"GRD");
+                h = hash_expr_alpha(h, cond, env);
+                h = hash_stmts_alpha(h, std::slice::from_ref(else_stmt.as_ref()), env);
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                h = fnv1a_mix(h, b"IF");
+                h = hash_expr_alpha(h, cond, env);
+                let mark = env.len();
+                h = hash_stmts_alpha(h, then_body, env);
+                env.truncate(mark);
+                h = hash_stmts_alpha(h, else_body, env);
+                env.truncate(mark);
+            }
+            Stmt::While { cond, body, .. } => {
+                h = fnv1a_mix(h, b"WHL");
+                h = hash_expr_alpha(h, cond, env);
+                let mark = env.len();
+                h = hash_stmts_alpha(h, body, env);
+                env.truncate(mark);
+            }
+            Stmt::ForRange { var, start, end, body, .. } => {
+                h = fnv1a_mix(h, b"FOR");
+                h = hash_expr_alpha(h, start, env);
+                h = hash_expr_alpha(h, end, env);
+                let mark = env.len();
+                env.push(var.clone());
+                h = hash_stmts_alpha(h, body, env);
+                env.truncate(mark);
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                h = fnv1a_mix(h, b"MCH");
+                h = hash_expr_alpha(h, scrutinee, env);
+                for arm in arms {
+                    match &arm.pattern {
+                        MatchPattern::EnumVariant { enum_name, variant } => {
+                            h = fnv1a_mix(fnv1a_mix(h, b"ARM:"), enum_name.as_bytes());
+                            h = fnv1a_mix(fnv1a_mix(h, b"::"), variant.as_bytes());
+                        }
+                        MatchPattern::Wildcard => {
+                            h = fnv1a_mix(h, b"ARM:_");
+                        }
+                    }
+                    let mark = env.len();
+                    h = hash_stmts_alpha(h, &arm.body, env);
+                    env.truncate(mark);
+                }
+            }
+            Stmt::Return { value, .. } => {
+                h = fnv1a_mix(h, b"RET");
+                if let Some(v) = value {
+                    h = hash_expr_alpha(h, v, env);
+                }
+            }
+            Stmt::Fail { value, .. } => {
+                h = fnv1a_mix(h, b"FAIL");
+                h = hash_expr_alpha(h, value, env);
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                h = hash_expr_alpha(fnv1a_mix(h, b"E"), expr, env);
+            }
+        }
+    }
+    h
+}
+
+pub fn split_hash_fn(f: &FnDecl) -> SplitHash {
+    let mut sh = fnv1a_init();
+    sh = fnv1a_mix(sh, f.name.as_bytes());
+    let mut env = Vec::new();
+    for p in &f.params {
+        sh = fnv1a_mix(sh, &[p.ownership as u8]);
+        sh = hash_type(sh, &p.ty);
+        env.push(p.name.clone());
+    }
+    let mut effs = f.effects.clone();
+    effs.sort();
+    for e in &effs {
+        sh = fnv1a_mix(sh, b"@");
+        sh = fnv1a_mix(sh, e.as_bytes());
+    }
+    sh = hash_type(sh, &f.ret_ty);
+    for c in &f.pre_conds {
+        sh = hash_expr_alpha(fnv1a_mix(sh, b"PRE"), c, &env);
+    }
+    for c in &f.post_conds {
+        sh = hash_expr_alpha(fnv1a_mix(sh, b"POST"), c, &env);
+    }
+
+    let bh = hash_stmts_alpha(fnv1a_init(), &f.body, &mut env);
+    SplitHash { sig_hash: sh, body_hash: bh }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_span() -> Span {
+        Span { start: 0, end: 0, line: 1, col: 1 }
+    }
+
+    #[test]
+    fn split_hash_alpha_invariant_for_range_and_list() {
+        let sp = dummy_span();
+        let make_fn = |var_name: &str| FnDecl {
+            name: "sum".into(),
+            params: vec![Param {
+                name: "xs".into(),
+                ownership: Ownership::Let,
+                ty: TypeExpr::Named("List".into(), vec![TypeExpr::Int]),
+                span: sp,
+            }],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::ForRange {
+                var: var_name.into(),
+                start: Expr { kind: ExprKind::Int(0), span: sp },
+                end: Expr {
+                    kind: ExprKind::Call {
+                        callee: "len".into(),
+                        args: vec![Expr { kind: ExprKind::Var("xs".into()), span: sp }],
+                    },
+                    span: sp,
+                },
+                body: vec![Stmt::ExprStmt {
+                    expr: Expr {
+                        kind: ExprKind::Index {
+                            target: Box::new(Expr { kind: ExprKind::Var("xs".into()), span: sp }),
+                            index: Box::new(Expr { kind: ExprKind::Var(var_name.into()), span: sp }),
+                        },
+                        span: sp,
+                    },
+                    span: sp,
+                }],
+                span: sp,
+            }],
+            span: sp,
+        };
+        let h1 = split_hash_fn(&make_fn("i"));
+        let h2 = split_hash_fn(&make_fn("idx"));
+        assert_eq!(h1.sig_hash, h2.sig_hash);
+        assert_eq!(h1.body_hash, h2.body_hash);
+    }
+
+    #[test]
+    fn split_hash_v03_option_result_map_and_try() {
+        let sp = dummy_span();
+        let opt_ty = TypeExpr::Named("Option".into(), vec![TypeExpr::Int]);
+        let res_ty = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
+        let map_ty = TypeExpr::Named("Map".into(), vec![TypeExpr::Str, TypeExpr::Int]);
+        assert_eq!(opt_ty.display_str(), "Option[int]");
+        assert_eq!(res_ty.display_str(), "Result[int, str]");
+        assert_eq!(map_ty.display_str(), "Map[str, int]");
+
+        let make_fn = |var_name: &str| FnDecl {
+            name: "lookup".into(),
+            params: vec![Param {
+                name: "m".into(),
+                ownership: Ownership::Let,
+                ty: map_ty.clone(),
+                span: sp,
+            }],
+            effects: vec![],
+            ret_ty: opt_ty.clone(),
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![
+                Stmt::Let {
+                    name: var_name.into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: Expr {
+                        kind: ExprKind::Try(Box::new(Expr {
+                            kind: ExprKind::Call {
+                                callee: "map_get".into(),
+                                args: vec![
+                                    Expr { kind: ExprKind::Var("m".into()), span: sp },
+                                    Expr { kind: ExprKind::Str("k".into()), span: sp },
+                                ],
+                            },
+                            span: sp,
+                        })),
+                        span: sp,
+                    },
+                    span: sp,
+                },
+                Stmt::Return {
+                    value: Some(Expr {
+                        kind: ExprKind::Call {
+                            callee: "Some".into(),
+                            args: vec![Expr { kind: ExprKind::Var(var_name.into()), span: sp }],
+                        },
+                        span: sp,
+                    }),
+                    span: sp,
+                },
+            ],
+            span: sp,
+        };
+        let h1 = split_hash_fn(&make_fn("v"));
+        let h2 = split_hash_fn(&make_fn("found"));
+        assert_eq!(h1.sig_hash, h2.sig_hash);
+        assert_eq!(h1.body_hash, h2.body_hash);
+    }
+}

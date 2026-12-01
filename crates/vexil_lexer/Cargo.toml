@@ -1,0 +1,5 @@
+[package]
+name = "vexil_lexer"
+version = "0.1.0"
+edition = "2021"
+description = "Certified 1-token BPE lexicon scanner for Vexil (.vxl)"

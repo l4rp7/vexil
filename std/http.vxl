@@ -1,0 +1,19 @@
+mod std_http;
+
+fn http_ok_get(url: str) @[net] -> Result[str, str] {
+	let body = http_get(url)?;
+	let code = http_status(body);
+	if code >= 400 {
+		return Err(str_concat("http error status ", int_to_str(code)));
+	}
+	return Ok(body);
+}
+
+fn http_ok_post(url: str, payload: str) @[net] -> Result[str, str] {
+	let body = http_post(url, payload)?;
+	let code = http_status(body);
+	if code >= 400 {
+		return Err(str_concat("http error status ", int_to_str(code)));
+	}
+	return Ok(body);
+}

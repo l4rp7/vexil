@@ -1,0 +1,68 @@
+mod v07_concurrency;
+
+type RangeJob {
+	start: int;
+	end: int;
+}
+
+fn sum_range_worker(job: RangeJob) -> int {
+	mut acc = 0;
+	for i in job.start..job.end {
+		acc = acc + i;
+	}
+	return acc;
+}
+
+fn double_worker(x: int) -> int {
+	return x * 2;
+}
+
+fn run_parallel_sum() @[async] -> int {
+	let t1: Task[int] = spawn_task(sum_range_worker, new RangeJob { start: 1, end: 51 });
+	let t2: Task[int] = spawn_task(sum_range_worker, new RangeJob { start: 51, end: 101 });
+	let s1 = join_task(t1);
+	let s2 = join_task(t2);
+	return s1 + s2;
+}
+
+fn main() @[io, async] -> int {
+	let total = run_parallel_sum();
+	print(total);
+	return 0;
+}
+
+test "v07_channel_producer_consumer" {
+	let ch: Channel[int] = chan_new(4);
+	assert(chan_send(ch, 10));
+	assert(chan_send(ch, 20));
+	assert(chan_send(ch, 30));
+	assert(chan_len(ch) == 3);
+	let a = chan_recv(ch);
+	let b = chan_recv(ch);
+	let c = chan_recv(ch);
+	chan_close(ch);
+	let d = chan_recv(ch);
+	assert(is_some(a) and unwrap_or(a, 0) == 10);
+	assert(is_some(b) and unwrap_or(b, 0) == 20);
+	assert(is_some(c) and unwrap_or(c, 0) == 30);
+	assert(is_none(d));
+}
+
+test "v07_parallel_worker_fanout_join" {
+	let total = run_parallel_sum();
+	assert(total == 5050);
+}
+
+test "v07_structured_scope_multi_task_pipeline" {
+	let ch: Channel[int] = chan_new(4);
+	let t1: Task[int] = spawn_task(double_worker, 15);
+	let t2: Task[int] = spawn_task(double_worker, 25);
+	let r1 = join_task(t1);
+	let r2 = join_task(t2);
+	assert(chan_send(ch, r1));
+	assert(chan_send(ch, r2));
+	let v1 = unwrap_or(chan_recv(ch), 0);
+	let v2 = unwrap_or(chan_recv(ch), 0);
+	chan_close(ch);
+	assert(v1 + v2 == 80);
+}

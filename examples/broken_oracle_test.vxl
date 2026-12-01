@@ -1,0 +1,10 @@
+mod broken;
+
+fn pure_calc(x: int) -> int {
+	let total = x + 10;
+	total = total + 5;
+	let y = totl + 1;
+	let z = y + y;
+	print(z);
+	return z;
+}

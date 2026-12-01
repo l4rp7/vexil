@@ -1,0 +1,8 @@
+[package]
+name = "vexil_codegen_wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Direct pure-Rust WebAssembly 2.0 binary emitter for Vexil (.vxl)"
+
+[dependencies]
+vexil_ast = { path = "../vexil_ast" }
