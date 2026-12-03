@@ -623,14 +623,19 @@ impl CodegenCtx {
 fn emit_list_helper(elem_ty: &TypeExpr, out: &mut String) {
     let m = c_mangle(elem_ty);
     let ct = c_type(elem_ty);
+    let src_ct = if ct.starts_with("const ") {
+        format!("{} const", ct)
+    } else {
+        format!("const {}", ct)
+    };
     let lname = format!("vxl_list_{}", m);
     out.push_str(&format!(
         "typedef struct {lname} {{\n  {ct}* data;\n  int64_t len;\n}} {lname};\n",
         lname = lname, ct = ct
     ));
     out.push_str(&format!(
-        "static inline {lname} {lname}_new(int64_t n, const {ct}* src) {{\n  {ct}* buf = (n > 0) ? ({ct}*)malloc((size_t)n * sizeof({ct})) : NULL;\n  if (buf && src) {{ memcpy(buf, src, (size_t)n * sizeof({ct})); }}\n  return ({lname}){{ .data = buf, .len = n }};\n}}\n",
-        lname = lname, ct = ct
+        "static inline {lname} {lname}_new(int64_t n, {src_ct}* src) {{\n  {ct}* buf = (n > 0) ? ({ct}*)malloc((size_t)n * sizeof({ct})) : NULL;\n  if (buf && src) {{ memcpy(buf, src, (size_t)n * sizeof({ct})); }}\n  return ({lname}){{ .data = buf, .len = n }};\n}}\n",
+        lname = lname, ct = ct, src_ct = src_ct
     ));
     out.push_str(&format!(
         "static inline {ct} {lname}_get({lname} xs, int64_t idx) {{\n  if (idx < 0 || idx >= xs.len) {{ fprintf(stderr, \"VEXIL INDEX OUT OF BOUNDS: %lld (len=%lld)\\n\", (long long)idx, (long long)xs.len); exit(1); }}\n  return xs.data[idx];\n}}\n",
@@ -1777,7 +1782,14 @@ fn emit_expr_with_tries(
                     .iter()
                     .map(|el| emit_expr_with_tries(el, Some(&elem_ty), ret_ty, ind, tmp_id, ctx, vars, pre_out))
                     .collect();
-                format!("vxl_list_{}_new({}LL, (const {}[]){{ {} }})", m, elems.len(), ct, rendered.join(", "))
+                {
+                    let arr_ct = if ct.starts_with("const ") {
+                        format!("{} const", ct)
+                    } else {
+                        format!("const {}", ct)
+                    };
+                    format!("vxl_list_{}_new({}LL, ({}[]){{ {} }})", m, elems.len(), arr_ct, rendered.join(", "))
+                }
             }
         }
         ExprKind::Index { target, index } => {

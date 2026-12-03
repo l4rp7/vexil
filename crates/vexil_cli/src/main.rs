@@ -44,6 +44,21 @@ fn load_vxl_source(path: &str) -> String {
     }
 }
 
+fn default_out_bin_path() -> String {
+    let fname = format!("vxl_out_{}", process::id());
+    if let Ok(cwd) = env::current_dir() {
+        let target_dir = cwd.join("target");
+        if target_dir.is_dir() || fs::create_dir_all(&target_dir).is_ok() {
+            let probe = target_dir.join(format!(".vxl_probe_{}", process::id()));
+            if fs::write(&probe, b"").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return target_dir.join(&fname).to_string_lossy().into_owned();
+            }
+        }
+    }
+    env::temp_dir().join(&fname).to_string_lossy().into_owned()
+}
+
 fn find_c_compiler() -> &'static str {
     if Command::new("clang").arg("--version").output().is_ok() {
         "clang"
@@ -322,7 +337,7 @@ fn main() {
             let test_mode = subcmd == "test";
             let c_code = vexil_codegen_c::emit_c(&module, &decisions, test_mode);
             let out_bin = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned()
-                .unwrap_or_else(|| format!("/working_dir/c_c32684163e7b542a/vexil/target/vxl_out_{}", process::id()));
+                .unwrap_or_else(default_out_bin_path);
 
             if let Err(e) = compile_c_to_bin(&c_code, &out_bin) {
                 eprintln!("Native build error: {}", e);

@@ -1,0 +1,223 @@
+mod v09_selfhost_codegen;
+
+type EmitRes {
+	ok: bool;
+	code: str;
+	pos: int;
+}
+
+fn c_skip_ws(s: str, pos: int) -> int {
+	let n = str_len(s);
+	mut i = pos;
+	while i < n {
+		let c = str_slice(s, i, i + 1);
+		if str_eq(c, " ") or str_eq(c, "\t") or str_eq(c, "\n") or str_eq(c, "\r") {
+			i = i + 1;
+		} else {
+			return i;
+		}
+	}
+	return i;
+}
+
+fn c_is_digit(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("0123456789", c);
+}
+
+fn c_is_ident_start(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c);
+}
+
+fn c_is_ident(c: str) -> bool {
+	if str_len(c) != 1 { return false; }
+	return str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789", c);
+}
+
+fn emit_primary(s: str, pos: int, env: Map[str, int]) -> EmitRes {
+	let n = str_len(s);
+	mut i = c_skip_ws(s, pos);
+	if i >= n { return new EmitRes { ok: false, code: "", pos: i }; }
+	let c = str_slice(s, i, i + 1);
+	if str_eq(c, "-") {
+		let inner = emit_primary(s, i + 1, env);
+		if not inner.ok { return inner; }
+		let out = str_concat(str_concat("(-", inner.code), ")");
+		return new EmitRes { ok: true, code: out, pos: inner.pos };
+	}
+	if str_eq(c, "(") {
+		let inner = emit_expr(s, i + 1, env);
+		if not inner.ok { return inner; }
+		let j = c_skip_ws(s, inner.pos);
+		if j >= n or not str_eq(str_slice(s, j, j + 1), ")") {
+			return new EmitRes { ok: false, code: "", pos: j };
+		}
+		return new EmitRes { ok: true, code: inner.code, pos: j + 1 };
+	}
+	if c_is_digit(c) {
+		let start = i;
+		while i < n and c_is_digit(str_slice(s, i, i + 1)) {
+			i = i + 1;
+		}
+		let lit = str_concat(str_slice(s, start, i), "LL");
+		return new EmitRes { ok: true, code: lit, pos: i };
+	}
+	if c_is_ident_start(c) {
+		let start = i;
+		while i < n and c_is_ident(str_slice(s, i, i + 1)) {
+			i = i + 1;
+		}
+		let name = str_slice(s, start, i);
+		if map_has(env, name) {
+			return new EmitRes { ok: true, code: name, pos: i };
+		}
+		return new EmitRes { ok: false, code: "", pos: start };
+	}
+	return new EmitRes { ok: false, code: "", pos: i };
+}
+
+fn emit_term(s: str, pos: int, env: Map[str, int]) -> EmitRes {
+	let n = str_len(s);
+	mut cur = emit_primary(s, pos, env);
+	if not cur.ok { return cur; }
+	mut running = true;
+	while running {
+		let i = c_skip_ws(s, cur.pos);
+		if i < n {
+			let op = str_slice(s, i, i + 1);
+			if str_eq(op, "*") or str_eq(op, "/") {
+				let rhs = emit_primary(s, i + 1, env);
+				if not rhs.ok { return rhs; }
+				let mid = str_concat(str_concat(" ", op), " ");
+				let combined = str_concat(str_concat("(", cur.code), str_concat(mid, str_concat(rhs.code, ")")));
+				cur = new EmitRes { ok: true, code: combined, pos: rhs.pos };
+			} else {
+				running = false;
+			}
+		} else {
+			running = false;
+		}
+	}
+	return cur;
+}
+
+fn emit_expr(s: str, pos: int, env: Map[str, int]) -> EmitRes {
+	let n = str_len(s);
+	mut cur = emit_term(s, pos, env);
+	if not cur.ok { return cur; }
+	mut running = true;
+	while running {
+		let i = c_skip_ws(s, cur.pos);
+		if i < n {
+			let op = str_slice(s, i, i + 1);
+			if str_eq(op, "+") or str_eq(op, "-") {
+				let rhs = emit_term(s, i + 1, env);
+				if not rhs.ok { return rhs; }
+				let mid = str_concat(str_concat(" ", op), " ");
+				let combined = str_concat(str_concat("(", cur.code), str_concat(mid, str_concat(rhs.code, ")")));
+				cur = new EmitRes { ok: true, code: combined, pos: rhs.pos };
+			} else {
+				running = false;
+			}
+		} else {
+			running = false;
+		}
+	}
+	return cur;
+}
+
+fn compile_to_c11(src: str) -> Result[str, str] {
+	let n = str_len(src);
+	let env: Map[str, int] = map_new();
+	mut body = "";
+	mut i = c_skip_ws(src, 0);
+	mut has_return = false;
+	while i < n {
+		if i + 4 <= n and str_eq(str_slice(src, i, i + 4), "let ") {
+			i = c_skip_ws(src, i + 4);
+			let name_start = i;
+			while i < n and c_is_ident(str_slice(src, i, i + 1)) { i = i + 1; }
+			if i == name_start { return Err("expected identifier after let"); }
+			let var_name = str_slice(src, name_start, i);
+			i = c_skip_ws(src, i);
+			if i >= n or not str_eq(str_slice(src, i, i + 1), "=") {
+				return Err("expected `=` in let binding");
+			}
+			let r = emit_expr(src, i + 1, env);
+			if not r.ok { return Err("failed to compile let initializer"); }
+			map_set(env, var_name, 1);
+			let stmt_c = str_concat(str_concat("  int64_t ", var_name), str_concat(" = ", str_concat(r.code, ";\n")));
+			body = str_concat(body, stmt_c);
+			i = c_skip_ws(src, r.pos);
+			if i < n and str_eq(str_slice(src, i, i + 1), ";") { i = i + 1; }
+			i = c_skip_ws(src, i);
+		} else {
+			if i + 7 <= n and str_eq(str_slice(src, i, i + 7), "return ") {
+				let r = emit_expr(src, i + 7, env);
+				if not r.ok { return Err("failed to compile return expression"); }
+				let stmt_c = str_concat(str_concat("  return ", r.code), ";\n");
+				body = str_concat(body, stmt_c);
+				has_return = true;
+				i = c_skip_ws(src, r.pos);
+				if i < n and str_eq(str_slice(src, i, i + 1), ";") { i = i + 1; }
+				i = c_skip_ws(src, i);
+			} else {
+				return Err("unexpected statement");
+			}
+		}
+	}
+	if not has_return {
+		return Err("missing return statement");
+	}
+	let header = "#include <stdint.h>\nint64_t vxl_compiled(void) {\n";
+	let full = str_concat(header, str_concat(body, "}\n"));
+	return Ok(full);
+}
+
+fn main() @[io] -> int {
+	let prog = "let x = 6; let y = x * 7; return y + (10 - 2) / 2;";
+	print(str_len(unwrap_or(compile_to_c11(prog), "")));
+	return 0;
+}
+
+test "v09_codegen_emits_c11_header_and_return" {
+	let res = compile_to_c11("return 42;");
+	assert(is_ok(res));
+	let c = unwrap_or(res, "");
+	assert(str_contains(c, "#include <stdint.h>"));
+	assert(str_contains(c, "int64_t vxl_compiled(void)"));
+	assert(str_contains(c, "  return 42LL;\n"));
+}
+
+test "v09_codegen_operator_precedence_and_parens" {
+	let res = compile_to_c11("return (2 + 3) * 4 - 1;");
+	assert(is_ok(res));
+	let c = unwrap_or(res, "");
+	assert(str_contains(c, "return (((2LL + 3LL) * 4LL) - 1LL);"));
+}
+
+test "v09_codegen_let_bindings_and_env" {
+	let res = compile_to_c11("let a = 6; let b = a * 7; return b + 1;");
+	assert(is_ok(res));
+	let c = unwrap_or(res, "");
+	assert(str_contains(c, "int64_t a = 6LL;"));
+	assert(str_contains(c, "int64_t b = (a * 7LL);"));
+	assert(str_contains(c, "return (b + 1LL);"));
+}
+
+test "v09_codegen_unary_negation_and_multi_stmt" {
+	let res = compile_to_c11("let x = -5; let y = x + 12 * 2; return -y;");
+	assert(is_ok(res));
+	let c = unwrap_or(res, "");
+	assert(str_contains(c, "int64_t x = (-5LL);"));
+	assert(str_contains(c, "int64_t y = (x + (12LL * 2LL));"));
+	assert(str_contains(c, "return (-y);"));
+}
+
+test "v09_codegen_rejects_undeclared_var_and_bad_syntax" {
+	assert(is_err(compile_to_c11("return nope + 1;")));
+	assert(is_err(compile_to_c11("return (1 + 2;")));
+	assert(is_err(compile_to_c11("let x 5; return x;")));
+	assert(is_err(compile_to_c11("")));
+}
