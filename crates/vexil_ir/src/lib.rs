@@ -49,7 +49,7 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
     fn walk_expr(e: &Expr, fname: &str, feat: &mut FnFeatures) {
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
-                feat.arith_count += 1;
+                feat.arith_count = feat.arith_count.saturating_add(1);
                 walk_expr(lhs, fname, feat);
                 walk_expr(rhs, fname, feat);
             }
@@ -57,11 +57,11 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
                 walk_expr(expr, fname, feat);
             }
             ExprKind::Try(expr) => {
-                feat.branch_count += 1;
+                feat.branch_count = feat.branch_count.saturating_add(1);
                 walk_expr(expr, fname, feat);
             }
             ExprKind::Call { callee, args } => {
-                feat.call_count += 1;
+                feat.call_count = feat.call_count.saturating_add(1);
                 if callee == fname { feat.is_recursive = 1; }
                 for a in args { walk_expr(a, fname, feat); }
             }
@@ -80,35 +80,35 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
     }
     fn walk_stmts(stmts: &[Stmt], fname: &str, feat: &mut FnFeatures) {
         for s in stmts {
-            feat.stmt_count += 1;
+            feat.stmt_count = feat.stmt_count.saturating_add(1);
             match s {
                 Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Fail { value, .. } => {
                     walk_expr(value, fname, feat);
                 }
                 Stmt::Guard { cond, else_stmt, .. } => {
-                    feat.branch_count += 1;
+                    feat.branch_count = feat.branch_count.saturating_add(1);
                     walk_expr(cond, fname, feat);
                     walk_stmts(std::slice::from_ref(else_stmt.as_ref()), fname, feat);
                 }
                 Stmt::If { cond, then_body, else_body, .. } => {
-                    feat.branch_count += 1;
+                    feat.branch_count = feat.branch_count.saturating_add(1);
                     walk_expr(cond, fname, feat);
                     walk_stmts(then_body, fname, feat);
                     walk_stmts(else_body, fname, feat);
                 }
                 Stmt::While { cond, body, .. } => {
-                    feat.loop_count += 1;
+                    feat.loop_count = feat.loop_count.saturating_add(1);
                     walk_expr(cond, fname, feat);
                     walk_stmts(body, fname, feat);
                 }
                 Stmt::ForRange { start, end, body, .. } => {
-                    feat.loop_count += 1;
+                    feat.loop_count = feat.loop_count.saturating_add(1);
                     walk_expr(start, fname, feat);
                     walk_expr(end, fname, feat);
                     walk_stmts(body, fname, feat);
                 }
                 Stmt::Match { scrutinee, arms, .. } => {
-                    feat.branch_count += arms.len() as i32;
+                    feat.branch_count = feat.branch_count.saturating_add(arms.len() as i32);
                     walk_expr(scrutinee, fname, feat);
                     for arm in arms {
                         walk_stmts(&arm.body, fname, feat);
@@ -194,6 +194,26 @@ fn decide_passes(f: &FnDecl, mode: OptPolicyMode) -> OptDecision {
     }
 }
 
+/// Returns true only when `e` is guaranteed side-effect-free, non-trapping, and
+/// does not perform early-return (`?`), calls, division/modulo, or bounds-checked indexing.
+fn is_pure_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Var(_)
+        | ExprKind::EnumVariant { .. } => true,
+        ExprKind::Unary { expr, .. } | ExprKind::Field { target: expr, .. } => is_pure_expr(expr),
+        ExprKind::Binary { op, lhs, rhs } => {
+            !matches!(op, BinOp::Div | BinOp::Mod) && is_pure_expr(lhs) && is_pure_expr(rhs)
+        }
+        ExprKind::StructInit { fields, .. } => fields.iter().all(|(_, v)| is_pure_expr(v)),
+        ExprKind::ListLit(elems) => elems.iter().all(is_pure_expr),
+        ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Try(_) => false,
+    }
+}
+
 /// Semantics-preserving constant folding + e-graph-style algebraic peephole simplification.
 fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
     match &mut e.kind {
@@ -207,14 +227,14 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
         ExprKind::Binary { op, lhs, rhs } => {
             opt_expr(lhs, folds, rewrites);
             opt_expr(rhs, folds, rewrites);
-            // Constant folding
+            // Constant folding (guard i64::MIN / -1 and i64::MIN % -1 to prevent Rust panic)
             if let (ExprKind::Int(a), ExprKind::Int(b)) = (&lhs.kind, &rhs.kind) {
                 let folded = match op {
                     BinOp::Add => Some(ExprKind::Int(a.wrapping_add(*b))),
                     BinOp::Sub => Some(ExprKind::Int(a.wrapping_sub(*b))),
                     BinOp::Mul => Some(ExprKind::Int(a.wrapping_mul(*b))),
-                    BinOp::Div if *b != 0 => Some(ExprKind::Int(a / b)),
-                    BinOp::Mod if *b != 0 => Some(ExprKind::Int(a % b)),
+                    BinOp::Div if *b != 0 && !(*a == i64::MIN && *b == -1) => Some(ExprKind::Int(a / b)),
+                    BinOp::Mod if *b != 0 && !(*a == i64::MIN && *b == -1) => Some(ExprKind::Int(a % b)),
                     BinOp::Eq => Some(ExprKind::Bool(a == b)),
                     BinOp::Ne => Some(ExprKind::Bool(a != b)),
                     BinOp::Lt => Some(ExprKind::Bool(a < b)),
@@ -229,14 +249,15 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
                     return;
                 }
             }
-            // Algebraic identity rewrites (strictly semantics-preserving)
+            // Algebraic identity rewrites (strictly semantics-preserving: never drop impure operands)
             let replacement = match (*op, &lhs.kind, &rhs.kind) {
                 (BinOp::Add, _, ExprKind::Int(0)) => Some(lhs.kind.clone()),
                 (BinOp::Add, ExprKind::Int(0), _) => Some(rhs.kind.clone()),
                 (BinOp::Sub, _, ExprKind::Int(0)) => Some(lhs.kind.clone()),
                 (BinOp::Mul, _, ExprKind::Int(1)) => Some(lhs.kind.clone()),
                 (BinOp::Mul, ExprKind::Int(1), _) => Some(rhs.kind.clone()),
-                (BinOp::Mul, _, ExprKind::Int(0)) | (BinOp::Mul, ExprKind::Int(0), _) => Some(ExprKind::Int(0)),
+                (BinOp::Mul, _, ExprKind::Int(0)) if is_pure_expr(lhs) => Some(ExprKind::Int(0)),
+                (BinOp::Mul, ExprKind::Int(0), _) if is_pure_expr(rhs) => Some(ExprKind::Int(0)),
                 _ => None,
             };
             if let Some(k) = replacement {
@@ -264,43 +285,45 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
     }
 }
 
-fn opt_stmts(stmts: &mut Vec<Stmt>, folds: &mut usize, rewrites: &mut usize) {
-    for s in stmts.iter_mut() {
-        match s {
-            Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Fail { value, .. } => {
-                opt_expr(value, folds, rewrites);
-            }
-            Stmt::Guard { cond, else_stmt, .. } => {
-                opt_expr(cond, folds, rewrites);
-                let mut tmp = vec![*else_stmt.clone()];
-                opt_stmts(&mut tmp, folds, rewrites);
-                *else_stmt = Box::new(tmp.remove(0));
-            }
-            Stmt::If { cond, then_body, else_body, .. } => {
-                opt_expr(cond, folds, rewrites);
-                opt_stmts(then_body, folds, rewrites);
-                opt_stmts(else_body, folds, rewrites);
-            }
-            Stmt::While { cond, body, .. } => {
-                opt_expr(cond, folds, rewrites);
-                opt_stmts(body, folds, rewrites);
-            }
-            Stmt::ForRange { start, end, body, .. } => {
-                opt_expr(start, folds, rewrites);
-                opt_expr(end, folds, rewrites);
-                opt_stmts(body, folds, rewrites);
-            }
-            Stmt::Match { scrutinee, arms, .. } => {
-                opt_expr(scrutinee, folds, rewrites);
-                for arm in arms.iter_mut() {
-                    opt_stmts(&mut arm.body, folds, rewrites);
-                }
-            }
-            Stmt::Return { value: Some(v), .. } | Stmt::ExprStmt { expr: v, .. } => {
-                opt_expr(v, folds, rewrites);
-            }
-            Stmt::Return { value: None, .. } => {}
+fn opt_stmt(s: &mut Stmt, folds: &mut usize, rewrites: &mut usize) {
+    match s {
+        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Fail { value, .. } => {
+            opt_expr(value, folds, rewrites);
         }
+        Stmt::Guard { cond, else_stmt, .. } => {
+            opt_expr(cond, folds, rewrites);
+            opt_stmt(else_stmt, folds, rewrites);
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            opt_expr(cond, folds, rewrites);
+            opt_stmts(then_body, folds, rewrites);
+            opt_stmts(else_body, folds, rewrites);
+        }
+        Stmt::While { cond, body, .. } => {
+            opt_expr(cond, folds, rewrites);
+            opt_stmts(body, folds, rewrites);
+        }
+        Stmt::ForRange { start, end, body, .. } => {
+            opt_expr(start, folds, rewrites);
+            opt_expr(end, folds, rewrites);
+            opt_stmts(body, folds, rewrites);
+        }
+        Stmt::Match { scrutinee, arms, .. } => {
+            opt_expr(scrutinee, folds, rewrites);
+            for arm in arms.iter_mut() {
+                opt_stmts(&mut arm.body, folds, rewrites);
+            }
+        }
+        Stmt::Return { value: Some(v), .. } | Stmt::ExprStmt { expr: v, .. } => {
+            opt_expr(v, folds, rewrites);
+        }
+        Stmt::Return { value: None, .. } => {}
+    }
+}
+
+fn opt_stmts(stmts: &mut [Stmt], folds: &mut usize, rewrites: &mut usize) {
+    for s in stmts.iter_mut() {
+        opt_stmt(s, folds, rewrites);
     }
 }
 
@@ -600,5 +623,129 @@ mod tests {
         assert_eq!(decs.len(), 1);
         assert_eq!(decs[0].algebraic_rewrites, 3);
         assert_eq!(decs[0].const_folds, 0);
+    }
+
+    #[test]
+    fn const_fold_does_not_panic_on_i64_min_div_and_mod_neg_one() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let mut m = Module {
+            name: None,
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "edge_div_mod".into(),
+                params: vec![],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "d".into(),
+                        ownership: Ownership::Let,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Div,
+                                lhs: Box::new(Expr { kind: ExprKind::Int(i64::MIN), span: sp }),
+                                rhs: Box::new(Expr { kind: ExprKind::Int(-1), span: sp }),
+                            },
+                            span: sp,
+                        },
+                        span: sp,
+                    },
+                    Stmt::Return {
+                        value: Some(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Mod,
+                                lhs: Box::new(Expr { kind: ExprKind::Int(i64::MIN), span: sp }),
+                                rhs: Box::new(Expr { kind: ExprKind::Int(-1), span: sp }),
+                            },
+                            span: sp,
+                        }),
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            }],
+        };
+        let decs = optimize_module(&mut m, OptPolicyMode::Deterministic);
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].const_folds, 0);
+    }
+
+    #[test]
+    fn mul_zero_preserves_impure_call_and_trapping_div() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let mut m = Module {
+            name: None,
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "impure_mul0".into(),
+                params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
+                effects: vec!["io".into()],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "a".into(),
+                        ownership: Ownership::Let,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: "noisy".into(),
+                                        args: vec![Expr { kind: ExprKind::Var("x".into()), span: sp }],
+                                    },
+                                    span: sp,
+                                }),
+                                rhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                            },
+                            span: sp,
+                        },
+                        span: sp,
+                    },
+                    Stmt::Return {
+                        value: Some(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                                rhs: Box::new(Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Div,
+                                        lhs: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                                        rhs: Box::new(Expr { kind: ExprKind::Var("x".into()), span: sp }),
+                                    },
+                                    span: sp,
+                                }),
+                            },
+                            span: sp,
+                        }),
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            }],
+        };
+        let decs = optimize_module(&mut m, OptPolicyMode::Deterministic);
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].algebraic_rewrites, 0);
+        // Verify neither statement was folded to Int(0)
+        if let Stmt::Let { value, .. } = &m.functions[0].body[0] {
+            assert!(matches!(value.kind, ExprKind::Binary { op: BinOp::Mul, .. }));
+        } else {
+            panic!("expected Let");
+        }
+        if let Stmt::Return { value: Some(v), .. } = &m.functions[0].body[1] {
+            assert!(matches!(v.kind, ExprKind::Binary { op: BinOp::Mul, .. }));
+        } else {
+            panic!("expected Return");
+        }
     }
 }

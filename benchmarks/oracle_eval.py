@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Vexil Empirical 30-Case AI Self-Repair Oracle & Auto-Patch Eval Harness.
+Vexil Empirical 60-Case AI Self-Repair Oracle & Auto-Patch Eval Harness.
 
 Evaluates Vexil's compiler oracle (`vexil check --json`), contract verifier
 (`vexil verify`), and dual-theme spatial UI oracle (`vexil ui --diff-json`)
@@ -33,7 +33,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-VEXIL_BIN = REPO_ROOT / "target" / "release" / "vexil"
+import os
+def _resolve_vexil_bin() -> Path:
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        return Path(sys.argv[1])
+    if os.environ.get("CARGO_TARGET_DIR"):
+        cand = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "vexil"
+        if cand.exists():
+            return cand
+    cand2 = REPO_ROOT / "target" / "release" / "vexil"
+    if cand2.exists():
+        return cand2
+    return Path("/tmp/vexil_target/release/vexil")
+VEXIL_BIN = _resolve_vexil_bin()
 REPORT_PATH = REPO_ROOT / "benchmarks" / "ORACLE_EVAL_REPORT.md"
 LATENCY_RUNS = 3
 
@@ -697,6 +709,493 @@ fn token_label(k: TokenKind) -> str {
 }
 """,
         ),
+        EvalCase(
+            case_id="C31",
+            category="Missing @[io] on eprintln",
+            mode="check",
+            description="Calling eprintln without @[io] effect",
+            expected_codes=["VXL-E001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c31_eprintln_io;
+
+fn warn_user(msg: str) -> void {
+	eprintln(msg);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C32",
+            category="Missing @[io] on eprint",
+            mode="check",
+            description="Calling eprint without @[io] effect",
+            expected_codes=["VXL-E001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c32_eprint_io;
+
+fn warn_inline(msg: str) -> void {
+	eprint(msg);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C33",
+            category="Missing @[clock] on now_ms",
+            mode="check",
+            description="Calling now_ms() without @[clock] effect",
+            expected_codes=["VXL-E001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c33_clock;
+
+fn elapsed_since(start: int) -> int {
+	return now_ms() - start;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C34",
+            category="Missing @[fs] on fs_read",
+            mode="check",
+            description="Calling fs_read without @[fs] effect",
+            expected_codes=["VXL-E001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c34_fs_read;
+
+fn read_cfg(p: str) -> Result[str, str] {
+	return fs_read(p);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C35",
+            category="Missing @[fs] on fs_exists",
+            mode="check",
+            description="Calling fs_exists without @[fs] effect",
+            expected_codes=["VXL-E001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c35_fs_exists;
+
+fn has_cfg(p: str) -> bool {
+	return fs_exists(p);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C36",
+            category="Missing @[async] on chan_new",
+            mode="check",
+            description="Creating Channel[int] without @[async] effect",
+            expected_codes=["VXL-C001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c36_async_chan;
+
+fn make_q() -> int {
+	let q: Channel[int] = chan_new(8);
+	let _ok = chan_close(q);
+	return 0;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C37",
+            category="Immutable let reassignment",
+            mode="check",
+            description="Reassigning immutable `let acc` inside loop",
+            expected_codes=["VXL-O001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c37_mut_acc;
+
+fn sum_to(n: int) -> int {
+	let acc = 0;
+	for i in 0..n {
+		acc = acc + i;
+	}
+	return acc;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C38",
+            category="Immutable let reassignment (multi-let)",
+            mode="check",
+            description="Reassigning first `let` after a second `let` declaration",
+            expected_codes=["VXL-O001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c38_multi_let;
+
+fn bump() -> int {
+	let count = 1;
+	let step = 2;
+	count = count + step;
+	return count;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C39",
+            category="Identifier typo (VXL-N001)",
+            mode="check",
+            description="Typo `totla` instead of `total`",
+            expected_codes=["VXL-N001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c39_var_typo;
+
+fn double_it(total: int) -> int {
+	return totla * 2;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C40",
+            category="Callee typo (VXL-N002)",
+            mode="check",
+            description="Typo `compute_smu` instead of `compute_sum`",
+            expected_codes=["VXL-N002"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c40_fn_typo;
+
+fn compute_sum(a: int, b: int) -> int {
+	return a + b;
+}
+
+fn main() -> int {
+	return compute_smu(3, 4);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C41",
+            category="Float modulo rejected",
+            mode="check",
+            description="Using `%` operator on `float` operands",
+            expected_codes=["VXL-T006"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c41_float_mod;
+
+fn bad_mod(a: float, b: float) -> float {
+	return a % b;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C42",
+            category="Non-ordered comparison",
+            mode="check",
+            description="Comparing `bool < bool`",
+            expected_codes=["VXL-T007"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c42_bool_lt;
+
+fn bad_cmp(a: bool, b: bool) -> bool {
+	return a < b;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C43",
+            category="Missing return path (VXL-T021)",
+            mode="check",
+            description="Non-void function missing return on else branch",
+            expected_codes=["VXL-T021"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c43_missing_ret;
+
+fn pick(flag: bool) -> int {
+	if flag {
+		return 1;
+	}
+}
+""",
+        ),
+        EvalCase(
+            case_id="C44",
+            category="Struct missing field",
+            mode="check",
+            description="Struct initializer omits required field `y`",
+            expected_codes=["VXL-T013"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c44_struct_missing;
+
+struct Vec2 {
+	x: int,
+	y: int,
+}
+
+fn make() -> Vec2 {
+	return Vec2 { x: 1 };
+}
+""",
+        ),
+        EvalCase(
+            case_id="C45",
+            category="Struct duplicate field",
+            mode="check",
+            description="Struct initializer repeats field `x`",
+            expected_codes=["VXL-T014"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c45_struct_dup;
+
+struct Vec2 {
+	x: int,
+	y: int,
+}
+
+fn make() -> Vec2 {
+	return Vec2 { x: 1, x: 2, y: 3 };
+}
+""",
+        ),
+        EvalCase(
+            case_id="C46",
+            category="Duplicate function (VXL-N005)",
+            mode="check",
+            description="Two functions with identical name `helper`",
+            expected_codes=["VXL-N005"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c46_dup_fn;
+
+fn helper(x: int) -> int { return x; }
+fn helper(x: int, y: int) -> int { return x + y; }
+""",
+        ),
+        EvalCase(
+            case_id="C47",
+            category="Recursive value struct (VXL-T022)",
+            mode="check",
+            description="Direct self-referential struct cycle",
+            expected_codes=["VXL-T022"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c47_rec_struct;
+
+struct Node {
+	val: int,
+	next: Node,
+}
+""",
+        ),
+        EvalCase(
+            case_id="C48",
+            category="Unknown effect rejected",
+            mode="check",
+            description="Function annotated with invalid effect `@[gpu]`",
+            expected_codes=["VXL-E002"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c48_bad_effect;
+
+fn kernel() @[gpu] -> void {
+}
+""",
+        ),
+        EvalCase(
+            case_id="C49",
+            category="Wrong argument count (VXL-T011)",
+            mode="check",
+            description="Calling `add(1)` with 1 argument instead of 2",
+            expected_codes=["VXL-T011"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c49_arity;
+
+fn add(a: int, b: int) -> int { return a + b; }
+fn main() -> int { return add(1); }
+""",
+        ),
+        EvalCase(
+            case_id="C50",
+            category="Bad list index type (VXL-T009)",
+            mode="check",
+            description="Indexing List[int] with a `str` key",
+            expected_codes=["VXL-T009"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c50_bad_index;
+
+fn get_first(xs: List[int]) -> int {
+	return xs["0"];
+}
+""",
+        ),
+        EvalCase(
+            case_id="C51",
+            category="Unjoined Task[int] (VXL-C002)",
+            mode="check",
+            description="Spawning task without calling `join_task`",
+            expected_codes=["VXL-C002"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c51_unjoined;
+
+fn worker(x: int) -> int { return x + 1; }
+
+fn main() @[async] -> int {
+	let t: Task[int] = spawn_task(worker(5));
+	return 0;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C52",
+            category="List push type mismatch",
+            mode="check",
+            description="Pushing `str` into `List[int]`",
+            expected_codes=["VXL-T012"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c52_push_mismatch;
+
+fn main() -> int {
+	mut xs: List[int] = [1, 2];
+	xs = list_push(xs, "bad");
+	return len(xs);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C53",
+            category="Unknown field access",
+            mode="check",
+            description="Accessing non-existent field `.z` on `Pt`",
+            expected_codes=["VXL-T015"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c53_bad_field;
+
+struct Pt { x: int, y: int }
+fn main() -> int {
+	let p = Pt { x: 1, y: 2 };
+	return p.z;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C54",
+            category="Try error mismatch (VXL-R002)",
+            mode="check",
+            description="Using `?` on `Option[int]` inside function returning `Result[int, str]`",
+            expected_codes=["VXL-R002"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c54_try_mismatch;
+
+fn f(m: Map[int, int]) -> Result[int, str] {
+	let v = map_get(m, 1)?;
+	return Ok(v);
+}
+""",
+        ),
+        EvalCase(
+            case_id="C55",
+            category="Move-after-use ownership",
+            mode="check",
+            description="Using `own` parameter twice",
+            expected_codes=["VXL-O002"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c55_use_after_move;
+
+fn consume(own x: str) -> int { return str_len(x); }
+
+fn main() -> int {
+	let s = "hello";
+	let a = consume(s);
+	let b = consume(s);
+	return a + b;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C56",
+            category="Return type mismatch (VXL-T002)",
+            mode="check",
+            description="Returning `str` from `fn -> int`",
+            expected_codes=["VXL-T002"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c56_ret_mismatch;
+
+fn f() -> int {
+	return "oops";
+}
+""",
+        ),
+        EvalCase(
+            case_id="C57",
+            category="Non-bool if condition",
+            mode="check",
+            description="Passing `int` to `if` condition",
+            expected_codes=["VXL-T003"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c57_if_int;
+
+fn f(n: int) -> int {
+	if n { return 1; }
+	return 0;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C58",
+            category="Contract Postcondition Witness",
+            mode="verify",
+            description="Function `bad_pos` violates `post(result >= 0)`",
+            expected_codes=["COUNTEREXAMPLE"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""mod c58_verify_cex;
+
+fn bad_pos(x: int) -> int post(result >= 0) {
+	return x - 1;
+}
+""",
+        ),
+        EvalCase(
+            case_id="C59",
+            category="UI Touch Target Violation",
+            mode="ui",
+            description="Button smaller than 44px touch target",
+            expected_codes=["VXL-UI-TOUCH"],
+            expect_verified_patch=False,
+            expect_all_roots_patchable=False,
+            source="""ui TinyBtn {
+	box(bg: #000000, fg: #FFFFFF, w: 320px) {
+		btn(label: "Go", state: go, bg: #2563EB, fg: #FFFFFF, w: 24px, h: 24px)
+	}
+}
+""",
+        ),
+        EvalCase(
+            case_id="C60",
+            category="Missing @[io] + @[clock] multi-effect",
+            mode="check",
+            description="Pure function calling `println`",
+            expected_codes=["VXL-E001"],
+            expect_verified_patch=True,
+            expect_all_roots_patchable=True,
+            source="""mod c60_pure_io;
+
+fn log_val(v: int) -> void {
+	println(int_to_str(v));
+}
+""",
+        ),
     ]
 
 
@@ -973,7 +1472,7 @@ def render_report(results: List[CaseResult], tokenizer_label: str, vexil_version
         cat_map[r.case.category].append(r)
 
     lines: List[str] = [
-        "# Vexil 30-Case AI Self-Repair Oracle & Auto-Patch Eval Report",
+        "# Vexil 60-Case AI Self-Repair Oracle & Auto-Patch Eval Report",
         "",
         f"- **Generated (UTC)**: `{now_utc}`",
         f"- **Platform**: `{plat}`",
@@ -1020,7 +1519,7 @@ def render_report(results: List[CaseResult], tokenizer_label: str, vexil_version
     lines.extend(
         [
             "",
-            "## 3. Full 30-Case Empirical Scoreboard",
+            "## 3. Full 60-Case Empirical Scoreboard",
             "",
             "| ID | Category | Oracle Command | Expected | Observed (JSON) | JSON Hit | Cascades | Verified Patches | Auto-Repair Pass@1 | Latency (ms) | JSON (B) | JSON (tok) | Notes |",
             "| :--- | :--- | :--- | :--- | :--- | :---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |",
@@ -1071,7 +1570,7 @@ def main() -> int:
 
     tokenizer_label, count_tokens = build_token_counter()
     cases = build_25_cases()
-    assert len(cases) == 30, f"Expected 25 cases, got {len(cases)}"
+    assert len(cases) == 60, f"Expected 60 cases, got {len(cases)}"
 
     results: List[CaseResult] = []
     with tempfile.TemporaryDirectory(prefix="vexil_oracle_eval_") as tmp:
@@ -1097,7 +1596,7 @@ def main() -> int:
     med_b = statistics.median(non_empty_bytes) if non_empty_bytes else 0.0
     med_t = statistics.median(non_empty_toks) if non_empty_toks else 0.0
 
-    print(f"Vexil 30-Case Oracle Eval Complete -> {REPORT_PATH}")
+    print(f"Vexil 60-Case Oracle Eval Complete -> {REPORT_PATH}")
     print(f"  JSON Diagnostic Hit Rate : {hits_json}/{len(results)} ({hits_json/len(results)*100:.1f}%)")
     print(f"  CLI Diagnostic Hit Rate  : {hits_cli}/{len(results)} ({hits_cli/len(results)*100:.1f}%)")
     print(f"  Cascades Suppressed      : {cascades}")

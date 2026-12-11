@@ -1,0 +1,163 @@
+mod v12_wasm_wasi_rc1;
+
+enum Axis {
+	X,
+	Y,
+	Z,
+}
+
+type Vec2 {
+	x: float;
+	y: float;
+}
+
+type Body {
+	pos: Vec2;
+	label: str;
+	active: bool;
+	tag: int;
+	axis: Axis;
+}
+
+fn f64_ops(a: float, b: float) -> float {
+	let sum = a + b;
+	let diff = a - b;
+	let prod = sum * diff;
+	return -(prod / 2.0);
+}
+
+fn f64_cmp_mask(a: float, b: float) -> int {
+	mut m = 0;
+	if a == b {
+		m = m + 1;
+	}
+	if a != b {
+		m = m + 2;
+	}
+	if a < b {
+		m = m + 4;
+	}
+	if a <= b {
+		m = m + 8;
+	}
+	if a > b {
+		m = m + 16;
+	}
+	if a >= b {
+		m = m + 32;
+	}
+	return m;
+}
+
+fn cast_roundtrip(n: int, scale: float) -> int {
+	let f = int_to_float(n);
+	return float_to_int(f * scale);
+}
+
+fn trunc_float(x: float) -> int {
+	return float_to_int(x);
+}
+
+fn fmt_float(x: float) -> str {
+	return float_to_str(x);
+}
+
+fn make_body(x: float, y: float, label: str, active: bool, tag: int, ax: Axis) -> Body {
+	return new Body {
+		pos: new Vec2 { x: x, y: y },
+		label: label,
+		active: active,
+		tag: tag,
+		axis: ax,
+	};
+}
+
+fn body_axis_coord(b: Body) -> float {
+	match b.axis {
+		Axis::X => {
+			return b.pos.x;
+		}
+		Axis::Y => {
+			return b.pos.y;
+		}
+		Axis::Z => {
+			return b.pos.x + b.pos.y;
+		}
+	}
+	return 0.0;
+}
+
+fn body_summary(b: Body) -> str {
+	let head = str_concat(b.label, ":");
+	let val = float_to_str(body_axis_coord(b));
+	let mid = str_concat(head, val);
+	let tail = str_concat("#", int_to_str(b.tag));
+	return str_concat(mid, tail);
+}
+
+fn safe_div_gt(a: int, b: int, limit: int) -> bool {
+	return b != 0 and a / b > limit;
+}
+
+fn short_or_zero(flag: bool, b: int) -> bool {
+	return flag or (10 / b > 1);
+}
+
+fn shadow_branch(use_float: bool) -> int {
+	if use_float {
+		let x: float = 7.75;
+		return float_to_int(x);
+	} else {
+		let x: int = 99;
+		return x;
+	}
+	return 0;
+}
+
+fn grow_and_keep(b: Body, rounds: int) -> float {
+	mut acc = "vxl";
+	mut i = 0;
+	while i < rounds {
+		acc = str_concat(acc, acc);
+		i = i + 1;
+	}
+	if str_len(acc) > 0 {
+		return b.pos.x + b.pos.y;
+	}
+	return 0.0;
+}
+
+fn main() @[io] -> void {
+	let b = make_body(12.75, -2.5, "orb", true, 7, Axis::Z);
+	println(body_summary(b));
+	println(fmt_float(f64_ops(5.0, 3.0)));
+	println(fmt_float(0.0));
+	println(fmt_float(0.125));
+	println(fmt_float(0.000125));
+	println(fmt_float(1000000000000000.0));
+	println(fmt_float(1.0 / 0.0));
+	println(fmt_float(-1.0 / 0.0));
+	print(f64_cmp_mask(1.5, 2.5));
+	print(cast_roundtrip(15, 2.5));
+	print(shadow_branch(true));
+	print(shadow_branch(false));
+	assert(not safe_div_gt(10, 0, 1));
+	assert(safe_div_gt(10, 2, 4));
+	assert(short_or_zero(true, 0));
+	println(fmt_float(grow_and_keep(b, 15)));
+	eprint("stderr:");
+	eprintln("rc1-ok");
+}
+
+test "v12_wasm_wasi_rc1_core" {
+	let b = make_body(12.75, -2.5, "orb", true, 7, Axis::Z);
+	assert(str_eq(body_summary(b), "orb:10.25#7"));
+	assert(f64_ops(5.0, 3.0) == -8.0);
+	assert(f64_cmp_mask(1.5, 2.5) == 14);
+	assert(cast_roundtrip(15, 2.5) == 37);
+	assert(not safe_div_gt(10, 0, 1));
+	assert(short_or_zero(true, 0));
+	assert(shadow_branch(true) == 7);
+	assert(shadow_branch(false) == 99);
+	assert(grow_and_keep(b, 4) == 10.25);
+}

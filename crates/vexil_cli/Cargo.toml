@@ -1,6 +1,6 @@
 [package]
 name = "vexil_cli"
-version = "0.10.0"
+version = "1.0.0-rc1"
 edition = "2021"
 description = "Vexil (.vxl) AI-native compiler CLI, zero-dep MCP server, REPL, multi-file bundler & self-repair JSON oracle"
 
@@ -20,3 +20,4 @@ vexil_codegen_wasm = { path = "../vexil_codegen_wasm" }
 vexil_ui = { path = "../vexil_ui" }
 vexil_repl = { path = "../vexil_repl" }
 vexil_pkg = { path = "../vexil_pkg" }
+vexil_lsp = { path = "../vexil_lsp" }

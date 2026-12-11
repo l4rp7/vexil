@@ -65,6 +65,8 @@ pub fn offset_to_position(src: &str, offset: usize) -> Position {
         if ch == '\n' {
             line += 1;
             utf16_col = 0;
+        } else if ch == '\r' && src[idx + 1..].starts_with('\n') {
+            // Do not count CR in CRLF as a separate column
         } else {
             utf16_col += ch.len_utf16();
         }
@@ -89,6 +91,10 @@ pub fn position_to_offset(src: &str, pos: Position) -> usize {
             }
             line += 1;
             utf16_col = 0;
+        } else if ch == '\r' && src[idx + 1..].starts_with('\n') {
+            if line == pos.line && utf16_col >= pos.character {
+                return idx;
+            }
         } else {
             utf16_col += ch.len_utf16();
         }
@@ -122,5 +128,19 @@ pub fn apply_content_change(src: &str, range: Option<Range>, new_text: &str) -> 
             out.push_str(&src[end..]);
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_surrogate_and_crlf_positions() {
+        let src = "let s = \"🚀\";\r\nlet y = 1;";
+        let p = offset_to_position(src, src.find("let y").unwrap());
+        assert_eq!(p, Position { line: 1, character: 0 });
+        let off = position_to_offset(src, Position { line: 0, character: 11 });
+        assert_eq!(&src[off..off + 1], "\"");
     }
 }

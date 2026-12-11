@@ -2,7 +2,7 @@
   "name": "vexil-lang",
   "displayName": "Vexil Language",
   "description": "Zero-dependency language support, TextMate grammar, snippets, and vexild LSP integration for Vexil (.vxl).",
-  "version": "0.5.0",
+  "version": "1.0.0-rc1",
   "publisher": "vexil-lang",
   "license": "MIT",
   "engines": {

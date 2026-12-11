@@ -498,10 +498,10 @@ fn collect_session_effect_row(m: &Module) -> String {
         "fs".to_string(),
         "net".to_string(),
         "alloc".to_string(),
-        "time".to_string(),
-        "rand".to_string(),
+        "clock".to_string(),
+        "dom".to_string(),
         "ffi".to_string(),
-        "unsafe".to_string(),
+        "async".to_string(),
     ];
     let mut seen: HashSet<String> = effects.iter().cloned().collect();
     for f in &m.functions {

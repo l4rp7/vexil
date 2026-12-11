@@ -124,6 +124,8 @@ impl VexilServer {
             "textDocument/didOpen" => self.handle_did_open(params),
             "textDocument/didChange" => self.handle_did_change(params),
             "textDocument/didClose" => self.handle_did_close(params),
+            "textDocument/didSave" => self.handle_did_save(params),
+            "textDocument/definition" => self.handle_definition(id, params),
             "textDocument/codeAction" => self.handle_code_action(id, params),
             "textDocument/hover" => self.handle_hover(id, params),
             "textDocument/completion" => self.handle_completion(id, params),
@@ -157,9 +159,11 @@ impl VexilServer {
                         JsonValue::object(vec![
                             ("openClose", JsonValue::Bool(true)),
                             ("change", JsonValue::Int(2)), // Incremental (+ full fallback)
+                            ("save", JsonValue::object(vec![("includeText", JsonValue::Bool(true))])),
                         ]),
                     ),
                     ("hoverProvider", JsonValue::Bool(true)),
+                    ("definitionProvider", JsonValue::Bool(true)),
                     (
                         "completionProvider",
                         JsonValue::object(vec![(
@@ -273,6 +277,81 @@ impl VexilServer {
             "textDocument/publishDiagnostics",
             diag_params,
         )]
+    }
+
+    fn handle_did_save(&mut self, params: Option<&JsonValue>) -> Vec<String> {
+        let params = match params {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        let uri = match params
+            .get("textDocument")
+            .and_then(|t| t.get("uri"))
+            .and_then(|u| u.as_str())
+        {
+            Some(u) => u.to_string(),
+            None => return Vec::new(),
+        };
+        if let Some(text) = params.get("text").and_then(|t| t.as_str()) {
+            let ver = self.documents.get(&uri).map(|d| d.version).unwrap_or(0);
+            let state = DocumentState::analyze(uri.clone(), ver, text.to_string());
+            let diag_params = state.publish_diagnostics_params();
+            self.documents.insert(uri, state);
+            return vec![jsonrpc_notification(
+                "textDocument/publishDiagnostics",
+                diag_params,
+            )];
+        }
+        if let Some(doc) = self.documents.get(&uri) {
+            return vec![jsonrpc_notification(
+                "textDocument/publishDiagnostics",
+                doc.publish_diagnostics_params(),
+            )];
+        }
+        Vec::new()
+    }
+
+    fn handle_definition(&self, id: Option<JsonValue>, params: Option<&JsonValue>) -> Vec<String> {
+        let req_id = match id {
+            Some(i) => i,
+            None => return Vec::new(),
+        };
+        let params = match params {
+            Some(p) => p,
+            None => {
+                return vec![jsonrpc_error(
+                    req_id,
+                    ERR_INVALID_PARAMS,
+                    "missing params for textDocument/definition",
+                )];
+            }
+        };
+        let uri = match extract_uri(params) {
+            Some(u) => u,
+            None => {
+                return vec![jsonrpc_error(
+                    req_id,
+                    ERR_INVALID_PARAMS,
+                    "missing textDocument.uri",
+                )];
+            }
+        };
+        let pos = match params.get("position").and_then(Position::from_json) {
+            Some(p) => p,
+            None => {
+                return vec![jsonrpc_error(
+                    req_id,
+                    ERR_INVALID_PARAMS,
+                    "missing or invalid position",
+                )];
+            }
+        };
+        let loc = self
+            .documents
+            .get(uri)
+            .and_then(|d| d.definition(pos))
+            .unwrap_or(JsonValue::Null);
+        vec![jsonrpc_result(req_id, loc)]
     }
 
     fn handle_did_close(&mut self, params: Option<&JsonValue>) -> Vec<String> {

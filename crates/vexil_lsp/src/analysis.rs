@@ -133,7 +133,7 @@ impl DocumentState {
                 ("range", span_to_range(&self.text, le.span).to_json()),
                 ("severity", JsonValue::Int(1)),
                 ("code", JsonValue::Str("VXL-LEX".to_string())),
-                ("source", JsonValue::Str("vexild".to_string())),
+                ("source", JsonValue::Str("vexil".to_string())),
                 ("message", JsonValue::Str(le.message.clone())),
             ]));
         }
@@ -143,7 +143,7 @@ impl DocumentState {
                 ("range", span_to_range(&self.text, pe.span).to_json()),
                 ("severity", JsonValue::Int(1)),
                 ("code", JsonValue::Str("VXL-SYN".to_string())),
-                ("source", JsonValue::Str("vexild".to_string())),
+                ("source", JsonValue::Str("vexil".to_string())),
                 ("message", JsonValue::Str(pe.message.clone())),
             ]));
         }
@@ -558,6 +558,46 @@ impl DocumentState {
         ])
     }
 
+    pub fn definition(&self, pos: Position) -> Option<JsonValue> {
+        let offset = position_to_offset(&self.text, pos);
+        let tok = self.find_token_at(offset)?;
+        let name = match &tok.kind {
+            TokenKind::Ident(s) => s.as_str(),
+            _ => return None,
+        };
+        let target_span = if let Some(f) = self.module.functions.iter().find(|f| f.name == name) {
+            self.find_ident_span_in(&f.name, f.span, f.span.start).unwrap_or(f.span)
+        } else if let Some(s) = self.module.structs.iter().find(|s| s.name == name) {
+            self.find_ident_span_in(&s.name, s.span, s.span.start).unwrap_or(s.span)
+        } else if let Some(e) = self.module.enums.iter().find(|e| e.name == name) {
+            self.find_ident_span_in(&e.name, e.span, e.span.start).unwrap_or(e.span)
+        } else {
+            // Check enclosing function params / local bindings
+            let mut found = None;
+            for f in &self.module.functions {
+                if offset >= f.span.start && offset <= f.span.end {
+                    if let Some(p) = f.params.iter().find(|p| p.name == name) {
+                        found = Some(p.span);
+                        break;
+                    }
+                    for st in &f.body {
+                        if let Stmt::Let { name: lname, span, .. } = st {
+                            if lname == name && span.start <= offset {
+                                found = self.find_ident_span_in(lname, *span, span.start).or(Some(*span));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            found?
+        };
+        Some(JsonValue::object(vec![
+            ("uri", JsonValue::Str(self.uri.clone())),
+            ("range", span_to_range(&self.text, target_span).to_json()),
+        ]))
+    }
+
     pub fn emit_human(&self) -> JsonValue {
         let md = vexil_parser::emit_human(&self.module);
         JsonValue::object(vec![
@@ -694,7 +734,7 @@ fn diagnostic_to_lsp(src: &str, d: &Diagnostic) -> JsonValue {
         ("range", span_to_range(src, d.span).to_json()),
         ("severity", JsonValue::Int(1)),
         ("code", JsonValue::Str(d.code.clone())),
-        ("source", JsonValue::Str("vexild".to_string())),
+        ("source", JsonValue::Str("vexil".to_string())),
         ("message", JsonValue::Str(message)),
         (
             "data",

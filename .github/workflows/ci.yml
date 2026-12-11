@@ -1,4 +1,4 @@
-name: Vexil CI (v0.10)
+name: Vexil CI (v1.0.0-rc1)
 
 on:
   push:
@@ -16,13 +16,13 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
       - name: Build release LTO binaries
-        run: cargo build --release
-      - name: Smoke-test vexil --version & vexil new
+        run: cargo build --release --bin vexil --bin vexild
+      - name: Smoke-test vexil --version & manifest-driven vexil new
         run: |
           ./target/release/vexil --version
           rm -rf /tmp/ci_smoke
-          (cd /tmp && "$GITHUB_WORKSPACE/target/release/vexil" new ci_smoke && cd ci_smoke && "$GITHUB_WORKSPACE/target/release/vexil" test src/main.vxl && "$GITHUB_WORKSPACE/target/release/vexil" run src/main.vxl)
-      - name: Run live Vexil E2E tests (10 suites)
+          (cd /tmp && "$GITHUB_WORKSPACE/target/release/vexil" new ci_smoke && cd ci_smoke && "$GITHUB_WORKSPACE/target/release/vexil" check && "$GITHUB_WORKSPACE/target/release/vexil" test && "$GITHUB_WORKSPACE/target/release/vexil" run)
+      - name: Run live Vexil E2E tests (13 suites)
         run: |
           ./target/release/vexil test examples/std_demo.vxl
           ./target/release/vexil test examples/v05_strings_stdlib.vxl
@@ -34,11 +34,21 @@ jobs:
           ./target/release/vexil test examples/v08_selfhost_parser.vxl
           ./target/release/vexil test examples/v09_selfhost_codegen.vxl
           ./target/release/vexil test examples/v10_wasm_e2e.vxl
-      - name: Run live Node.js WebAssembly E2E verification
+          ./target/release/vexil test examples/v11_wasm_strings_wasi.vxl
+          ./target/release/vexil test examples/v12_stdlib_edge_cases.vxl
+          ./target/release/vexil test examples/v12_wasm_wasi_rc1.vxl
+      - name: Run live Node.js WebAssembly & WASI Preview 1 E2E verification
         run: |
           ./target/release/vexil build examples/v10_wasm_e2e.vxl --target wasm -o /tmp/v10_wasm_e2e.wasm
           node benchmarks/wasm_e2e.mjs /tmp/v10_wasm_e2e.wasm
-      - name: Run live MCP stdio server E2E verification
-        run: python3 benchmarks/mcp_e2e.py ./target/release/vexil
-      - name: Run 30-Case AI Self-Repair Oracle Eval
-        run: python3 benchmarks/oracle_eval.py
+          ./target/release/vexil build examples/v11_wasm_strings_wasi.vxl --target wasm -o /tmp/v11_standalone.wasm
+          ./target/release/vexil build examples/v11_wasm_strings_wasi.vxl --target wasi -o /tmp/v11_wasi.wasm
+          node benchmarks/wasi_e2e.mjs /tmp/v11_standalone.wasm /tmp/v11_wasi.wasm
+          node benchmarks/wasi_e2e.mjs --rc1 ./target/release/vexil
+          ./target/release/vexil run examples/v12_wasm_wasi_rc1.vxl --target wasi
+      - name: Run live MCP stdio & LSP 3.17 E2E verification
+        run: |
+          python3 benchmarks/mcp_e2e.py ./target/release/vexil
+          python3 benchmarks/lsp_e2e.py ./target/release/vexild
+      - name: Run 60-Case AI Self-Repair Oracle Eval
+        run: python3 benchmarks/oracle_eval.py ./target/release/vexil

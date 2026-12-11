@@ -1,0 +1,68 @@
+// Vexil v1.0.0-rc1 Standard Library Edge-Case Suite
+import "../std/math.vxl";
+import "../std/str.vxl";
+import "../std/collections.vxl";
+import "../std/algo.vxl";
+import "../std/result.vxl";
+
+test "std/math edge cases" {
+    assert(abs_int(-42) == 42);
+    assert(abs_int(0) == 0);
+    assert(sign_int(-10) == -1);
+    assert(sign_int(0) == 0);
+    assert(sign_int(10) == 1);
+    assert(clamp_int(15, 0, 10) == 10);
+    assert(gcd(0, 15) == 15);
+    assert(lcm(0, 7) == 0);
+    assert(pow_int(2, 0) == 1);
+    assert(pow_int(2, 10) == 1024);
+    assert(is_prime(2));
+    assert(not is_prime(1));
+    assert(is_prime(97));
+    assert(fib_iter(10) == 55);
+}
+
+test "std/str edge cases" {
+    assert(is_empty_str(""));
+    assert(not is_empty_str("a"));
+    assert(starts_with("vexil_v1", "vexil"));
+    assert(not starts_with("hi", "hello"));
+    assert(ends_with("main.vxl", ".vxl"));
+    assert(str_eq(repeat_str("ab", 0), ""));
+    assert(str_eq(repeat_str("ab", 3), "ababab"));
+    assert(str_index_of("hello world", "world") == 6);
+    assert(str_index_of("hello", "") == 0);
+    assert(str_index_of("hello", "xyz") == -1);
+    assert(str_eq(trim_spaces("  vexil  "), "vexil"));
+    assert(str_eq(trim_spaces("   "), ""));
+}
+
+test "std/collections and std/algo edge cases" {
+    let empty: List[int] = [];
+    assert(len(list_reverse(empty)) == 0);
+    assert(len(list_slice(empty, 0, 5)) == 0);
+    assert(is_sorted(empty));
+    assert(binary_search(empty, 1) == -1);
+    assert(len(sort_int(empty)) == 0);
+
+    let unsorted = [5, 1, 4, 1, 3];
+    let sorted = sort_int(unsorted);
+    assert(is_sorted(sorted));
+    assert(sorted[0] == 1);
+    assert(sorted[4] == 5);
+    assert(lower_bound(sorted, 3) == 2);
+    assert(len(list_filter_gt(sorted, 2)) == 3);
+}
+
+test "std/result edge cases" {
+    assert(is_err(safe_div(10, 0)));
+    assert(is_ok(safe_div(10, 2)));
+    assert(unwrap_or(safe_div(10, 0), 0) == 0);
+    assert(unwrap_or_zero(None) == 0);
+    assert(unwrap_or_zero(Some(7)) == 7);
+}
+
+fn main() @[io] -> int {
+    println("std edge cases ready");
+    return 0;
+}

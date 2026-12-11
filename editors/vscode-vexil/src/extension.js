@@ -93,7 +93,7 @@ class VexilLspClient {
         capabilities: {
           textDocument: {
             synchronization: {
-              didSave: false,
+              didSave: true,
               willSave: false,
               willSaveWaitUntil: false
             },
@@ -106,7 +106,7 @@ class VexilLspClient {
         },
         clientInfo: {
           name: 'vscode-vexil',
-          version: '0.5.0'
+          version: '1.0.0-rc1'
         }
       });
       this.sendNotification('initialized', {});
@@ -442,6 +442,56 @@ function activate(context) {
               range,
               selRange
             );
+          });
+        } catch (_) {
+          return [];
+        }
+      }
+    }),
+    vscode.languages.registerDefinitionProvider(selector, {
+      async provideDefinition(doc, pos) {
+        if (!client || !client.ready) return null;
+        try {
+          const res = await client.sendRequest('textDocument/definition', {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: pos.line, character: pos.character }
+          });
+          if (!res || !res.uri || !res.range) return null;
+          return new vscode.Location(vscode.Uri.parse(res.uri), lspRangeToVscode(res.range));
+        } catch (_) {
+          return null;
+        }
+      }
+    }),
+    vscode.languages.registerCodeActionsProvider(selector, {
+      async provideCodeActions(doc, range, context) {
+        if (!client || !client.ready) return [];
+        try {
+          const res = await client.sendRequest('textDocument/codeAction', {
+            textDocument: { uri: doc.uri.toString() },
+            range: {
+              start: { line: range.start.line, character: range.start.character },
+              end: { line: range.end.line, character: range.end.character }
+            },
+            context: { diagnostics: [] }
+          });
+          if (!Array.isArray(res)) return [];
+          return res.map((ca) => {
+            const action = new vscode.CodeAction(
+              ca.title || 'Apply Vexil fix',
+              vscode.CodeActionKind.QuickFix
+            );
+            if (ca.edit && ca.edit.changes) {
+              const wsEdit = new vscode.WorkspaceEdit();
+              for (const [uriStr, edits] of Object.entries(ca.edit.changes)) {
+                const targetUri = vscode.Uri.parse(uriStr);
+                for (const ed of edits) {
+                  wsEdit.replace(targetUri, lspRangeToVscode(ed.range), ed.newText || '');
+                }
+              }
+              action.edit = wsEdit;
+            }
+            return action;
           });
         } catch (_) {
           return [];

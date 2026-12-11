@@ -4,6 +4,8 @@
 use vexil_ast::*;
 use vexil_lexer::{Span, Token, TokenKind};
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
     pub message: String,
@@ -11,29 +13,72 @@ pub struct ParseError {
 }
 
 pub fn parse(tokens: &[Token]) -> (Module, Vec<ParseError>) {
-    let mut p = Parser { tokens, pos: 0, errors: Vec::new() };
+    let (m, _imports, errors) = parse_with_imports(tokens);
+    (m, errors)
+}
+
+pub fn parse_with_imports(tokens: &[Token]) -> (Module, Vec<String>, Vec<ParseError>) {
+    let eof_span = tokens
+        .last()
+        .map(|t| Span {
+            start: t.span.end,
+            end: t.span.end,
+            line: t.span.line,
+            col: t.span.col,
+        })
+        .unwrap_or(Span { start: 0, end: 0, line: 1, col: 1 });
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        eof: Token { kind: TokenKind::Eof, span: eof_span },
+        errors: Vec::new(),
+        imports: Vec::new(),
+        depth: 0,
+        depth_error_emitted: false,
+    };
     let m = p.parse_module();
-    (m, p.errors)
+    (m, p.imports, p.errors)
+}
+
+fn is_expr_delimiter(k: &TokenKind) -> bool {
+    matches!(
+        k,
+        TokenKind::Eof
+            | TokenKind::Semi
+            | TokenKind::RBrace
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::Comma
+    )
+}
+
+fn is_type_delimiter(k: &TokenKind) -> bool {
+    is_expr_delimiter(k)
+        || matches!(k, TokenKind::LBrace | TokenKind::Eq | TokenKind::Arrow)
 }
 
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    eof: Token,
     errors: Vec<ParseError>,
+    imports: Vec<String>,
+    depth: usize,
+    depth_error_emitted: bool,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens.get(self.pos).unwrap_or(&self.eof)
     }
 
     fn peek_next(&self) -> &Token {
-        self.tokens.get(self.pos + 1).unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens.get(self.pos + 1).unwrap_or(&self.eof)
     }
 
     fn bump(&mut self) -> Token {
         let t = self.peek().clone();
-        if self.pos + 1 < self.tokens.len() {
+        if self.pos < self.tokens.len() {
             self.pos += 1;
         }
         t
@@ -46,6 +91,28 @@ impl<'a> Parser<'a> {
         } else {
             false
         }
+    }
+
+    fn enter_depth(&mut self) -> bool {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            if !self.depth_error_emitted {
+                self.depth_error_emitted = true;
+                let sp = self.peek().span;
+                self.errors.push(ParseError {
+                    message: format!("maximum nesting depth ({}) exceeded", MAX_PARSE_DEPTH),
+                    span: sp,
+                });
+            }
+            self.depth -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn expect(&mut self, expected: &TokenKind, msg: &str) -> Span {
@@ -84,6 +151,11 @@ impl<'a> Parser<'a> {
             self.peek().kind,
             TokenKind::Fn | TokenKind::Type | TokenKind::Enum | TokenKind::Test | TokenKind::Mod | TokenKind::Eof
         ) {
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "import")
+                && matches!(self.peek_next().kind, TokenKind::StrLit(_))
+            {
+                break;
+            }
             self.bump();
         }
     }
@@ -95,6 +167,66 @@ impl<'a> Parser<'a> {
         self.eat(&TokenKind::Semi);
     }
 
+    fn sync_struct_field(&mut self) {
+        while !matches!(self.peek().kind, TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof) {
+            self.bump();
+        }
+        self.eat(&TokenKind::Semi);
+    }
+
+    fn sync_effect_row(&mut self) {
+        while !matches!(
+            self.peek().kind,
+            TokenKind::RBracket | TokenKind::Arrow | TokenKind::LBrace | TokenKind::Eof
+        ) {
+            self.bump();
+        }
+    }
+
+    fn skip_balanced_parens(&mut self) {
+        if !self.eat(&TokenKind::LParen) {
+            return;
+        }
+        let mut nest = 1usize;
+        while nest > 0 && !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            match self.peek().kind {
+                TokenKind::LParen => {
+                    nest += 1;
+                    self.bump();
+                }
+                TokenKind::RParen => {
+                    nest -= 1;
+                    self.bump();
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn skip_balanced_braces(&mut self) {
+        if !self.eat(&TokenKind::LBrace) {
+            return;
+        }
+        let mut nest = 1usize;
+        while nest > 0 && self.peek().kind != TokenKind::Eof {
+            match self.peek().kind {
+                TokenKind::LBrace => {
+                    nest += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    nest -= 1;
+                    self.bump();
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
     fn parse_module(&mut self) -> Module {
         let mut module_name = None;
         let mut structs = Vec::new();
@@ -103,12 +235,20 @@ impl<'a> Parser<'a> {
         let mut tests = Vec::new();
 
         while self.peek().kind != TokenKind::Eof {
-            match self.peek().kind {
+            let before = self.pos;
+            match &self.peek().kind {
                 TokenKind::Mod => {
                     self.bump();
                     let (name, _) = self.expect_ident("module name");
                     self.expect(&TokenKind::Semi, "expected `;` after module declaration");
                     module_name = Some(name);
+                }
+                TokenKind::Ident(s) if s == "import" && matches!(self.peek_next().kind, TokenKind::StrLit(_)) => {
+                    self.bump(); // `import`
+                    if let TokenKind::StrLit(path) = self.bump().kind {
+                        self.imports.push(path);
+                    }
+                    self.expect(&TokenKind::Semi, "expected `;` after import path");
                 }
                 TokenKind::Type => {
                     if let Some(s) = self.parse_struct() {
@@ -140,6 +280,9 @@ impl<'a> Parser<'a> {
                     self.sync_top();
                 }
             }
+            if self.pos == before {
+                self.bump();
+            }
         }
 
         Module { name: module_name, structs, enums, functions, tests }
@@ -151,11 +294,22 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "expected `{` after struct name");
         let mut fields = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let before = self.pos;
             let (fname, fsp) = self.expect_ident("field name");
+            if fname == "<error>" {
+                if self.pos == before {
+                    self.bump();
+                }
+                self.sync_struct_field();
+                continue;
+            }
             self.expect(&TokenKind::Colon, "expected `:` after field name");
             let ty = self.parse_type();
             let end = self.expect(&TokenKind::Semi, "expected `;` after field declaration");
             fields.push(FieldDecl { name: fname, ty, span: fsp.merge(end) });
+            if self.pos == before {
+                self.bump();
+            }
         }
         let end = self.expect(&TokenKind::RBrace, "expected `}` to close struct");
         Some(StructDecl { name, fields, span: start.merge(end) })
@@ -167,14 +321,98 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "expected `{` after enum name");
         let mut variants = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-            let (v, _) = self.expect_ident("enum variant");
-            variants.push(v);
-            if !self.eat(&TokenKind::Comma) {
-                self.eat(&TokenKind::Semi);
+            let before = self.pos;
+            match &self.peek().kind {
+                TokenKind::Ident(s) => {
+                    let v = s.clone();
+                    self.bump();
+                    variants.push(v);
+                    if self.peek().kind == TokenKind::LParen {
+                        let sp = self.peek().span;
+                        self.errors.push(ParseError {
+                            message: "tuple enum variants are not supported; expected `,` or `}` after variant name".into(),
+                            span: sp,
+                        });
+                        self.skip_balanced_parens();
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        self.eat(&TokenKind::Semi);
+                    }
+                }
+                _ => {
+                    let sp = self.peek().span;
+                    self.errors.push(ParseError {
+                        message: format!("expected identifier for enum variant, found `{:?}`", self.peek().kind),
+                        span: sp,
+                    });
+                    if self.peek().kind == TokenKind::LParen {
+                        self.skip_balanced_parens();
+                    } else {
+                        self.bump();
+                    }
+                    while !matches!(
+                        self.peek().kind,
+                        TokenKind::Comma | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        self.eat(&TokenKind::Semi);
+                    }
+                }
+            }
+            if self.pos == before {
+                self.bump();
             }
         }
         let end = self.expect(&TokenKind::RBrace, "expected `}` to close enum");
         Some(EnumDecl { name, variants, span: start.merge(end) })
+    }
+
+    fn parse_effect_row(&mut self, effects: &mut Vec<String>, saw_pure: &mut bool) {
+        self.expect(&TokenKind::LBracket, "expected `[` after `@` for effect row");
+        while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+            let before = self.pos;
+            match &self.peek().kind {
+                TokenKind::Ident(s) => {
+                    let eff = s.clone();
+                    let sp = self.bump().span;
+                    if eff == "pure" {
+                        if !effects.is_empty() {
+                            self.errors.push(ParseError {
+                                message: "contradictory effect row: `@[pure]` cannot be combined with other effects".into(),
+                                span: sp,
+                            });
+                        }
+                        *saw_pure = true;
+                    } else {
+                        if *saw_pure {
+                            self.errors.push(ParseError {
+                                message: format!("contradictory effect row: cannot combine `pure` with `{}`", eff),
+                                span: sp,
+                            });
+                        }
+                        effects.push(eff);
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                _ => {
+                    let sp = self.peek().span;
+                    self.errors.push(ParseError {
+                        message: format!("expected identifier for effect name, found `{:?}`", self.peek().kind),
+                        span: sp,
+                    });
+                    self.sync_effect_row();
+                    break;
+                }
+            }
+            if self.pos == before {
+                self.bump();
+            }
+        }
+        self.expect(&TokenKind::RBracket, "expected `]` to close effect row");
     }
 
     fn parse_fn(&mut self) -> Option<FnDecl> {
@@ -183,6 +421,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "expected `(` after function name");
         let mut params = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let before = self.pos;
             let ownership = match self.peek().kind {
                 TokenKind::Own => { self.bump(); Ownership::Own }
                 TokenKind::Ref => { self.bump(); Ownership::Ref }
@@ -196,23 +435,19 @@ impl<'a> Parser<'a> {
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
+            if self.pos == before {
+                self.bump();
+            }
         }
         self.expect(&TokenKind::RParen, "expected `)` after parameters");
 
         // Optional effect row BEFORE `->` (LL(1) zero-ambiguity invariant): `@[io, alloc]`
         let mut effects = Vec::new();
+        let mut saw_effect_row = false;
+        let mut saw_pure = false;
         if self.eat(&TokenKind::At) {
-            self.expect(&TokenKind::LBracket, "expected `[` after `@` for effect row");
-            while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
-                let (eff, _) = self.expect_ident("effect name");
-                if eff != "pure" {
-                    effects.push(eff);
-                }
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RBracket, "expected `]` to close effect row");
+            saw_effect_row = true;
+            self.parse_effect_row(&mut effects, &mut saw_pure);
         }
 
         let ret_ty = if self.eat(&TokenKind::Arrow) {
@@ -222,18 +457,19 @@ impl<'a> Parser<'a> {
         };
 
         // v0.7: also accept trailing effect row after `-> ret_ty`: `fn foo(x: int) -> int @[async]`
-        if effects.is_empty() && self.eat(&TokenKind::At) {
-            self.expect(&TokenKind::LBracket, "expected `[` after `@` for effect row");
-            while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
-                let (eff, _) = self.expect_ident("effect name");
-                if eff != "pure" {
-                    effects.push(eff);
-                }
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
+        if self.peek().kind == TokenKind::At {
+            let at_sp = self.bump().span;
+            if saw_effect_row {
+                self.errors.push(ParseError {
+                    message: "duplicate effect row: effects may be declared before or after `->`, not both".into(),
+                    span: at_sp,
+                });
+                let mut discard = Vec::new();
+                let mut discard_pure = false;
+                self.parse_effect_row(&mut discard, &mut discard_pure);
+            } else {
+                self.parse_effect_row(&mut effects, &mut saw_pure);
             }
-            self.expect(&TokenKind::RBracket, "expected `]` to close effect row");
         }
 
         // Optional inline `pre (...)` and `post (...)` contracts before `{`
@@ -284,6 +520,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> TypeExpr {
+        if !self.enter_depth() {
+            return TypeExpr::Void;
+        }
         let base = match &self.peek().kind {
             TokenKind::TyInt => { self.bump(); TypeExpr::Int }
             TokenKind::TyUint => { self.bump(); TypeExpr::Uint }
@@ -297,9 +536,13 @@ impl<'a> Parser<'a> {
                 let mut args = Vec::new();
                 if self.eat(&TokenKind::LBracket) {
                     while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                        let before = self.pos;
                         args.push(self.parse_type());
                         if !self.eat(&TokenKind::Comma) {
                             break;
+                        }
+                        if self.pos == before {
+                            self.bump();
                         }
                     }
                     self.expect(&TokenKind::RBracket, "expected `]` to close generic type arguments");
@@ -312,33 +555,53 @@ impl<'a> Parser<'a> {
                     message: format!("expected type, found `{:?}`", self.peek().kind),
                     span: sp,
                 });
-                self.bump();
+                if !is_type_delimiter(&self.peek().kind) {
+                    self.bump();
+                }
                 TypeExpr::Void
             }
         };
         // Result type: `T ! E`
-        if self.eat(&TokenKind::Bang) {
+        let ty = if self.eat(&TokenKind::Bang) {
             let err_ty = self.parse_type();
             TypeExpr::Result(Box::new(base), Box::new(err_ty))
         } else {
             base
-        }
+        };
+        self.exit_depth();
+        ty
     }
 
     fn parse_block(&mut self) -> (Vec<Stmt>, Span) {
+        if !self.enter_depth() {
+            let sp = self.peek().span;
+            if self.peek().kind == TokenKind::LBrace {
+                self.skip_balanced_braces();
+            }
+            return (Vec::new(), sp);
+        }
         self.expect(&TokenKind::LBrace, "expected `{`");
         let mut stmts = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let before = self.pos;
             if let Some(st) = self.parse_stmt() {
                 stmts.push(st);
             }
+            if self.pos == before {
+                self.bump();
+            }
         }
         let end = self.expect(&TokenKind::RBrace, "expected `}`");
+        self.exit_depth();
         (stmts, end)
     }
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
-        match self.peek().kind {
+        if !self.enter_depth() {
+            self.sync_stmt();
+            return None;
+        }
+        let res = match self.peek().kind {
             TokenKind::Let | TokenKind::Mut | TokenKind::Own => {
                 let tok = self.bump();
                 let ownership = match tok.kind {
@@ -391,9 +654,20 @@ impl<'a> Parser<'a> {
                 let cond = self.parse_expr(0);
                 let (then_body, mut end) = self.parse_block();
                 let else_body = if self.eat(&TokenKind::Else) {
-                    let (eb, eend) = self.parse_block();
-                    end = eend;
-                    eb
+                    if self.peek().kind == TokenKind::If {
+                        if let Some(nested) = self.parse_stmt() {
+                            if let Stmt::If { span, .. } = &nested {
+                                end = *span;
+                            }
+                            vec![nested]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        let (eb, eend) = self.parse_block();
+                        end = eend;
+                        eb
+                    }
                 } else {
                     Vec::new()
                 };
@@ -410,8 +684,16 @@ impl<'a> Parser<'a> {
                 let (var, _) = self.expect_ident("loop variable");
                 self.expect(&TokenKind::In, "expected `in` after loop variable");
                 let range_start = self.parse_expr(0);
-                self.expect(&TokenKind::Dot, "expected `..` in `for` range");
-                self.expect(&TokenKind::Dot, "expected `..` in `for` range");
+                let had_d1 = self.peek().kind == TokenKind::Dot;
+                let d1 = self.expect(&TokenKind::Dot, "expected `..` in `for` range");
+                let had_d2 = self.peek().kind == TokenKind::Dot;
+                let d2 = self.expect(&TokenKind::Dot, "expected `..` in `for` range");
+                if had_d1 && had_d2 && d1.end != d2.start {
+                    self.errors.push(ParseError {
+                        message: "expected contiguous `..` range operator without whitespace".into(),
+                        span: d1.merge(d2),
+                    });
+                }
                 let range_end = self.parse_expr(0);
                 let (body, end_sp) = self.parse_block();
                 Some(Stmt::ForRange {
@@ -428,22 +710,59 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::LBrace, "expected `{` after `match` scrutinee");
                 let mut arms = Vec::new();
                 while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-                    let (pattern, pat_sp) = match &self.peek().kind {
+                    let before = self.pos;
+                    let pat_opt = match &self.peek().kind {
                         TokenKind::Ident(s) if s == "_" => {
                             let sp = self.bump().span;
-                            (MatchPattern::Wildcard, sp)
+                            Some((MatchPattern::Wildcard, sp))
+                        }
+                        TokenKind::Ident(_) if self.peek_next().kind == TokenKind::ColonColon => {
+                            let (enum_name, esp) = self.expect_ident("enum name in match arm");
+                            self.bump(); // `::`
+                            let (variant, vsp) = self.expect_ident("variant name in match arm");
+                            Some((MatchPattern::EnumVariant { enum_name, variant }, esp.merge(vsp)))
                         }
                         _ => {
-                            let (enum_name, esp) = self.expect_ident("enum name in match arm");
-                            self.expect(&TokenKind::ColonColon, "expected `::` in enum pattern");
-                            let (variant, vsp) = self.expect_ident("variant name in match arm");
-                            (MatchPattern::EnumVariant { enum_name, variant }, esp.merge(vsp))
+                            let sp = self.peek().span;
+                            self.errors.push(ParseError {
+                                message: format!(
+                                    "expected match pattern (`Enum::Variant` or `_`), found `{:?}`",
+                                    self.peek().kind
+                                ),
+                                span: sp,
+                            });
+                            // Recover cleanly to the end of this malformed arm without eating match's `}`
+                            while !matches!(
+                                self.peek().kind,
+                                TokenKind::FatArrow | TokenKind::RBrace | TokenKind::Eof
+                            ) {
+                                self.bump();
+                            }
+                            if self.eat(&TokenKind::FatArrow) {
+                                if self.peek().kind == TokenKind::LBrace {
+                                    self.skip_balanced_braces();
+                                } else {
+                                    while !matches!(
+                                        self.peek().kind,
+                                        TokenKind::Comma | TokenKind::RBrace | TokenKind::Eof
+                                    ) {
+                                        self.bump();
+                                    }
+                                }
+                                self.eat(&TokenKind::Comma);
+                            }
+                            None
                         }
                     };
-                    self.expect(&TokenKind::FatArrow, "expected `=>` after match pattern");
-                    let (body, arm_end) = self.parse_block();
-                    self.eat(&TokenKind::Comma);
-                    arms.push(MatchArm { pattern, body, span: pat_sp.merge(arm_end) });
+                    if let Some((pattern, pat_sp)) = pat_opt {
+                        self.expect(&TokenKind::FatArrow, "expected `=>` after match pattern");
+                        let (body, arm_end) = self.parse_block();
+                        self.eat(&TokenKind::Comma);
+                        arms.push(MatchArm { pattern, body, span: pat_sp.merge(arm_end) });
+                    }
+                    if self.pos == before {
+                        self.bump();
+                    }
                 }
                 let end_sp = self.expect(&TokenKind::RBrace, "expected `}` to close `match`");
                 Some(Stmt::Match { scrutinee, arms, span: start_sp.merge(end_sp) })
@@ -458,12 +777,26 @@ impl<'a> Parser<'a> {
                 Some(Stmt::Assign { name, value, span: start.merge(end) })
             }
             _ => {
+                let before = self.pos;
+                let err_before = self.errors.len();
                 let start = self.peek().span;
                 let expr = self.parse_expr(0);
-                let end = self.expect(&TokenKind::Semi, "expected `;` after expression statement");
-                Some(Stmt::ExprStmt { expr, span: start.merge(end) })
+                if self.errors.len() > err_before && self.peek().kind != TokenKind::Semi {
+                    if self.pos == before && !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                        self.bump();
+                    }
+                    if !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                        self.sync_stmt();
+                    }
+                    None
+                } else {
+                    let end = self.expect(&TokenKind::Semi, "expected `;` after expression statement");
+                    Some(Stmt::ExprStmt { expr, span: start.merge(end) })
+                }
             }
-        }
+        };
+        self.exit_depth();
+        res
     }
 
     fn parse_return_stmt(&mut self) -> Stmt {
@@ -485,6 +818,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> Expr {
+        if !self.enter_depth() {
+            return Expr { kind: ExprKind::Int(0), span: self.peek().span };
+        }
         let mut lhs = self.parse_prefix();
         loop {
             // Postfix `?`, `.field` (not `..`), and `[index]`
@@ -537,21 +873,46 @@ impl<'a> Parser<'a> {
             let span = lhs.span.merge(rhs.span);
             lhs = Expr { kind: ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, span };
         }
+        self.exit_depth();
         lhs
     }
 
     fn parse_prefix(&mut self) -> Expr {
+        if !self.enter_depth() {
+            return Expr { kind: ExprKind::Int(0), span: self.peek().span };
+        }
+        if is_expr_delimiter(&self.peek().kind) {
+            let sp = self.peek().span;
+            self.errors.push(ParseError {
+                message: format!("expected expression, found `{:?}`", self.peek().kind),
+                span: sp,
+            });
+            self.exit_depth();
+            return Expr { kind: ExprKind::Int(0), span: sp };
+        }
         let tok = self.bump();
-        match tok.kind {
+        let res = match tok.kind {
             TokenKind::IntLit(v) => Expr { kind: ExprKind::Int(v), span: tok.span },
+            TokenKind::IntMinLit => {
+                self.errors.push(ParseError {
+                    message: "integer literal `9223372036854775808` overflows `i64` (only valid when negated as `-9223372036854775808`)".into(),
+                    span: tok.span,
+                });
+                Expr { kind: ExprKind::Int(0), span: tok.span }
+            }
             TokenKind::FloatLit(v) => Expr { kind: ExprKind::Float(v), span: tok.span },
             TokenKind::True => Expr { kind: ExprKind::Bool(true), span: tok.span },
             TokenKind::False => Expr { kind: ExprKind::Bool(false), span: tok.span },
             TokenKind::StrLit(s) => Expr { kind: ExprKind::Str(s), span: tok.span },
             TokenKind::Minus => {
-                let inner = self.parse_expr(13);
-                let sp = tok.span.merge(inner.span);
-                Expr { kind: ExprKind::Unary { op: UnOp::Neg, expr: Box::new(inner) }, span: sp }
+                if self.peek().kind == TokenKind::IntMinLit {
+                    let min_tok = self.bump();
+                    Expr { kind: ExprKind::Int(i64::MIN), span: tok.span.merge(min_tok.span) }
+                } else {
+                    let inner = self.parse_expr(13);
+                    let sp = tok.span.merge(inner.span);
+                    Expr { kind: ExprKind::Unary { op: UnOp::Neg, expr: Box::new(inner) }, span: sp }
+                }
             }
             TokenKind::Not | TokenKind::Bang => {
                 let inner = self.parse_expr(13);
@@ -566,9 +927,13 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => {
                 let mut elems = Vec::new();
                 while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                    let before = self.pos;
                     elems.push(self.parse_expr(0));
                     if !self.eat(&TokenKind::Comma) {
                         break;
+                    }
+                    if self.pos == before {
+                        self.bump();
                     }
                 }
                 let end = self.expect(&TokenKind::RBracket, "expected `]` to close list literal");
@@ -580,12 +945,16 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::LBrace, "expected `{` in struct literal");
                 let mut fields = Vec::new();
                 while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let before = self.pos;
                     let (fname, _) = self.expect_ident("field name");
                     self.expect(&TokenKind::Colon, "expected `:` in struct literal");
                     let val = self.parse_expr(0);
                     fields.push((fname, val));
                     if !self.eat(&TokenKind::Comma) {
                         break;
+                    }
+                    if self.pos == before {
+                        self.bump();
                     }
                 }
                 let end = self.expect(&TokenKind::RBrace, "expected `}` to close struct literal");
@@ -601,9 +970,13 @@ impl<'a> Parser<'a> {
                 } else if self.eat(&TokenKind::LParen) {
                     let mut args = Vec::new();
                     while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        let before = self.pos;
                         args.push(self.parse_expr(0));
                         if !self.eat(&TokenKind::Comma) {
                             break;
+                        }
+                        if self.pos == before {
+                            self.bump();
                         }
                     }
                     let end = self.expect(&TokenKind::RParen, "expected `)` after call arguments");
@@ -619,7 +992,9 @@ impl<'a> Parser<'a> {
                 });
                 Expr { kind: ExprKind::Int(0), span: tok.span }
             }
-        }
+        };
+        self.exit_depth();
+        res
     }
 }
 
@@ -628,16 +1003,17 @@ impl<'a> Parser<'a> {
 // ============================================================================
 
 pub fn export_gbnf() -> &'static str {
-r#"root        ::= ws (mod-decl ws)? (top-item ws)*
+r#"root        ::= ws (mod-decl ws)? (import-decl ws)* (top-item ws)*
 mod-decl    ::= "mod" ws ident ";"
+import-decl ::= "import" ws str-lit ";"
 top-item    ::= struct-decl | enum-decl | fn-decl | test-decl
 struct-decl ::= "type" ws ident ws "{" ws (field-decl ws)* "}"
 field-decl  ::= ident ws ":" ws type-expr ";"
-enum-decl   ::= "enum" ws ident ws "{" ws (ident (ws "," ws ident)*)? ws "}"
-fn-decl     ::= "fn" ws ident "(" ws param-list? ws ")" (ws "@[" ws eff-list? ws "]")? (ws "->" ws type-expr)? (ws contract)* ws block
+enum-decl   ::= "enum" ws ident ws "{" ws (ident (ws "," ws ident)* (ws ",")?)? ws "}"
+fn-decl     ::= "fn" ws ident "(" ws param-list? ws ")" (ws "@[" ws eff-list? ws "]")? (ws "->" ws type-expr)? (ws "@[" ws eff-list? ws "]")? (ws contract)* ws block
 param-list  ::= param (ws "," ws param)*
 param       ::= (("own" | "ref" | "mut") ws)? ident ws ":" ws type-expr
-eff-list    ::= ident (ws "," ws ident)*
+eff-list    ::= ident (ws "," ws ident)* (ws ",")?
 contract    ::= ("pre" | "post") "(" ws expr ws ")"
 test-decl   ::= "test" ws (str-lit | ident) ws block
 type-expr   ::= base-type (ws "!" ws base-type)?
@@ -647,7 +1023,7 @@ stmt        ::= let-stmt | assign-stmt | guard-stmt | if-stmt | while-stmt | for
 let-stmt    ::= ("let" | "mut" | "own") ws ("mut" ws)? ident (ws ":" ws type-expr)? ws "=" ws expr ";"
 assign-stmt ::= ident ws "=" ws expr ";"
 guard-stmt  ::= "guard" ws expr ws "else" ws (ret-stmt | fail-stmt)
-if-stmt     ::= "if" ws expr ws block (ws "else" ws block)?
+if-stmt     ::= "if" ws expr ws block (ws "else" ws (if-stmt | block))?
 while-stmt  ::= "while" ws expr ws block
 for-stmt    ::= "for" ws ident ws "in" ws expr ws ".." ws expr ws block
 match-stmt  ::= "match" ws expr ws "{" ws (match-arm ws)* "}"
@@ -655,32 +1031,34 @@ match-arm   ::= (ident "::" ident | "_") ws "=>" ws block (ws ",")?
 ret-stmt    ::= "return" (ws expr)? ";"
 fail-stmt   ::= "fail" ws expr ";"
 expr        ::= or-expr
-or-expr     ::= and-expr (ws "or" ws and-expr)*
-and-expr    ::= eq-expr (ws "and" ws eq-expr)*
+or-expr     ::= and-expr (ws ("or" | "||") ws and-expr)*
+and-expr    ::= eq-expr (ws ("and" | "&&") ws eq-expr)*
 eq-expr     ::= cmp-expr (ws ("==" | "!=") ws cmp-expr)*
 cmp-expr    ::= add-expr (ws ("<=" | ">=" | "<" | ">") ws add-expr)*
 add-expr    ::= mul-expr (ws ("+" | "-") ws mul-expr)*
 mul-expr    ::= unary (ws ("*" | "/" | "%") ws unary)*
 unary       ::= ("-" | "not" | "!") ws unary | postfix
 postfix     ::= primary ("?" | "." ident | "[" ws expr ws "]")*
-primary     ::= int-lit | str-lit | "true" | "false" | "(" ws expr ws ")" | list-lit | struct-init | ident ("::" ident | "(" ws (expr (ws "," ws expr)*)? ws ")")?
+primary     ::= float-lit | int-lit | str-lit | "true" | "false" | "(" ws expr ws ")" | list-lit | struct-init | ident ("::" ident | "(" ws (expr (ws "," ws expr)*)? ws ")")?
 list-lit    ::= "[" ws (expr (ws "," ws expr)*)? ws "]"
 struct-init ::= "new" ws ident ws "{" ws (ident ws ":" ws expr (ws "," ws ident ws ":" ws expr)*)? ws "}"
 ident       ::= [a-zA-Z_][a-zA-Z0-9_]*
-int-lit     ::= [0-9]+
-str-lit     ::= "\"" [^"\\]* "\""
+int-lit     ::= [0-9][0-9_]*
+float-lit   ::= [0-9][0-9_]* ("." [0-9][0-9_]* ([eE] [+-]? [0-9][0-9_]*)? | [eE] [+-]? [0-9][0-9_]*)
+str-lit     ::= "\"" ([^"\\] | "\\" [ntr"\\0'])* "\""
 ws          ::= [ \t\r\n]*
 "#
 }
 
 pub fn export_lark() -> &'static str {
-r#"start: mod_decl? top_item*
+r#"start: mod_decl? import_decl* top_item*
 mod_decl: "mod" IDENT ";"
+import_decl: "import" STRING ";"
 top_item: struct_decl | enum_decl | fn_decl | test_decl
 struct_decl: "type" IDENT "{" field_decl* "}"
 field_decl: IDENT ":" type_expr ";"
-enum_decl: "enum" IDENT "{" [IDENT ("," IDENT)*] "}"
-fn_decl: "fn" IDENT "(" [param ("," param)*] ")" ("@[" [IDENT ("," IDENT)*] "]")? ("->" type_expr)? contract* block
+enum_decl: "enum" IDENT "{" [IDENT ("," IDENT)* ","?] "}"
+fn_decl: "fn" IDENT "(" [param ("," param)*] ")" ("@[" [IDENT ("," IDENT)* ","?] "]")? ("->" type_expr)? ("@[" [IDENT ("," IDENT)* ","?] "]")? contract* block
 param: ("own" | "ref" | "mut")? IDENT ":" type_expr
 contract: ("pre" | "post") "(" expr ")"
 test_decl: "test" (STRING | IDENT) block
@@ -691,7 +1069,7 @@ stmt: let_stmt | assign_stmt | guard_stmt | if_stmt | while_stmt | for_stmt | ma
 let_stmt: ("let" | "mut" | "own") "mut"? IDENT (":" type_expr)? "=" expr ";"
 assign_stmt: IDENT "=" expr ";"
 guard_stmt: "guard" expr "else" (ret_stmt | fail_stmt)
-if_stmt: "if" expr block ("else" block)?
+if_stmt: "if" expr block ("else" (if_stmt | block))?
 while_stmt: "while" expr block
 for_stmt: "for" IDENT "in" expr ".." expr block
 match_stmt: "match" expr "{" match_arm* "}"
@@ -699,20 +1077,21 @@ match_arm: (IDENT "::" IDENT | "_") "=>" block ","?
 ret_stmt: "return" expr? ";"
 fail_stmt: "fail" expr ";"
 expr: or_expr
-or_expr: and_expr ("or" and_expr)*
-and_expr: eq_expr ("and" eq_expr)*
+or_expr: and_expr (("or" | "||") and_expr)*
+and_expr: eq_expr (("and" | "&&") eq_expr)*
 eq_expr: cmp_expr (("==" | "!=") cmp_expr)*
 cmp_expr: add_expr (("<=" | ">=" | "<" | ">") add_expr)*
 add_expr: mul_expr (("+" | "-") mul_expr)*
 mul_expr: unary (("*" | "/" | "%") unary)*
 unary: ("-" | "not" | "!") unary | postfix
 postfix: primary ("?" | "." IDENT | "[" expr "]")*
-primary: INT | STRING | "true" | "false" | "(" expr ")" | list_lit | struct_init | IDENT ("::" IDENT | "(" [expr ("," expr)*] ")")?
+primary: FLOAT | INT | STRING | "true" | "false" | "(" expr ")" | list_lit | struct_init | IDENT ("::" IDENT | "(" [expr ("," expr)*] ")")?
 list_lit: "[" [expr ("," expr)*] "]"
 struct_init: "new" IDENT "{" [IDENT ":" expr ("," IDENT ":" expr)*] "}"
 IDENT: /[a-zA-Z_][a-zA-Z0-9_]*/
-INT: /[0-9]+/
-STRING: /"[^"\\]*"/
+FLOAT: /[0-9][0-9_]*(\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?|[eE][+-]?[0-9][0-9_]*)/
+INT: /[0-9][0-9_]*/
+STRING: /"([^"\\]|\\[ntr"\\0'])*"/
 %ignore /[ \t\r\n]+/
 "#
 }
@@ -721,13 +1100,36 @@ STRING: /"[^"\\]*"/
 // Canonical Formatter, Lossless --wire Context Form, and Human Audit Decompiler
 // ============================================================================
 
+fn escape_vxl_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn format_module(m: &Module, wire: bool) -> String {
+    format_module_with_imports(m, &[], wire)
+}
+
+pub fn format_module_with_imports(m: &Module, imports: &[String], wire: bool) -> String {
     let mut out = String::new();
     let nl = if wire { "" } else { "\n" };
     let ind = if wire { "" } else { "\t" };
 
     if let Some(name) = &m.name {
         out.push_str(&format!("mod {};{}", name, nl));
+    }
+    for imp in imports {
+        out.push_str(&format!("import \"{}\";{}", escape_vxl_string(imp), nl));
     }
     for s in &m.structs {
         out.push_str(&format!("type {}{{{}", s.name, nl));
@@ -773,7 +1175,29 @@ pub fn format_module(m: &Module, wire: bool) -> String {
         }
         out.push_str(&format!("}}{}", nl));
     }
+    for t in &m.tests {
+        out.push_str(&format!("test \"{}\" {{{}", escape_vxl_string(&t.name), nl));
+        for st in &t.body {
+            fmt_stmt(st, 1, wire, &mut out);
+        }
+        out.push_str(&format!("}}{}", nl));
+    }
     out
+}
+
+pub fn format_source(src: &str, wire: bool) -> Result<String, Vec<ParseError>> {
+    let (toks, lerrs) = vexil_lexer::tokenize(src);
+    if !lerrs.is_empty() {
+        return Err(lerrs
+            .into_iter()
+            .map(|e| ParseError { message: e.message, span: e.span })
+            .collect());
+    }
+    let (m, imports, perrs) = parse_with_imports(&toks);
+    if !perrs.is_empty() {
+        return Err(perrs);
+    }
+    Ok(format_module_with_imports(&m, &imports, wire))
 }
 
 fn fmt_stmt(st: &Stmt, depth: usize, wire: bool, out: &mut String) {
@@ -854,9 +1278,15 @@ pub fn fmt_expr(e: &Expr, wire: bool) -> String {
     let sp = if wire { "" } else { " " };
     match &e.kind {
         ExprKind::Int(v) => v.to_string(),
-        ExprKind::Float(v) => format!("{}", v),
+        ExprKind::Float(v) => {
+            let mut s = format!("{}", v);
+            if v.is_finite() && !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                s.push_str(".0");
+            }
+            s
+        }
         ExprKind::Bool(b) => b.to_string(),
-        ExprKind::Str(s) => format!("\"{}\"", s),
+        ExprKind::Str(s) => format!("\"{}\"", escape_vxl_string(s)),
         ExprKind::Var(n) => n.clone(),
         ExprKind::Unary { op, expr } => match op {
             UnOp::Neg => format!("-{}", fmt_expr(expr, wire)),
@@ -930,6 +1360,12 @@ pub fn emit_human(m: &Module) -> String {
             f.pre_conds.len(), f.post_conds.len(), h.sig_hash, h.body_hash
         ));
     }
+    if !m.tests.is_empty() {
+        out.push_str("\n## Tests\n");
+        for t in &m.tests {
+            out.push_str(&format!("- **test \"{}\"** ({} statements)\n", t.name, t.body.len()));
+        }
+    }
     out
 }
 
@@ -1000,5 +1436,167 @@ mod tests {
             Stmt::Let { value, .. } => assert!(matches!(value.kind, ExprKind::Try(_))),
             other => panic!("expected let with Try, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_empty_and_missing_eof_token_slices_no_panic() {
+        let (m0, e0) = parse(&[]);
+        assert!(e0.is_empty());
+        assert!(m0.functions.is_empty());
+
+        let sp = Span { start: 0, end: 2, line: 1, col: 1 };
+        let no_eof = vec![Token { kind: TokenKind::Fn, span: sp }];
+        let (_m1, e1) = parse(&no_eof);
+        assert!(!e1.is_empty());
+    }
+
+    #[test]
+    fn parse_enum_tuple_variants_and_malformed_tokens_terminate() {
+        let src = "enum Shape { Circle(int), Rect(int, int), Point } enum Bad { 123, +, Good }";
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty());
+        let (m, perrs) = parse(&toks);
+        assert!(!perrs.is_empty(), "expected parse errors for tuple variants & bad tokens");
+        assert!(perrs.iter().any(|e| e.message.contains("tuple enum variants")));
+        assert_eq!(m.enums.len(), 2);
+        assert_eq!(m.enums[0].variants, vec!["Circle", "Rect", "Point"]);
+        assert_eq!(m.enums[1].variants, vec!["Good"]);
+    }
+
+    #[test]
+    fn parse_deep_nesting_hits_depth_limit_without_stack_overflow() {
+        let parens = format!("fn f() -> int {{ return {}1{}; }}", "(".repeat(300), ")".repeat(300));
+        let (t1, _) = vexil_lexer::tokenize(&parens);
+        let (_m1, e1) = parse(&t1);
+        assert!(e1.iter().any(|e| e.message.contains("maximum nesting depth")), "e1={:?}", e1);
+
+        let unary = format!("fn f() -> int {{ return {}1; }}", "-".repeat(300));
+        let (t2, _) = vexil_lexer::tokenize(&unary);
+        let (_m2, e2) = parse(&t2);
+        assert!(e2.iter().any(|e| e.message.contains("maximum nesting depth")), "e2={:?}", e2);
+
+        let types = format!("fn f(x: {}int{}) -> void {{}}", "List[".repeat(300), "]".repeat(300));
+        let (t3, _) = vexil_lexer::tokenize(&types);
+        let (_m3, e3) = parse(&t3);
+        assert!(e3.iter().any(|e| e.message.contains("maximum nesting depth")), "e3={:?}", e3);
+
+        let ifs = format!("fn f() -> void {{ {}{} }}", "if true { ".repeat(300), "}".repeat(300));
+        let (t4, _) = vexil_lexer::tokenize(&ifs);
+        let (_m4, e4) = parse(&t4);
+        assert!(e4.iter().any(|e| e.message.contains("maximum nesting depth")), "e4={:?}", e4);
+    }
+
+    #[test]
+    fn parse_i64_min_negated_and_unnegated() {
+        let src = "fn lo() -> int { return -9223372036854775808; }";
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lerrs={:?}", lerrs);
+        let (m, perrs) = parse(&toks);
+        assert!(perrs.is_empty(), "perrs={:?}", perrs);
+        match &m.functions[0].body[0] {
+            Stmt::Return { value: Some(e), .. } => assert_eq!(e.kind, ExprKind::Int(i64::MIN)),
+            other => panic!("expected Int(i64::MIN), got {:?}", other),
+        }
+
+        let bad = "fn hi() -> int { return 9223372036854775808; }";
+        let (t2, l2) = vexil_lexer::tokenize(bad);
+        assert!(l2.is_empty());
+        let (_m2, p2) = parse(&t2);
+        assert_eq!(p2.len(), 1);
+        assert!(p2[0].message.contains("overflows `i64`"));
+    }
+
+    #[test]
+    fn parse_if_else_if_else_chain() {
+        let src = r#"
+            fn sign(x: int) -> int {
+                if x < 0 {
+                    return -1;
+                } else if x == 0 {
+                    return 0;
+                } else {
+                    return 1;
+                }
+            }
+        "#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty());
+        let (m, perrs) = parse(&toks);
+        assert!(perrs.is_empty(), "perrs={:?}", perrs);
+        match &m.functions[0].body[0] {
+            Stmt::If { else_body, .. } => {
+                assert_eq!(else_body.len(), 1);
+                assert!(matches!(else_body[0], Stmt::If { .. }));
+            }
+            other => panic!("expected Stmt::If, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_multi_error_recovery_preserves_delimiters_and_siblings() {
+        let src = "fn a() -> void { let x = ; } fn b() -> int { let y = 1; return y; }";
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty());
+        let (m, perrs) = parse(&toks);
+        assert_eq!(perrs.len(), 1, "expected single error without cascade, got: {:?}", perrs);
+        assert_eq!(m.functions.len(), 2);
+        assert_eq!(m.functions[1].name, "b");
+        assert_eq!(m.functions[1].body.len(), 2);
+    }
+
+    #[test]
+    fn parse_effect_row_rejects_contradictory_pure_and_dual_rows() {
+        let src1 = "fn a() @[pure, io] -> void {}";
+        let (t1, _) = vexil_lexer::tokenize(src1);
+        let (_m1, p1) = parse(&t1);
+        assert!(p1.iter().any(|e| e.message.contains("contradictory effect row")));
+
+        let src2 = "fn b() @[pure] -> void @[io] {}";
+        let (t2, _) = vexil_lexer::tokenize(src2);
+        let (_m2, p2) = parse(&t2);
+        assert!(p2.iter().any(|e| e.message.contains("duplicate effect row")));
+
+        // Trailing comma tolerance preserved for LSP completion
+        let src3 = "fn eff_test() @[io, ] -> void {}";
+        let (t3, _) = vexil_lexer::tokenize(src3);
+        let (m3, p3) = parse(&t3);
+        assert!(p3.is_empty(), "p3={:?}", p3);
+        assert_eq!(m3.functions[0].effects, vec!["io"]);
+    }
+
+    #[test]
+    fn format_module_preserves_tests_imports_escapes_and_whole_floats() {
+        let src = r#"
+            mod demo;
+            import "./math.vxl";
+            fn f() -> float {
+                let s = "hi\n\"there\"\\ok";
+                let x: float = 1.0;
+                return x;
+            }
+            test "basic check" {
+                let n = -9223372036854775808;
+                assert(n < 0);
+            }
+        "#;
+        let formatted = format_source(src, false).expect("format_source failed");
+        assert!(formatted.contains("import \"./math.vxl\";"), "formatted:\n{}", formatted);
+        assert!(formatted.contains("test \"basic check\""), "formatted:\n{}", formatted);
+        assert!(formatted.contains("1.0"), "formatted:\n{}", formatted);
+        assert!(formatted.contains("\"hi\\n\\\"there\\\"\\\\ok\""), "formatted:\n{}", formatted);
+        // Must be strictly idempotent on round-trip
+        let formatted2 = format_source(&formatted, false).expect("round-trip failed");
+        assert_eq!(formatted, formatted2);
+    }
+
+    #[test]
+    fn gbnf_and_lark_include_float_imports_and_escapes() {
+        let g = export_gbnf();
+        assert!(g.contains("float-lit"));
+        assert!(g.contains("import-decl"));
+        assert!(g.contains("\\\\"));
+        let l = export_lark();
+        assert!(l.contains("FLOAT"));
+        assert!(l.contains("import_decl"));
     }
 }

@@ -1,0 +1,103 @@
+# Vexil Language Specification — v1.0.0-rc1
+
+**Status**: v1.0.0-rc1 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
+**Author**: Shlok Bendkule (`l4rp7`, ORCID `0009-0004-8376-4387`)  
+**File Extension**: `.vxl`  
+**Manifest**: `vexil.toml`  
+**Grammar Class**: Strict LL(1) statements + Pratt expressions (`0.00%` parse ambiguity; deterministic GBNF & Lark export via `vexil grammar`)
+
+---
+
+## 1. Lexical Structure & Tokenizer Alignment
+
+Vexil is designed for both human readability and 1-token BPE alignment (`cl100k_base` / `o200k_base`):
+
+- **Comments**: `// single-line` and `/* block */` comments.
+- **Literals**:
+  - `int`: 64-bit signed integer (`int64_t`), including full `i64::MIN` (`-9223372036854775808`) and `i64::MAX` (`9223372036854775807`).
+  - `uint`: 64-bit unsigned integer (`uint64_t`).
+  - `float`: IEEE 754 `f64` (`double`), supported in both native C11 and WASM/WASI backends.
+  - `bool`: `true` | `false`.
+  - `str`: UTF-8 string literal with escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\0`).
+- **Keywords**: `fn`, `let`, `mut`, `own`, `ref`, `type`, `enum`, `new`, `if`, `else`, `while`, `for`, `in`, `match`, `return`, `break`, `continue`, `import`, `mod`, `test`, `pre`, `post`, `and`, `or`, `not`, `true`, `false`, `ui`, `theme`, `dark`, `light`, `assert`, `assert_eq`.
+- **Canonical Formatting**: `vexil fmt` (and `--check`) formats `.vxl` modules deterministically, preserving `import`, `test`, `pre`/`post`, and string escape sequences.
+
+---
+
+## 2. Type System & Ownership
+
+### 2.1 Primitive & Generic Types
+- **Primitives**: `int`, `uint`, `float`, `bool`, `str`, `void`.
+- **Generics** (square brackets `[T]`):
+  - `List[T]` (homogeneous dynamic array; empty `[]` inferred from context)
+  - `Map[K, V]` (`map_new()`, `map_set`, `map_get -> Option[V]`, `map_has`, `len`)
+  - `Option[T]` (`Some(v)`, `None`, `is_some`, `is_none`, `unwrap_or`)
+  - `Result[T, E]` (`Ok(v)`, `Err(e)`, `is_ok`, `is_err`, `unwrap_or`)
+  - `Channel[T]`, `Task[T]` (`@[async]`)
+- **User-Defined Types**:
+  - Structs: `type Point { x: float; y: float; }` -> `new Point { x: 1.0, y: 2.0 }`.
+  - Enums (ADTs): `enum Shape { Circle(int), Rect(int, int), Empty }` with exhaustive `match`.
+
+### 2.2 Zero-Lifetime Ownership
+- `let x = expr;` — immutable binding (`VXL-O001` on reassignment).
+- `mut y = expr;` — mutable binding.
+- `own z = v;` — move ownership (`VXL-O002` on use-after-move).
+- `ref r = v;` — scoped borrow.
+
+---
+
+## 3. Algebraic Effect System (`@[...]`)
+
+Functions are **pure by default**. Side effects must be declared before `->` (or trailing after `-> T`):
+
+| Effect | Primitives & Capabilities | Diagnostic on Omission |
+| :--- | :--- | :--- |
+| `@[io]` | `print`, `println`, `eprint`, `eprintln` | `VXL-E001` |
+| `@[clock]` | `now_ms() -> int` | `VXL-E001` |
+| `@[fs]` | `fs_read(path) -> Result[str, str]`, `fs_write(path, data) -> Result[int, str]`, `fs_exists(path) -> bool` | `VXL-E001` |
+| `@[net]` | `http_get(url)`, `http_post(url, body)`, `http_mock_register(url, body)` | `VXL-E001` |
+| `@[async]` | `chan_new`, `chan_send`, `chan_recv`, `chan_len`, `chan_close`, `spawn_task`, `join_task` | `VXL-C001` / `VXL-C002` |
+| `@[dom]` | Spatial UI interactive callbacks (`on_click`, `on_input`) | `VXL-E001` |
+
+---
+
+## 4. Formal Verification (`pre` / `post` & `vexil verify`)
+
+- Functions may declare `pre <bool_expr>` and `post <bool_expr>` contracts (with `result` bound in `post`).
+- `vexil verify` runs:
+  1. **Tier 1 (Static Interval / Sign Abstract Interpretation)**: Proves division/modulo safety (`b != 0`) and flags potential division-by-zero (`VXL-V001`).
+  2. **Tier 2 (Contract Extraction)**: Checks `pre`/`post` clauses over bounded arithmetic.
+  3. **Tier 3 (Boundary Fuzzing)**: Tests `i64::MIN`, `i64::MAX`, `0`, `-1`, `1`, and `pre`-filtered inputs using overflow-safe arithmetic (`saturating_neg`, `checked_div`/`checked_rem`), emitting concrete JSON counterexamples when a contract fails.
+
+---
+
+## 5. Diagnostics & Self-Repair Oracle (`vexil.oracle.v1`)
+
+`vexil check <file> --json` emits RFC 8259 JSON (`schema: "vexil.oracle.v1"`) containing:
+- Exact byte-span (`span_start`, `span_end`) and line/column locations.
+- Stable diagnostic codes (`VXL-P*`, `VXL-T*`, `VXL-E001`, `VXL-C001`, `VXL-C002`, `VXL-M001`, `VXL-O001`, `VXL-O002`, `VXL-R001`, `VXL-R002`, `VXL-UI-*`).
+- **Speculative Verified Patches**: Each candidate patch is re-parsed and re-typechecked in-memory; only patches that eliminate the target error without introducing new errors are marked `"verified": true`.
+
+---
+
+## 6. Backends & Tooling
+
+### 6.1 Native C11 Backend (`vexil_ir` + `vexil_codegen_c`)
+- Lowered through `vexil_ir` (with 1.58-bit ternary JEPA-IR + Q10 GBDT heuristic scheduling).
+- Emits portable C11 (`-std=gnu11 -Wall -Wextra -Werror` clean under GCC and Clang, ASan/UBSan clean), with `--native` opt-in for `-march=native` and `-pthread` for `@[async]`.
+
+### 6.2 WebAssembly & WASI Preview 1 (`vexil_codegen_wasm`)
+- `--target wasm`: Pure-Rust zero-dependency WASM binary emitter supporting `i64`, `f64`, `bool`, `str`, structs in linear memory (`__vexil_alloc` + `memory.grow`), and automatic WASI selection for `@[io]`-only programs.
+- `--target wasi`: Emits WASI Preview 1 (`wasi_snapshot_preview1.fd_write`, `proc_exit`, exported `memory`, `_start`) with byte-for-byte stdout parity against native C11.
+
+### 6.3 CLI, Manifest (`vexil.toml`), MCP & LSP
+- **Project Manifest**: `vexil new <name>` creates `vexil.toml` (`edition = "v1.0"`). Running `vexil check`, `build`, `run`, `test`, or `verify` inside a project directory auto-discovers `vexil.toml`.
+- **MCP Server (`vexil mcp`)**: Zero-dependency RFC 8259 JSON-RPC 2.0 stdio server (supports NDJSON and `Content-Length` framing) exposing 8 tools: `vexil_check`, `vexil_run`, `vexil_test`, `vexil_verify`, `vexil_fmt`, `vexil_build_wasm`, `vexil_ui`, `vexil_grammar`.
+- **LSP Daemon (`vexild` / `vexil lsp`)**: LSP 3.17 server supporting `initialize`, `didOpen`, `didChange`, `didSave`, `didClose`, `hover`, `completion`, `definition`, `documentSymbol`, `formatting`, `codeAction` (Oracle quick fixes), and `vexil/oracleCheck`.
+
+---
+
+## 7. Pure-Vexil Standard Library (`std/`)
+
+7 zero-dependency modules in `std/`:
+- `std/math.vxl`, `std/algo.vxl`, `std/result.vxl`, `std/str.vxl`, `std/collections.vxl`, `std/json.vxl`, `std/http.vxl`.
