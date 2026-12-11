@@ -1,4 +1,6 @@
-# Vexil (`.vxl`) — v0.9.0
+# Vexil (`.vxl`) — v0.9.1
+
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25083221.svg)](https://doi.org/10.5281/zenodo.25083221) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387)
 
 A tokenizer-aligned, effect-checked systems, WebAssembly 2.0, and spatial-UI programming language implemented as a **13-crate zero-dependency pure-Rust workspace** (`rustc 1.63.0`, `RUSTFLAGS="-D warnings"`, **74/74 Rust tests** + **29/29 live Vexil E2E tests** passing).
 
