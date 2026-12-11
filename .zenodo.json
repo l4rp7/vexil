@@ -1,0 +1,19 @@
+{
+  "title": "Vexil (.vxl): AI-Native, Tokenizer-Aligned, Effect-Verified Systems, WASM 2.0 & Spatial-UI Language",
+  "upload_type": "software",
+  "description": "AI-native, tokenizer-aligned, effect-verified systems, WebAssembly 2.0, and spatial-UI programming language implemented in 13 zero-dependency pure-Rust crates with a 100% Pass@1 30-case self-repair oracle.",
+  "creators": [
+    {
+      "name": "Bendkule, Shlok",
+      "orcid": "0009-0004-8376-4387"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "programming-language",
+    "compiler",
+    "WebAssembly",
+    "effect-system",
+    "Rust"
+  ]
+}
