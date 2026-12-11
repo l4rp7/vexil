@@ -1,54 +1,113 @@
-# Vexil (`.vxl`) — v0.9.1
+# Vexil (`.vxl`) — v0.10.0
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25083221.svg)](https://doi.org/10.5281/zenodo.25083221) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25083221.svg)](https://doi.org/10.5281/zenodo.25083221) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/)
 
-A tokenizer-aligned, effect-checked systems, WebAssembly 2.0, and spatial-UI programming language implemented as a **13-crate zero-dependency pure-Rust workspace** (`rustc 1.63.0`, `RUSTFLAGS="-D warnings"`, **74/74 Rust tests** + **29/29 live Vexil E2E tests** passing).
+**The systems language built for AI coding agents.**
 
-## Highlights (v0.1 – v0.9.0)
+Vexil is a zero-dependency pure-Rust compiler (13 crates, 0 external crates) designed around the failure modes of LLM code generation: instead of emitting walls of cascading compiler noise, Vexil returns a **sub-millisecond causal JSON oracle** with verified byte-span patches, enforces explicit algebraic effects (`@[io]`, `@[async]`, `@[net]`), ships a **built-in zero-dep MCP server (`vexil mcp`)** for Claude Code / Cursor / Codex, and compiles to native C11 or compact standalone WebAssembly binaries.
 
-- **Self-Hosting Lexer, Parser & Mini C11 Codegen**: Vexil-in-Vexil mini lexer (`examples/v07_selfhost_lexer.vxl`, 4/4 tests), recursive-descent expression/statement parser & evaluator (`examples/v08_selfhost_parser.vxl`, 4/4 tests), and self-hosting Vexil-in-Vexil mini C11 compiler (`examples/v09_selfhost_codegen.vxl`, 5/5 tests).
-- **Structured Concurrency (`@[async]` + `Channel[T]` + `Task[T]`)**: Effect-checked POSIX `pthread` worker fan-out/join (`spawn_task`, `join_task`) and bounded mutex/condvar channels (`chan_new`, `chan_send`, `chan_recv`, `chan_len`, `chan_close`) with static `VXL-C001`/`VXL-C002` diagnostics and 1-shot verified `@[async]` patches (`examples/v07_concurrency.vxl`, 3/3 tests).
-- **Effect-Checked Networking (`@[net]`) + Pure-Vexil JSON Parser**: `http_get`, `http_post`, `http_status`, and offline deterministic `http_mock_register` backed by POSIX TCP HTTP/1.1 + mock C runtime, paired with pure-Vexil `std/json.vxl` and `std/http.vxl` (`examples/v07_net_json.vxl`, 3/3 tests).
-- **30-Case AI Self-Repair Oracle Eval (100% Pass@1)**: Sub-millisecond causal JSON oracle with root-cause cascade suppression and verified byte-span patches.
-- **Trained 1.58-Bit Ternary JEPA-IR + Q10 GBDT Policy**: `4.76 KB` static ternary weights (`81.45%` sparsity, `0` integer-parity mismatches, `L1 > 6000` OOD fallback) embedded directly in `vexil_ir`.
-- **Dual-Theme WCAG 2.2 AA Spatial UI Compiler (`vexil_ui`)**: Light/dark contrast math, 44px touch guardrails, 3-viewport solver, atomic CSS, and SVG wireframe emitter.
-- **Full Developer Tooling**: `vexil` CLI (portable temp/target output paths & warning-free C11 codegen), `vexild` LSP 3.17 daemon, `vexil-repl`, `vexil_pkg` DAG bundler + FNV-1a `vexil.lock`, and zero-dep VS Code extension (`editors/vscode-vexil/`).
+---
 
-## Verified Metrics (v0.9.0)
+## 10-Second Install
 
-| Metric | Verified Result |
-| :--- | :--- |
-| **Rust Workspace Tests** (13 crates, 0 external deps, `-D warnings`) | `74/74 (100%)` |
-| **Live Vexil E2E Tests** (9 suites across `std/` & `v0.5`–`v0.9`) | `29/29 (100%)` |
-| **30-Case Oracle CLI Diagnostic Hit Rate** | `30/30 (100.0%)` |
-| **Cascading Errors Suppressed** | `28` |
-| **1-Shot Auto-Repair Pass@1** (fully-patchable / all-patched) | `10/10 (100.0%)` / `13/13 (100.0%)` |
-| **Oracle Median Latency** | `0.71 ms` |
-| **Median JSON Payload** | `352 B` / `130` tokens |
-| **Trained 1.58-Bit Ternary JEPA-IR + Q10 GBDT Policy** | `4.76 KB`, `81.45%` sparsity, `0` parity mismatches |
+```bash
+curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh
+```
 
-## Pure-Vexil Standard Library (`std/`, 7 Modules)
+Or build from source (requires only `rustc`/`cargo` + `gcc`/`clang`—zero external Rust crates):
 
-`std/math.vxl` · `std/algo.vxl` · `std/result.vxl` · `std/str.vxl` · `std/collections.vxl` · `std/json.vxl` · `std/http.vxl`
+```bash
+cargo install --git https://github.com/l4rp7/vexil --bin vexil
+```
 
-## Quickstart
+### Hello World & Project Scaffold
+
+```bash
+vexil new hello_ai
+cd hello_ai
+vexil test src/main.vxl
+vexil run src/main.vxl
+```
+
+```vexil
+mod hello_ai;
+
+fn fib(n: int) -> int pre(n >= 0) post(result >= 0) {
+	guard n > 1 else return n;
+	mut a = 0; mut b = 1; mut i = 2;
+	while i <= n {
+		let next = a + b; a = b; b = next; i = i + 1;
+	}
+	return b;
+}
+
+fn main() @[io] -> void {
+	println("Hello from Vexil!");
+	print(fib(20));
+}
+
+test "starter_checks" {
+	assert(fib(10) == 55);
+	assert(fib(20) == 6765);
+}
+```
+
+---
+
+## Connect to Claude Code, Cursor, Windsurf, or Codex (`vexil mcp`)
+
+`vexil mcp` runs a zero-dependency **Model Context Protocol (MCP)** JSON-RPC 2.0 stdio server directly out of the single `vexil` binary:
+
+```json
+{
+  "mcpServers": {
+    "vexil": {
+      "command": "vexil",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools:
+- `vexil_check` — sub-millisecond causal self-repair JSON oracle with verified byte-span patches
+- `vexil_run` — compile to native C11 and execute
+- `vexil_test` — run Vexil `test` blocks
+- `vexil_verify` — formal `pre`/`post` contract & division-by-zero verification
+- `vexil_grammar` — export constrained-decoding grammars (`gbnf` for `llama.cpp`, `lark` for `vLLM`/`Outlines`)
+
+---
+
+## What Works Today (Honest Scope)
+
+| Subsystem | Status (`v0.10.0`) | Verified In CI |
+| :--- | :--- | :--- |
+| **Native C11 Backend** (`vexil build` / `run` / `test`) | Full language: structs, enums, `Result`, `Option`, `List`, strings, `println`/`print`, `@[async]` pthreads/channels, `@[net]` HTTP/JSON, `std/` (7 modules), portable binaries by default (`--native` for `-march=native`) | 10 E2E suites (**30/30** live Vexil tests) |
+| **Self-Repair JSON Oracle & MCP Server** (`vexil check --json`, `vexil mcp`) | Root-cause cascade suppression, speculatively verified byte-span patches, zero-dep MCP stdio server | **30/30** CLI hit rate, **10/10 (100%)** patchable Pass@1 (`0.86 ms` median, `121` `o200k_base` tokens) + 4/4 MCP E2E |
+| **Direct Pure-Rust WebAssembly Emitter** (`--target wasm`) | **Pure `int` (`i64`) + `bool` (`i32`) subset** (loops, guards, helper calls, zero external toolchain; e.g., `254 B` `.wasm` for `gcd` + `is_prime` + `count_primes`). Strings/structs/WASI I/O are planned for `v0.11`. | Live Node.js V8 WebAssembly E2E (`benchmarks/wasm_e2e.mjs`) |
+| **Self-Hosting Prototype** | Vexil-in-Vexil lexer, recursive-descent parser, and mini C11 codegen (`examples/v07–v09_selfhost_*.vxl`) | 13/13 self-host E2E tests |
+| **Tooling & Extras** | `vexild` LSP 3.17 daemon, `vexil repl`, `vexil_pkg` DAG bundler + FNV-1a lockfile, `vexil_ui` WCAG 2.2 AA spatial UI compiler, VS Code extension (`editors/vscode-vexil/`) | **78/78** Rust workspace tests (`RUSTFLAGS="-D warnings"`) |
+
+---
+
+## Development & Verification
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test --workspace
 cargo build --release
-./target/release/vexil test examples/v07_concurrency.vxl
-./target/release/vexil test examples/v07_net_json.vxl
-./target/release/vexil test examples/v07_selfhost_lexer.vxl
-./target/release/vexil test examples/v08_selfhost_parser.vxl
-./target/release/vexil test examples/v09_selfhost_codegen.vxl
+./target/release/vexil test examples/v10_wasm_e2e.vxl
+./target/release/vexil build examples/v10_wasm_e2e.vxl --target wasm -o /tmp/v10_wasm_e2e.wasm
+node benchmarks/wasm_e2e.mjs /tmp/v10_wasm_e2e.wasm
+python3 benchmarks/mcp_e2e.py ./target/release/vexil
 python3 benchmarks/oracle_eval.py
 ```
 
 ## Documentation
 
-- **Specification**: `docs/SPEC_v0.7.md`
-- **Compact AI Coding Skill (<1,900 tokens)**: `skill/SKILL.md`
-- **30-Case Oracle Report**: `benchmarks/ORACLE_EVAL_REPORT.md`
+- **Interactive Showcase**: [l4rp7.github.io/vexil](https://l4rp7.github.io/vexil/)
+- **Language Specification**: [`docs/SPEC_v0.7.md`](docs/SPEC_v0.7.md)
+- **Compact AI Agent Skill (<1,900 tokens)**: [`skill/SKILL.md`](skill/SKILL.md)
+- **30-Case Oracle Eval Report**: [`benchmarks/ORACLE_EVAL_REPORT.md`](benchmarks/ORACLE_EVAL_REPORT.md)
 
 ## Author
 

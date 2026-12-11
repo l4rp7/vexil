@@ -207,6 +207,11 @@ pub fn check_module(m: &Module) -> CheckResult {
         effects: ["io".to_string()].into_iter().collect(),
         ret_ty: Ty::Void,
     });
+    fn_sigs.insert("println".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Void,
+    });
     fn_sigs.insert("assert".into(), FnSig {
         params: vec![("cond".into(), Ownership::Let, Ty::Bool)],
         effects: HashSet::new(),

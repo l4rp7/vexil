@@ -1,8 +1,31 @@
-//! Direct pure-Rust WebAssembly 2.0 binary emitter for pure integer Vexil functions.
+//! Direct pure-Rust WebAssembly binary emitter for pure integer (`i64`) and boolean (`i32`) Vexil functions.
 //! Emits standard `.wasm` binaries runnable directly in Node.js V8 and browsers with zero external toolchain.
 
 use std::collections::HashMap;
 use vexil_ast::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WasmVal {
+    I64,
+    I32,
+}
+
+impl WasmVal {
+    fn byte(self) -> u8 {
+        match self {
+            WasmVal::I64 => 0x7e,
+            WasmVal::I32 => 0x7f,
+        }
+    }
+}
+
+fn wasm_ty(ty: &TypeExpr) -> Option<WasmVal> {
+    match ty {
+        TypeExpr::Int => Some(WasmVal::I64),
+        TypeExpr::Bool => Some(WasmVal::I32),
+        _ => None,
+    }
+}
 
 fn encode_u32_leb(mut v: u32, out: &mut Vec<u8>) {
     loop {
@@ -30,29 +53,46 @@ fn push_section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
+fn infer_expr_val(e: &Expr, local_tys: &HashMap<String, WasmVal>, fn_ret_tys: &HashMap<&str, WasmVal>) -> WasmVal {
+    match &e.kind {
+        ExprKind::Bool(_) => WasmVal::I32,
+        ExprKind::Var(n) => *local_tys.get(n).unwrap_or(&WasmVal::I64),
+        ExprKind::Unary { op: UnOp::Not, .. } => WasmVal::I32,
+        ExprKind::Binary { op, .. } => match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::And | BinOp::Or => WasmVal::I32,
+            _ => WasmVal::I64,
+        },
+        ExprKind::Call { callee, .. } => *fn_ret_tys.get(callee.as_str()).unwrap_or(&WasmVal::I64),
+        _ => WasmVal::I64,
+    }
+}
+
 pub fn emit_wasm(m: &Module) -> Result<Vec<u8>, String> {
-    // Select pure int -> int functions for direct wasm32 export
+    // Select pure int/bool functions for direct wasm32 export
     let fns: Vec<&FnDecl> = m.functions.iter()
         .filter(|f| f.effects.is_empty()
             && f.name != "main"
-            && matches!(f.ret_ty, TypeExpr::Int)
-            && f.params.iter().all(|p| matches!(p.ty, TypeExpr::Int)))
+            && wasm_ty(&f.ret_ty).is_some()
+            && f.params.iter().all(|p| wasm_ty(&p.ty).is_some()))
         .collect();
     if fns.is_empty() {
-        return Err("no pure `int -> int` functions found for direct WASM emission".into());
+        return Err("no pure `int`/`bool` functions found for direct WASM emission".into());
     }
 
     let fn_indices: HashMap<&str, u32> = fns.iter().enumerate().map(|(i, f)| (f.name.as_str(), i as u32)).collect();
+    let fn_ret_tys: HashMap<&str, WasmVal> = fns.iter().map(|f| (f.name.as_str(), wasm_ty(&f.ret_ty).unwrap())).collect();
 
-    // 1. Type Section (id = 1): one type per function `(i64...) -> i64`
+    // 1. Type Section (id = 1)
     let mut type_sec = Vec::new();
     encode_u32_leb(fns.len() as u32, &mut type_sec);
     for f in &fns {
-        type_sec.push(0x60); // func type
+        type_sec.push(0x60);
         encode_u32_leb(f.params.len() as u32, &mut type_sec);
-        for _ in &f.params { type_sec.push(0x7e); } // i64
+        for p in &f.params {
+            type_sec.push(wasm_ty(&p.ty).unwrap().byte());
+        }
         encode_u32_leb(1, &mut type_sec);
-        type_sec.push(0x7e); // i64 return
+        type_sec.push(wasm_ty(&f.ret_ty).unwrap().byte());
     }
 
     // 2. Function Section (id = 3)
@@ -68,7 +108,7 @@ pub fn emit_wasm(m: &Module) -> Result<Vec<u8>, String> {
     for (i, f) in fns.iter().enumerate() {
         encode_u32_leb(f.name.len() as u32, &mut exp_sec);
         exp_sec.extend_from_slice(f.name.as_bytes());
-        exp_sec.push(0x00); // func export
+        exp_sec.push(0x00);
         encode_u32_leb(i as u32, &mut exp_sec);
     }
 
@@ -77,34 +117,36 @@ pub fn emit_wasm(m: &Module) -> Result<Vec<u8>, String> {
     encode_u32_leb(fns.len() as u32, &mut code_sec);
     for f in &fns {
         let mut locals: HashMap<String, u32> = HashMap::new();
+        let mut local_tys: HashMap<String, WasmVal> = HashMap::new();
         for (i, p) in f.params.iter().enumerate() {
             locals.insert(p.name.clone(), i as u32);
+            local_tys.insert(p.name.clone(), wasm_ty(&p.ty).unwrap());
         }
-        let mut extra_locals = 0u32;
+        let mut extra_decls: Vec<WasmVal> = Vec::new();
         let mut for_counter = 0u32;
-        collect_locals(&f.body, &mut locals, &mut extra_locals, &mut for_counter);
+        collect_locals(&f.body, &mut locals, &mut local_tys, &fn_ret_tys, &mut extra_decls, &mut for_counter);
 
         let mut body = Vec::new();
-        if extra_locals > 0 {
-            encode_u32_leb(1, &mut body); // 1 local group
-            encode_u32_leb(extra_locals, &mut body);
-            body.push(0x7e); // i64
-        } else {
-            encode_u32_leb(0, &mut body);
+        encode_u32_leb(extra_decls.len() as u32, &mut body);
+        for ty in &extra_decls {
+            encode_u32_leb(1, &mut body);
+            body.push(ty.byte());
         }
 
+        let ret_val = wasm_ty(&f.ret_ty).unwrap();
         let mut emit_for_counter = 0u32;
-        emit_stmts_wasm(&f.body, &locals, &fn_indices, &mut emit_for_counter, &mut body)?;
-        // Fallback i64.const 0 if control reaches end
-        body.push(0x42);
-        encode_i64_sleb(0, &mut body);
+        emit_stmts_wasm(&f.body, &locals, &local_tys, &fn_indices, &fn_ret_tys, ret_val, &mut emit_for_counter, &mut body)?;
+        match ret_val {
+            WasmVal::I64 => { body.push(0x42); encode_i64_sleb(0, &mut body); }
+            WasmVal::I32 => { body.push(0x41); encode_u32_leb(0, &mut body); }
+        }
         body.push(0x0b); // end func
 
         encode_u32_leb(body.len() as u32, &mut code_sec);
         code_sec.extend_from_slice(&body);
     }
 
-    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]; // \0asm v1
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     push_section(1, &type_sec, &mut wasm);
     push_section(3, &func_sec, &mut wasm);
     push_section(7, &exp_sec, &mut wasm);
@@ -112,33 +154,50 @@ pub fn emit_wasm(m: &Module) -> Result<Vec<u8>, String> {
     Ok(wasm)
 }
 
-fn ensure_local(name: &str, locals: &mut HashMap<String, u32>, extra: &mut u32) {
+fn ensure_local(
+    name: &str,
+    ty: WasmVal,
+    locals: &mut HashMap<String, u32>,
+    local_tys: &mut HashMap<String, WasmVal>,
+    extra: &mut Vec<WasmVal>,
+) {
     if !locals.contains_key(name) {
         let idx = locals.len() as u32;
         locals.insert(name.to_string(), idx);
-        *extra += 1;
+        local_tys.insert(name.to_string(), ty);
+        extra.push(ty);
     }
 }
 
-fn collect_locals(stmts: &[Stmt], locals: &mut HashMap<String, u32>, extra: &mut u32, for_counter: &mut u32) {
+fn collect_locals(
+    stmts: &[Stmt],
+    locals: &mut HashMap<String, u32>,
+    local_tys: &mut HashMap<String, WasmVal>,
+    fn_ret_tys: &HashMap<&str, WasmVal>,
+    extra: &mut Vec<WasmVal>,
+    for_counter: &mut u32,
+) {
     for st in stmts {
         match st {
-            Stmt::Let { name, .. } => ensure_local(name, locals, extra),
-            Stmt::If { then_body, else_body, .. } => {
-                collect_locals(then_body, locals, extra, for_counter);
-                collect_locals(else_body, locals, extra, for_counter);
+            Stmt::Let { name, ty, value, .. } => {
+                let vty = ty.as_ref().and_then(wasm_ty).unwrap_or_else(|| infer_expr_val(value, local_tys, fn_ret_tys));
+                ensure_local(name, vty, locals, local_tys, extra);
             }
-            Stmt::While { body, .. } => collect_locals(body, locals, extra, for_counter),
+            Stmt::If { then_body, else_body, .. } => {
+                collect_locals(then_body, locals, local_tys, fn_ret_tys, extra, for_counter);
+                collect_locals(else_body, locals, local_tys, fn_ret_tys, extra, for_counter);
+            }
+            Stmt::While { body, .. } => collect_locals(body, locals, local_tys, fn_ret_tys, extra, for_counter),
             Stmt::ForRange { var, body, .. } => {
-                ensure_local(var, locals, extra);
+                ensure_local(var, WasmVal::I64, locals, local_tys, extra);
                 let end_name = format!("__for_end_{}", *for_counter);
                 *for_counter += 1;
-                ensure_local(&end_name, locals, extra);
-                collect_locals(body, locals, extra, for_counter);
+                ensure_local(&end_name, WasmVal::I64, locals, local_tys, extra);
+                collect_locals(body, locals, local_tys, fn_ret_tys, extra, for_counter);
             }
             Stmt::Match { arms, .. } => {
                 for arm in arms {
-                    collect_locals(&arm.body, locals, extra, for_counter);
+                    collect_locals(&arm.body, locals, local_tys, fn_ret_tys, extra, for_counter);
                 }
             }
             _ => {}
@@ -149,47 +208,50 @@ fn collect_locals(stmts: &[Stmt], locals: &mut HashMap<String, u32>, extra: &mut
 fn emit_stmts_wasm(
     stmts: &[Stmt],
     locals: &HashMap<String, u32>,
+    local_tys: &HashMap<String, WasmVal>,
     fn_indices: &HashMap<&str, u32>,
+    fn_ret_tys: &HashMap<&str, WasmVal>,
+    ret_val: WasmVal,
     for_counter: &mut u32,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     for st in stmts {
         match st {
             Stmt::Let { name, value, .. } | Stmt::Assign { name, value, .. } => {
-                emit_expr_wasm(value, locals, fn_indices, out)?;
+                emit_expr_wasm(value, locals, local_tys, fn_indices, fn_ret_tys, out)?;
                 let idx = *locals.get(name).ok_or_else(|| format!("unknown local {}", name))?;
-                out.push(0x21); // local.set
+                out.push(0x21);
                 encode_u32_leb(idx, out);
             }
             Stmt::Guard { cond, else_stmt, .. } => {
-                emit_expr_wasm(cond, locals, fn_indices, out)?;
+                emit_expr_wasm(cond, locals, local_tys, fn_indices, fn_ret_tys, out)?;
                 out.push(0x45); // i32.eqz
-                out.push(0x04); // if void
+                out.push(0x04);
                 out.push(0x40);
-                emit_stmts_wasm(std::slice::from_ref(else_stmt.as_ref()), locals, fn_indices, for_counter, out)?;
-                out.push(0x0b); // end if
+                emit_stmts_wasm(std::slice::from_ref(else_stmt.as_ref()), locals, local_tys, fn_indices, fn_ret_tys, ret_val, for_counter, out)?;
+                out.push(0x0b);
             }
             Stmt::If { cond, then_body, else_body, .. } => {
-                emit_expr_wasm(cond, locals, fn_indices, out)?;
-                out.push(0x04); // if void
+                emit_expr_wasm(cond, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+                out.push(0x04);
                 out.push(0x40);
-                emit_stmts_wasm(then_body, locals, fn_indices, for_counter, out)?;
+                emit_stmts_wasm(then_body, locals, local_tys, fn_indices, fn_ret_tys, ret_val, for_counter, out)?;
                 if !else_body.is_empty() {
-                    out.push(0x05); // else
-                    emit_stmts_wasm(else_body, locals, fn_indices, for_counter, out)?;
+                    out.push(0x05);
+                    emit_stmts_wasm(else_body, locals, local_tys, fn_indices, fn_ret_tys, ret_val, for_counter, out)?;
                 }
-                out.push(0x0b); // end
+                out.push(0x0b);
             }
             Stmt::While { cond, body, .. } => {
-                out.push(0x02); out.push(0x40); // block $exit
-                out.push(0x03); out.push(0x40); // loop $top
-                emit_expr_wasm(cond, locals, fn_indices, out)?;
-                out.push(0x45); // i32.eqz
-                out.push(0x0d); encode_u32_leb(1, out); // br_if $exit
-                emit_stmts_wasm(body, locals, fn_indices, for_counter, out)?;
-                out.push(0x0c); encode_u32_leb(0, out); // br $top
-                out.push(0x0b); // end loop
-                out.push(0x0b); // end block
+                out.push(0x02); out.push(0x40);
+                out.push(0x03); out.push(0x40);
+                emit_expr_wasm(cond, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+                out.push(0x45);
+                out.push(0x0d); encode_u32_leb(1, out);
+                emit_stmts_wasm(body, locals, local_tys, fn_indices, fn_ret_tys, ret_val, for_counter, out)?;
+                out.push(0x0c); encode_u32_leb(0, out);
+                out.push(0x0b);
+                out.push(0x0b);
             }
             Stmt::ForRange { var, start, end, body, .. } => {
                 let var_idx = *locals.get(var).ok_or_else(|| format!("unknown loop var {}", var))?;
@@ -197,39 +259,39 @@ fn emit_stmts_wasm(
                 *for_counter += 1;
                 let end_idx = *locals.get(&end_name).ok_or_else(|| format!("unknown loop end {}", end_name))?;
 
-                // var = start; end_tmp = end;
-                emit_expr_wasm(start, locals, fn_indices, out)?;
+                emit_expr_wasm(start, locals, local_tys, fn_indices, fn_ret_tys, out)?;
                 out.push(0x21); encode_u32_leb(var_idx, out);
-                emit_expr_wasm(end, locals, fn_indices, out)?;
+                emit_expr_wasm(end, locals, local_tys, fn_indices, fn_ret_tys, out)?;
                 out.push(0x21); encode_u32_leb(end_idx, out);
 
-                out.push(0x02); out.push(0x40); // block $exit
-                out.push(0x03); out.push(0x40); // loop $top
-                // if !(var < end_tmp) break
+                out.push(0x02); out.push(0x40);
+                out.push(0x03); out.push(0x40);
                 out.push(0x20); encode_u32_leb(var_idx, out);
                 out.push(0x20); encode_u32_leb(end_idx, out);
                 out.push(0x53); // i64.lt_s
-                out.push(0x45); // i32.eqz
-                out.push(0x0d); encode_u32_leb(1, out); // br_if $exit
+                out.push(0x45);
+                out.push(0x0d); encode_u32_leb(1, out);
 
-                emit_stmts_wasm(body, locals, fn_indices, for_counter, out)?;
+                emit_stmts_wasm(body, locals, local_tys, fn_indices, fn_ret_tys, ret_val, for_counter, out)?;
 
-                // var = var + 1
                 out.push(0x20); encode_u32_leb(var_idx, out);
                 out.push(0x42); encode_i64_sleb(1, out);
-                out.push(0x7c); // i64.add
+                out.push(0x7c);
                 out.push(0x21); encode_u32_leb(var_idx, out);
 
-                out.push(0x0c); encode_u32_leb(0, out); // br $top
-                out.push(0x0b); // end loop
-                out.push(0x0b); // end block
+                out.push(0x0c); encode_u32_leb(0, out);
+                out.push(0x0b);
+                out.push(0x0b);
             }
             Stmt::Return { value: Some(v), .. } => {
-                emit_expr_wasm(v, locals, fn_indices, out)?;
-                out.push(0x0f); // return
+                emit_expr_wasm(v, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+                out.push(0x0f);
             }
             Stmt::Return { value: None, .. } => {
-                out.push(0x42); encode_i64_sleb(0, out);
+                match ret_val {
+                    WasmVal::I64 => { out.push(0x42); encode_i64_sleb(0, out); }
+                    WasmVal::I32 => { out.push(0x41); encode_u32_leb(0, out); }
+                }
                 out.push(0x0f);
             }
             _ => {}
@@ -241,61 +303,66 @@ fn emit_stmts_wasm(
 fn emit_expr_wasm(
     e: &Expr,
     locals: &HashMap<String, u32>,
+    local_tys: &HashMap<String, WasmVal>,
     fn_indices: &HashMap<&str, u32>,
+    fn_ret_tys: &HashMap<&str, WasmVal>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     match &e.kind {
         ExprKind::Int(v) => {
-            out.push(0x42); // i64.const
+            out.push(0x42);
             encode_i64_sleb(*v, out);
         }
         ExprKind::Bool(b) => {
-            out.push(0x41); // i32.const
+            out.push(0x41);
             encode_u32_leb(if *b { 1 } else { 0 }, out);
         }
         ExprKind::Var(n) => {
             let idx = *locals.get(n).ok_or_else(|| format!("unknown var {}", n))?;
-            out.push(0x20); // local.get
+            out.push(0x20);
             encode_u32_leb(idx, out);
         }
         ExprKind::Unary { op: UnOp::Neg, expr } => {
             out.push(0x42); encode_i64_sleb(0, out);
-            emit_expr_wasm(expr, locals, fn_indices, out)?;
-            out.push(0x7d); // i64.sub
+            emit_expr_wasm(expr, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+            out.push(0x7d);
         }
         ExprKind::Unary { op: UnOp::Not, expr } => {
-            emit_expr_wasm(expr, locals, fn_indices, out)?;
-            out.push(0x45); // i32.eqz
+            emit_expr_wasm(expr, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+            out.push(0x45);
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            emit_expr_wasm(lhs, locals, fn_indices, out)?;
-            emit_expr_wasm(rhs, locals, fn_indices, out)?;
-            let opcode = match op {
-                BinOp::Add => 0x7c, // i64.add
-                BinOp::Sub => 0x7d, // i64.sub
-                BinOp::Mul => 0x7e, // i64.mul
-                BinOp::Div => 0x7f, // i64.div_s
-                BinOp::Mod => 0x81, // i64.rem_s
-                BinOp::Eq => 0x51,  // i64.eq
-                BinOp::Ne => 0x52,  // i64.ne
-                BinOp::Lt => 0x53,  // i64.lt_s
-                BinOp::Gt => 0x55,  // i64.gt_s
-                BinOp::Le => 0x57,  // i64.le_s
-                BinOp::Ge => 0x59,  // i64.ge_s
-                BinOp::And => 0x71, // i32.and
-                BinOp::Or => 0x72,  // i32.or
+            let lhs_ty = infer_expr_val(lhs, local_tys, fn_ret_tys);
+            emit_expr_wasm(lhs, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+            emit_expr_wasm(rhs, locals, local_tys, fn_indices, fn_ret_tys, out)?;
+            let opcode = match (op, lhs_ty) {
+                (BinOp::Add, _) => 0x7c,
+                (BinOp::Sub, _) => 0x7d,
+                (BinOp::Mul, _) => 0x7e,
+                (BinOp::Div, _) => 0x7f,
+                (BinOp::Mod, _) => 0x81,
+                (BinOp::Eq, WasmVal::I32) => 0x46, // i32.eq
+                (BinOp::Ne, WasmVal::I32) => 0x47, // i32.ne
+                (BinOp::Eq, WasmVal::I64) => 0x51, // i64.eq
+                (BinOp::Ne, WasmVal::I64) => 0x52, // i64.ne
+                (BinOp::Lt, _) => 0x53,
+                (BinOp::Gt, _) => 0x55,
+                (BinOp::Le, _) => 0x57,
+                (BinOp::Ge, _) => 0x59,
+                (BinOp::And, _) => 0x71,
+                (BinOp::Or, _) => 0x72,
             };
             out.push(opcode);
         }
         ExprKind::Call { callee, args } => {
             for a in args {
-                emit_expr_wasm(a, locals, fn_indices, out)?;
+                emit_expr_wasm(a, locals, local_tys, fn_indices, fn_ret_tys, out)?;
             }
             let fidx = *fn_indices.get(callee.as_str()).ok_or_else(|| format!("unknown wasm callee {}", callee))?;
-            out.push(0x10); // call
+            out.push(0x10);
             encode_u32_leb(fidx, out);
         }
-        other => return Err(format!("unsupported expr in v0.3 direct WASM emitter: {:?}", other)),
+        other => return Err(format!("unsupported expr in direct WASM emitter (int/bool pure subset): {:?}", other)),
     }
     Ok(())
 }
@@ -351,6 +418,46 @@ mod tests {
             }],
         };
         let bytes = emit_wasm(&m).expect("wasm emission should succeed");
+        assert_eq!(&bytes[..4], b"\0asm");
+    }
+
+    #[test]
+    fn emit_wasm_bool_predicate_function() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let m = Module {
+            name: None,
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "is_even".into(),
+                params: vec![Param { name: "n".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
+                effects: vec![],
+                ret_ty: TypeExpr::Bool,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![Stmt::Return {
+                    value: Some(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Mod,
+                                    lhs: Box::new(Expr { kind: ExprKind::Var("n".into()), span: sp }),
+                                    rhs: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+                                },
+                                span: sp,
+                            }),
+                            rhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                        },
+                        span: sp,
+                    }),
+                    span: sp,
+                }],
+                span: sp,
+            }],
+        };
+        let bytes = emit_wasm(&m).expect("wasm bool emission should succeed");
         assert_eq!(&bytes[..4], b"\0asm");
     }
 }

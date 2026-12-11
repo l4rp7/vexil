@@ -1,0 +1,50 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: vexil-linux-x86_64.tar.gz
+            archive: tar
+          - os: macos-14
+            asset: vexil-macos-aarch64.tar.gz
+            archive: tar
+          - os: macos-13
+            asset: vexil-macos-x86_64.tar.gz
+            archive: tar
+          - os: windows-latest
+            asset: vexil-windows-x86_64.zip
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build release binaries
+        run: cargo build --release --bin vexil --bin vexild
+      - name: Package Unix tarball
+        if: matrix.archive == 'tar'
+        run: |
+          mkdir -p dist
+          cp target/release/vexil target/release/vexild LICENSE README.md dist/
+          tar -czf ${{ matrix.asset }} -C dist .
+      - name: Package Windows zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item target/release/vexil.exe, target/release/vexild.exe, LICENSE, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}

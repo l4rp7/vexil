@@ -898,6 +898,7 @@ pub fn emit_c(m: &Module, decisions: &[OptDecision], test_mode: bool) -> String 
     }
     out.push_str("\n");
     out.push_str("static inline void vxl_print(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n");
+    out.push_str("static inline void vxl_println(const char* s) { printf(\"%s\\n\", s ? s : \"\"); }\n");
     out.push_str("static inline void vxl_assert(bool c) { if (!c) { fprintf(stderr, \"VEXIL ASSERTION FAILED\\n\"); exit(1); } }\n");
     out.push_str("static inline int64_t vxl_str_len(const char* s) { return s ? (int64_t)strlen(s) : 0LL; }\n");
     out.push_str("static inline const char* vxl_str_concat(const char* a, const char* b) {\n  size_t la = a ? strlen(a) : 0;\n  size_t lb = b ? strlen(b) : 0;\n  char* out = (char*)malloc(la + lb + 1);\n  if (!out) { exit(1); }\n  if (la > 0) { memcpy(out, a, la); }\n  if (lb > 0) { memcpy(out + la, b, lb); }\n  out[la + lb] = '\\0';\n  return out;\n}\n");

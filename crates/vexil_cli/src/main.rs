@@ -1,4 +1,6 @@
-//! Vexil (`vexil`) CLI — AI-First Compiler, Self-Repair JSON Oracle, Verifier, Spatial UI Compiler, REPL, Multi-File Bundler, Formatter, and Dual Native/WASM Builder.
+//! Vexil (`vexil`) CLI — AI-First Compiler, Zero-Dep MCP Server, Self-Repair JSON Oracle, Verifier, Spatial UI Compiler, REPL, Multi-File Bundler, Formatter, and Dual Native/WASM Builder.
+
+mod mcp;
 
 use std::env;
 use std::fs;
@@ -10,24 +12,86 @@ use vexil_ast::split_hash_fn;
 use vexil_ir::{optimize_module, OptPolicyMode};
 use vexil_repl::{ReplOutputKind, ReplSession};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn usage() {
     eprintln!(
-"Vexil v0.6 — AI-Native, Effect-Verified Systems, Spatial UI & WASM Compiler
+"Vexil v{ver} — The Systems Language Built for AI Coding Agents
 
 USAGE:
-  vexil check  <file.vxl> [--json]
-  vexil build  <file.vxl> [--target native|wasm] [--opt-policy deterministic|learned] [-o <out>]
-  vexil run    <file.vxl> [--opt-policy deterministic|learned]
-  vexil test   <file.vxl>
-  vexil verify <file.vxl>
-  vexil ui     <file.vxl> [--out <dir>] [--svg-out <dir>] [--diff-json]
-  vexil bundle <entry.vxl> [--out <bundled.vxl>] [--lock <vexil.lock>]
+  vexil new     <project_name>
+  vexil check   <file.vxl> [--json]
+  vexil build   <file.vxl> [--target native|wasm] [--native] [--opt-policy deterministic|learned] [-o <out>]
+  vexil run     <file.vxl> [--native] [--opt-policy deterministic|learned]
+  vexil test    <file.vxl>
+  vexil verify  <file.vxl>
+  vexil mcp                                 (Start zero-dep MCP stdio server for Claude Code / Cursor / Codex)
+  vexil ui      <file.vxl> [--out <dir>] [--svg-out <dir>] [--diff-json]
+  vexil bundle  <entry.vxl> [--out <bundled.vxl>] [--lock <vexil.lock>]
   vexil repl
-  vexil fmt    <file.vxl> [--wire]
-  vexil emit   --human <file.vxl>
+  vexil fmt     <file.vxl> [--wire]
+  vexil emit    --human <file.vxl>
   vexil grammar --format gbnf|lark
-  vexil hash   <file.vxl>"
+  vexil hash    <file.vxl>
+  vexil --version",
+        ver = VERSION
     );
+}
+
+fn scaffold_project(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err(format!("invalid project name `{}`", name));
+    }
+    let root = Path::new(name);
+    if root.exists() {
+        return Err(format!("directory `{}` already exists", name));
+    }
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).map_err(|e| format!("failed to create `{}`: {}", src_dir.display(), e))?;
+
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"v0.10\"\nentry = \"src/main.vxl\"\n",
+        name
+    );
+    fs::write(root.join("vexil.toml"), manifest).map_err(|e| e.to_string())?;
+    fs::write(root.join(".gitignore"), "target/\n*.wasm\n").map_err(|e| e.to_string())?;
+
+    let main_vxl = format!(
+r#"mod {mod_name};
+
+fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {{
+	guard b > 0 else fail 1;
+	return a / b;
+}}
+
+fn fib(n: int) -> int pre(n >= 0) post(result >= 0) {{
+	guard n > 1 else return n;
+	mut a = 0;
+	mut b = 1;
+	mut i = 2;
+	while i <= n {{
+		let next = a + b;
+		a = b;
+		b = next;
+		i = i + 1;
+	}}
+	return b;
+}}
+
+fn main() @[io] -> void {{
+	println("Hello from Vexil!");
+	print(fib(20));
+}}
+
+test "starter_checks" {{
+	assert(fib(10) == 55);
+	assert(fib(20) == 6765);
+}}
+"#,
+        mod_name = name.replace('-', "_")
+    );
+    fs::write(src_dir.join("main.vxl"), main_vxl).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn load_vxl_source(path: &str) -> String {
@@ -67,12 +131,17 @@ fn find_c_compiler() -> &'static str {
     }
 }
 
-fn compile_c_to_bin(c_code: &str, out_bin: &str) -> Result<(), String> {
+fn compile_c_to_bin(c_code: &str, out_bin: &str, march_native: bool) -> Result<(), String> {
     let c_path = format!("{}.c", out_bin);
     fs::write(&c_path, c_code).map_err(|e| format!("failed to write C file: {}", e))?;
     let cc = find_c_compiler();
-    let status = Command::new(cc)
-        .args(&["-std=gnu11", "-O3", "-march=native", "-pthread", &c_path, "-o", out_bin])
+    let mut cmd = Command::new(cc);
+    cmd.args(&["-std=gnu11", "-O3"]);
+    if march_native {
+        cmd.arg("-march=native");
+    }
+    cmd.args(&["-pthread", &c_path, "-o", out_bin]);
+    let status = cmd
         .status()
         .map_err(|e| format!("failed to invoke {}: {}", cc, e))?;
     let _ = fs::remove_file(&c_path);
@@ -88,7 +157,7 @@ fn run_repl() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut reader = stdin.lock();
-    let _ = writeln!(out, "Vexil v0.7 Interactive REPL & Live Oracle (type :help for commands, :quit to exit)");
+    let _ = writeln!(out, "Vexil v{} Interactive REPL & Live Oracle (type :help for commands, :quit to exit)", VERSION);
     let _ = out.flush();
     let mut session = ReplSession::new();
     let mut buf = String::new();
@@ -137,6 +206,34 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "--version" | "-V" | "version" => {
+            println!("vexil {}", VERSION);
+        }
+        "--help" | "-h" | "help" => {
+            usage();
+        }
+        "new" => {
+            let name = match args.get(2) {
+                Some(n) => n,
+                None => {
+                    eprintln!("usage: vexil new <project_name>");
+                    process::exit(1);
+                }
+            };
+            match scaffold_project(name) {
+                Ok(()) => {
+                    println!("Created Vexil project `{}/`", name);
+                    println!("  cd {} && vexil test src/main.vxl && vexil run src/main.vxl", name);
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "mcp" => {
+            mcp::run_mcp_stdio();
+        }
         "repl" => {
             run_repl();
         }
@@ -311,6 +408,7 @@ fn main() {
             let subcmd = args[1].as_str();
             let path = args.get(2).expect("missing <file.vxl>");
             let target = args.iter().position(|a| a == "--target").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("native");
+            let march_native = args.iter().any(|a| a == "--native");
             let policy_str = args.iter().position(|a| a == "--opt-policy").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("learned");
             let policy = if policy_str == "deterministic" { OptPolicyMode::Deterministic } else { OptPolicyMode::Learned };
 
@@ -327,7 +425,7 @@ fn main() {
                 match vexil_codegen_wasm::emit_wasm(&module) {
                     Ok(bytes) => {
                         fs::write(&out_wasm, &bytes).expect("failed to write wasm");
-                        println!("Built WASM 2.0 binary: {} ({} bytes)", out_wasm, bytes.len());
+                        println!("Built WASM binary: {} ({} bytes)", out_wasm, bytes.len());
                     }
                     Err(e) => { eprintln!("WASM codegen error: {}", e); process::exit(1); }
                 }
@@ -339,13 +437,13 @@ fn main() {
             let out_bin = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned()
                 .unwrap_or_else(default_out_bin_path);
 
-            if let Err(e) = compile_c_to_bin(&c_code, &out_bin) {
+            if let Err(e) = compile_c_to_bin(&c_code, &out_bin, march_native) {
                 eprintln!("Native build error: {}", e);
                 process::exit(1);
             }
 
             if subcmd == "build" {
-                println!("Built native binary: {} (policy={})", out_bin, policy_str);
+                println!("Built native binary: {} (policy={}, portable={})", out_bin, policy_str, !march_native);
                 for d in &decisions {
                     println!("  [OPT] {}: policy={}, inline={}, unroll={}, folds={}, rewrites={}, latent={:016x}",
                         d.fn_name, d.policy_used, d.inline_hint, d.unroll_hint, d.const_folds, d.algebraic_rewrites, d.latent_hash);

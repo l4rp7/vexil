@@ -1,0 +1,41 @@
+mod v10_wasm_e2e;
+
+fn gcd(a: int, b: int) -> int {
+	mut x = a;
+	mut y = b;
+	while y != 0 {
+		let t = x % y;
+		x = y;
+		y = t;
+	}
+	return x;
+}
+
+fn is_prime(n: int) -> bool {
+	guard n >= 2 else return false;
+	mut d = 2;
+	while d * d <= n {
+		if n % d == 0 {
+			return false;
+		}
+		d = d + 1;
+	}
+	return true;
+}
+
+fn count_primes(limit: int) -> int {
+	mut acc = 0;
+	for i in 2..limit {
+		if is_prime(i) {
+			acc = acc + 1;
+		}
+	}
+	return acc;
+}
+
+test "native_matches_wasm" {
+	assert(gcd(1071, 462) == 21);
+	assert(is_prime(97) == true);
+	assert(is_prime(99) == false);
+	assert(count_primes(100) == 25);
+}
