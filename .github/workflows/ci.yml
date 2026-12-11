@@ -1,4 +1,4 @@
-name: Vexil CI (v1.0.0-rc1)
+name: Vexil CI (v1.0.0)
 
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
           ./target/release/vexil --version
           rm -rf /tmp/ci_smoke
           (cd /tmp && "$GITHUB_WORKSPACE/target/release/vexil" new ci_smoke && cd ci_smoke && "$GITHUB_WORKSPACE/target/release/vexil" check && "$GITHUB_WORKSPACE/target/release/vexil" test && "$GITHUB_WORKSPACE/target/release/vexil" run)
-      - name: Run live Vexil E2E tests (13 suites)
+      - name: Run live Vexil E2E tests (15 suites)
         run: |
           ./target/release/vexil test examples/std_demo.vxl
           ./target/release/vexil test examples/v05_strings_stdlib.vxl
@@ -37,6 +37,9 @@ jobs:
           ./target/release/vexil test examples/v11_wasm_strings_wasi.vxl
           ./target/release/vexil test examples/v12_stdlib_edge_cases.vxl
           ./target/release/vexil test examples/v12_wasm_wasi_rc1.vxl
+          ./target/release/vexil test examples/v13_v1_full_wasi.vxl
+          ./target/release/vexil test examples/v14_csv_pipeline.vxl
+          ./target/release/vexil run examples/v14_csv_pipeline.vxl
       - name: Run live Node.js WebAssembly & WASI Preview 1 E2E verification
         run: |
           ./target/release/vexil build examples/v10_wasm_e2e.vxl --target wasm -o /tmp/v10_wasm_e2e.wasm
@@ -45,7 +48,8 @@ jobs:
           ./target/release/vexil build examples/v11_wasm_strings_wasi.vxl --target wasi -o /tmp/v11_wasi.wasm
           node benchmarks/wasi_e2e.mjs /tmp/v11_standalone.wasm /tmp/v11_wasi.wasm
           node benchmarks/wasi_e2e.mjs --rc1 ./target/release/vexil
-          ./target/release/vexil run examples/v12_wasm_wasi_rc1.vxl --target wasi
+          node benchmarks/wasi_e2e.mjs --v1 ./target/release/vexil
+          ./target/release/vexil run examples/v13_v1_full_wasi.vxl --target wasi
       - name: Run live MCP stdio & LSP 3.17 E2E verification
         run: |
           python3 benchmarks/mcp_e2e.py ./target/release/vexil

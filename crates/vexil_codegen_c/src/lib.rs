@@ -53,6 +53,45 @@ fn as_task(t: &TypeExpr) -> Option<&TypeExpr> {
     }
 }
 
+fn is_c_lvalue(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(n) => n != "None",
+        ExprKind::Field { target, .. } => is_c_lvalue(target),
+        _ => false,
+    }
+}
+
+fn is_empty_list_lit(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::ListLit(elems) if elems.is_empty())
+}
+
+fn stmts_contain_unscoped_break(stmts: &[Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Break { .. } => return true,
+            Stmt::If { then_body, else_body, .. } => {
+                if stmts_contain_unscoped_break(then_body) || stmts_contain_unscoped_break(else_body) {
+                    return true;
+                }
+            }
+            Stmt::Guard { else_stmt, .. } => {
+                if stmts_contain_unscoped_break(std::slice::from_ref(else_stmt.as_ref())) {
+                    return true;
+                }
+            }
+            Stmt::Match { arms, .. } => {
+                if arms.iter().any(|a| stmts_contain_unscoped_break(&a.body)) {
+                    return true;
+                }
+            }
+            // Inner loops capture their own `break`
+            Stmt::While { .. } | Stmt::ForRange { .. } | Stmt::ForIn { .. } => {}
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_c_reserved_ident(name: &str) -> bool {
     matches!(
         name,
@@ -336,15 +375,18 @@ impl CodegenCtx {
             ExprKind::Call { callee, args } => match callee.as_str() {
                 "len"
                 | "str_len"
-                | "list_sum"
                 | "now_ms"
                 | "chan_len"
                 | "http_status"
                 | "http_mock_register"
-                | "float_to_int" => Some(TypeExpr::Int),
+                | "float_to_int"
+                | "arg_count" => Some(TypeExpr::Int),
                 "int_to_float" => Some(TypeExpr::Float),
                 "str_concat"
                 | "str_slice"
+                | "str_join"
+                | "str_replace"
+                | "str_trim"
                 | "int_to_str"
                 | "float_to_str"
                 | "json_escape"
@@ -355,17 +397,37 @@ impl CodegenCtx {
                 | "is_ok"
                 | "is_err"
                 | "map_has"
+                | "map_remove"
                 | "str_eq"
                 | "str_contains"
+                | "str_starts_with"
+                | "str_ends_with"
                 | "fs_exists"
                 | "chan_send" => Some(TypeExpr::Bool),
                 "print" | "println" | "eprint" | "eprintln" | "assert" | "chan_close" | "map_set" => {
                     Some(TypeExpr::Void)
                 }
+                "arg_get" | "env_get" | "read_line" => {
+                    Some(TypeExpr::Named("Option".into(), vec![TypeExpr::Str]))
+                }
+                "str_split" => Some(TypeExpr::Named("List".into(), vec![TypeExpr::Str])),
                 "fs_read" | "http_get" | "http_post" => {
                     Some(TypeExpr::Named("Result".into(), vec![TypeExpr::Str, TypeExpr::Str]))
                 }
-                "fs_write" => Some(TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str])),
+                "fs_write" | "fs_append" | "str_to_int" => {
+                    Some(TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]))
+                }
+                "str_to_float" => {
+                    Some(TypeExpr::Named("Result".into(), vec![TypeExpr::Float, TypeExpr::Str]))
+                }
+                "list_pop" if args.len() == 1 => self
+                    .infer_expr_ty(&args[0], vars)
+                    .and_then(|t| as_list(&t).cloned())
+                    .map(|elem| TypeExpr::Named("Option".into(), vec![elem])),
+                "map_keys" if args.len() == 1 => self
+                    .infer_expr_ty(&args[0], vars)
+                    .and_then(|t| as_map(&t).map(|(k, _)| k.clone()))
+                    .map(|k| TypeExpr::Named("List".into(), vec![k])),
                 "chan_recv" if args.len() == 1 => self
                     .infer_expr_ty(&args[0], vars)
                     .and_then(|t| as_channel(&t).cloned())
@@ -395,7 +457,20 @@ impl CodegenCtx {
                         })
                     }
                 }
-                "list_min" | "list_max" => Some(TypeExpr::Named("Option".into(), vec![TypeExpr::Int])),
+                "list_sum" if args.len() == 1 => {
+                    let elem = self
+                        .infer_expr_ty(&args[0], vars)
+                        .and_then(|t| as_list(&t).cloned())
+                        .unwrap_or(TypeExpr::Int);
+                    Some(elem)
+                }
+                "list_min" | "list_max" if args.len() == 1 => {
+                    let elem = self
+                        .infer_expr_ty(&args[0], vars)
+                        .and_then(|t| as_list(&t).cloned())
+                        .unwrap_or(TypeExpr::Int);
+                    Some(TypeExpr::Named("Option".into(), vec![elem]))
+                }
                 "Some" if args.len() == 1 => {
                     let inner = self.infer_expr_ty(&args[0], vars).unwrap_or(TypeExpr::Int);
                     Some(TypeExpr::Named("Option".into(), vec![inner]))
@@ -465,6 +540,54 @@ impl CodegenCtx {
                     }
                 }
                 None
+            }
+            ExprKind::IfExpr { then_expr, else_expr, .. } => {
+                // Combine Ok(v) / Err(e) across branches accurately
+                fn ok_arg(ex: &Expr) -> Option<&Expr> {
+                    match &ex.kind {
+                        ExprKind::Call { callee, args } if callee == "Ok" && args.len() == 1 => Some(&args[0]),
+                        _ => None,
+                    }
+                }
+                fn err_arg(ex: &Expr) -> Option<&Expr> {
+                    match &ex.kind {
+                        ExprKind::Call { callee, args } if callee == "Err" && args.len() == 1 => Some(&args[0]),
+                        _ => None,
+                    }
+                }
+                if let (Some(oa), Some(ea)) = (ok_arg(then_expr), err_arg(else_expr)) {
+                    let ot = self.infer_expr_ty(oa, vars).unwrap_or(TypeExpr::Int);
+                    let et = self.infer_expr_ty(ea, vars).unwrap_or(TypeExpr::Str);
+                    return Some(TypeExpr::Named("Result".into(), vec![ot, et]));
+                }
+                if let (Some(ea), Some(oa)) = (err_arg(then_expr), ok_arg(else_expr)) {
+                    let ot = self.infer_expr_ty(oa, vars).unwrap_or(TypeExpr::Int);
+                    let et = self.infer_expr_ty(ea, vars).unwrap_or(TypeExpr::Str);
+                    return Some(TypeExpr::Named("Result".into(), vec![ot, et]));
+                }
+                let t1 = if is_empty_list_lit(then_expr) {
+                    None
+                } else {
+                    self.infer_expr_ty(then_expr, vars)
+                };
+                let t2 = if is_empty_list_lit(else_expr) {
+                    None
+                } else {
+                    self.infer_expr_ty(else_expr, vars)
+                };
+                match (t1, t2) {
+                    (Some(TypeExpr::Int), Some(TypeExpr::Uint))
+                    | (Some(TypeExpr::Uint), Some(TypeExpr::Int)) => Some(TypeExpr::Uint),
+                    (Some(a), _) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => {
+                        if is_empty_list_lit(then_expr) || is_empty_list_lit(else_expr) {
+                            Some(TypeExpr::Named("List".into(), vec![TypeExpr::Int]))
+                        } else {
+                            None
+                        }
+                    }
+                }
             }
         }
     }
@@ -622,17 +745,27 @@ impl CodegenCtx {
                     return;
                 }
                 if callee == "list_sum" && args.len() == 1 {
-                    let list_int = TypeExpr::Named("List".into(), vec![TypeExpr::Int]);
-                    self.collect_generics_in_expr(&args[0], Some(&list_int), vars, out, seen);
-                    self.collect_generics_in_ty(&list_int, out, seen);
+                    let elem = self
+                        .infer_expr_ty(&args[0], vars)
+                        .and_then(|t| as_list(&t).cloned())
+                        .or_else(|| expected.cloned())
+                        .unwrap_or(TypeExpr::Int);
+                    let list_ty = TypeExpr::Named("List".into(), vec![elem]);
+                    self.collect_generics_in_expr(&args[0], Some(&list_ty), vars, out, seen);
+                    self.collect_generics_in_ty(&list_ty, out, seen);
                     return;
                 }
                 if (callee == "list_min" || callee == "list_max") && args.len() == 1 {
-                    let list_int = TypeExpr::Named("List".into(), vec![TypeExpr::Int]);
-                    let opt_int = TypeExpr::Named("Option".into(), vec![TypeExpr::Int]);
-                    self.collect_generics_in_expr(&args[0], Some(&list_int), vars, out, seen);
-                    self.collect_generics_in_ty(&list_int, out, seen);
-                    self.collect_generics_in_ty(&opt_int, out, seen);
+                    let elem = self
+                        .infer_expr_ty(&args[0], vars)
+                        .and_then(|t| as_list(&t).cloned())
+                        .or_else(|| expected.and_then(as_option).cloned())
+                        .unwrap_or(TypeExpr::Int);
+                    let list_ty = TypeExpr::Named("List".into(), vec![elem.clone()]);
+                    let opt_ty = TypeExpr::Named("Option".into(), vec![elem]);
+                    self.collect_generics_in_expr(&args[0], Some(&list_ty), vars, out, seen);
+                    self.collect_generics_in_ty(&list_ty, out, seen);
+                    self.collect_generics_in_ty(&opt_ty, out, seen);
                     return;
                 }
                 if (callee == "fs_read" || callee == "http_get" || callee == "http_status") && args.len() == 1 {
@@ -666,11 +799,98 @@ impl CodegenCtx {
                     }
                     return;
                 }
-                if callee == "fs_write" && args.len() == 2 {
+                if (callee == "fs_write" || callee == "fs_append") && args.len() == 2 {
                     self.collect_generics_in_expr(&args[0], Some(&TypeExpr::Str), vars, out, seen);
                     self.collect_generics_in_expr(&args[1], Some(&TypeExpr::Str), vars, out, seen);
                     let res_is = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
                     self.collect_generics_in_ty(&res_is, out, seen);
+                    return;
+                }
+                if callee == "arg_get" && args.len() == 1 {
+                    self.collect_generics_in_expr(&args[0], Some(&TypeExpr::Int), vars, out, seen);
+                    let opt_str = TypeExpr::Named("Option".into(), vec![TypeExpr::Str]);
+                    self.collect_generics_in_ty(&opt_str, out, seen);
+                    return;
+                }
+                if callee == "env_get" && args.len() == 1 {
+                    self.collect_generics_in_expr(&args[0], Some(&TypeExpr::Str), vars, out, seen);
+                    let opt_str = TypeExpr::Named("Option".into(), vec![TypeExpr::Str]);
+                    self.collect_generics_in_ty(&opt_str, out, seen);
+                    return;
+                }
+                if callee == "read_line" && args.is_empty() {
+                    let opt_str = TypeExpr::Named("Option".into(), vec![TypeExpr::Str]);
+                    self.collect_generics_in_ty(&opt_str, out, seen);
+                    return;
+                }
+                if callee == "str_split" && args.len() == 2 {
+                    self.collect_generics_in_expr(&args[0], Some(&TypeExpr::Str), vars, out, seen);
+                    self.collect_generics_in_expr(&args[1], Some(&TypeExpr::Str), vars, out, seen);
+                    let list_str = TypeExpr::Named("List".into(), vec![TypeExpr::Str]);
+                    self.collect_generics_in_ty(&list_str, out, seen);
+                    return;
+                }
+                if callee == "str_join" && args.len() == 2 {
+                    let list_str = TypeExpr::Named("List".into(), vec![TypeExpr::Str]);
+                    self.collect_generics_in_expr(&args[0], Some(&list_str), vars, out, seen);
+                    self.collect_generics_in_expr(&args[1], Some(&TypeExpr::Str), vars, out, seen);
+                    self.collect_generics_in_ty(&list_str, out, seen);
+                    return;
+                }
+                if callee == "str_to_int" && args.len() == 1 {
+                    self.collect_generics_in_expr(&args[0], Some(&TypeExpr::Str), vars, out, seen);
+                    let res_is = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
+                    self.collect_generics_in_ty(&res_is, out, seen);
+                    return;
+                }
+                if callee == "str_to_float" && args.len() == 1 {
+                    self.collect_generics_in_expr(&args[0], Some(&TypeExpr::Str), vars, out, seen);
+                    let res_fs = TypeExpr::Named("Result".into(), vec![TypeExpr::Float, TypeExpr::Str]);
+                    self.collect_generics_in_ty(&res_fs, out, seen);
+                    return;
+                }
+                if callee == "list_pop" && args.len() == 1 {
+                    let elem_ty = expected
+                        .and_then(as_option)
+                        .cloned()
+                        .or_else(|| self.infer_expr_ty(&args[0], vars).and_then(|t| as_list(&t).cloned()))
+                        .unwrap_or(TypeExpr::Int);
+                    let list_ty = TypeExpr::Named("List".into(), vec![elem_ty.clone()]);
+                    let opt_ty = TypeExpr::Named("Option".into(), vec![elem_ty]);
+                    self.collect_generics_in_expr(&args[0], Some(&list_ty), vars, out, seen);
+                    self.collect_generics_in_ty(&list_ty, out, seen);
+                    self.collect_generics_in_ty(&opt_ty, out, seen);
+                    return;
+                }
+                if callee == "map_keys" && args.len() == 1 {
+                    self.collect_generics_in_expr(&args[0], None, vars, out, seen);
+                    let k_ty = self
+                        .infer_expr_ty(&args[0], vars)
+                        .and_then(|t| as_map(&t).map(|(k, _)| k.clone()))
+                        .or_else(|| expected.and_then(as_list).cloned())
+                        .unwrap_or(TypeExpr::Int);
+                    let list_k = TypeExpr::Named("List".into(), vec![k_ty]);
+                    self.collect_generics_in_ty(&list_k, out, seen);
+                    return;
+                }
+                if callee == "map_remove" && args.len() == 2 {
+                    self.collect_generics_in_expr(&args[0], None, vars, out, seen);
+                    let k_exp = self
+                        .infer_expr_ty(&args[0], vars)
+                        .and_then(|t| as_map(&t).map(|(k, _)| k.clone()));
+                    self.collect_generics_in_expr(&args[1], k_exp.as_ref(), vars, out, seen);
+                    return;
+                }
+                if callee == "unwrap_or" && args.len() == 2 {
+                    let def_ty = expected.cloned().or_else(|| self.infer_expr_ty(&args[1], vars));
+                    let arg0_ty = self.infer_expr_ty(&args[0], vars);
+                    let opt_exp = arg0_ty
+                        .or_else(|| def_ty.clone().map(|d| TypeExpr::Named("Option".into(), vec![d])));
+                    self.collect_generics_in_expr(&args[0], opt_exp.as_ref(), vars, out, seen);
+                    self.collect_generics_in_expr(&args[1], def_ty.as_ref(), vars, out, seen);
+                    if let Some(t) = opt_exp {
+                        self.collect_generics_in_ty(&t, out, seen);
+                    }
                     return;
                 }
                 let param_tys = self.fn_param_types.get(callee);
@@ -683,6 +903,15 @@ impl CodegenCtx {
                 for (k, v) in fields {
                     let fexp = self.struct_fields.get(ty_name).and_then(|fm| fm.get(k));
                     self.collect_generics_in_expr(v, fexp, vars, out, seen);
+                }
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                self.collect_generics_in_expr(cond, Some(&TypeExpr::Bool), vars, out, seen);
+                let branch_ty = expected.cloned().or_else(|| self.infer_expr_ty(e, vars));
+                self.collect_generics_in_expr(then_expr, branch_ty.as_ref(), vars, out, seen);
+                self.collect_generics_in_expr(else_expr, branch_ty.as_ref(), vars, out, seen);
+                if let Some(t) = branch_ty {
+                    self.collect_generics_in_ty(&t, out, seen);
                 }
             }
             _ => {}
@@ -788,10 +1017,62 @@ impl CodegenCtx {
                     vb.insert(var.clone(), TypeExpr::Int);
                     self.collect_generics_in_stmts(body, ret_ty, &mut vb, out, seen);
                 }
+                Stmt::ForIn { var, iter, body, .. } => {
+                    self.collect_generics_in_expr(iter, None, vars, out, seen);
+                    let elem_ty = self
+                        .infer_expr_ty(iter, vars)
+                        .and_then(|t| as_list(&t).cloned())
+                        .unwrap_or(TypeExpr::Int);
+                    let list_ty = TypeExpr::Named("List".into(), vec![elem_ty.clone()]);
+                    self.collect_generics_in_ty(&list_ty, out, seen);
+                    let mut vb = vars.clone();
+                    if var != "_" {
+                        vb.insert(var.clone(), elem_ty);
+                    }
+                    self.collect_generics_in_stmts(body, ret_ty, &mut vb, out, seen);
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 Stmt::Match { scrutinee, arms, .. } => {
-                    self.collect_generics_in_expr(scrutinee, None, vars, out, seen);
+                    let scrut_ty = self.infer_expr_ty(scrutinee, vars);
+                    let has_opt_pat = arms
+                        .iter()
+                        .any(|a| matches!(a.pattern, MatchPattern::OptionSome(_) | MatchPattern::OptionNone));
+                    let has_res_pat = arms
+                        .iter()
+                        .any(|a| matches!(a.pattern, MatchPattern::ResultOk(_) | MatchPattern::ResultErr(_)));
+                    let inferred_scrut = scrut_ty.or_else(|| {
+                        if has_opt_pat {
+                            Some(TypeExpr::Named("Option".into(), vec![TypeExpr::Int]))
+                        } else if has_res_pat {
+                            Some(TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]))
+                        } else {
+                            None
+                        }
+                    });
+                    self.collect_generics_in_expr(scrutinee, inferred_scrut.as_ref(), vars, out, seen);
+                    if let Some(ref st) = inferred_scrut {
+                        self.collect_generics_in_ty(st, out, seen);
+                    }
                     for arm in arms {
                         let mut va = vars.clone();
+                        match &arm.pattern {
+                            MatchPattern::OptionSome(name) if name != "_" => {
+                                if let Some(inner) = inferred_scrut.as_ref().and_then(as_option) {
+                                    va.insert(name.clone(), inner.clone());
+                                }
+                            }
+                            MatchPattern::ResultOk(name) if name != "_" => {
+                                if let Some((ok, _)) = inferred_scrut.as_ref().and_then(as_result) {
+                                    va.insert(name.clone(), ok.clone());
+                                }
+                            }
+                            MatchPattern::ResultErr(name) if name != "_" => {
+                                if let Some((_, err)) = inferred_scrut.as_ref().and_then(as_result) {
+                                    va.insert(name.clone(), err.clone());
+                                }
+                            }
+                            _ => {}
+                        }
                         self.collect_generics_in_stmts(&arm.body, ret_ty, &mut va, out, seen);
                     }
                 }
@@ -977,6 +1258,12 @@ fn emit_map_helper(k_ty: &TypeExpr, v_ty: &TypeExpr, ctx: &CodegenCtx, out: &mut
     ));
     out.push_str(&format!(
         "VXL_MAYBE_UNUSED static inline bool {mname}_has({mname} m, {k_ct} k) {{\n  if (!m.inner) {{ return false; }}\n  for (int64_t i = 0LL; i < m.inner->len; i++) {{\n    bool vxl_eq = {key_eq}; if (vxl_eq) {{ return true; }}\n  }}\n  return false;\n}}\n",
+        mname = mname,
+        k_ct = k_ct,
+        key_eq = key_eq
+    ));
+    out.push_str(&format!(
+        "VXL_MAYBE_UNUSED static inline bool {mname}_remove({mname} m, {k_ct} k) {{\n  if (!m.inner) {{ return false; }}\n  for (int64_t i = 0LL; i < m.inner->len; i++) {{\n    bool vxl_eq = {key_eq};\n    if (vxl_eq) {{\n      if (i + 1LL < m.inner->len) {{\n        memmove(&m.inner->entries[i], &m.inner->entries[i + 1LL], (size_t)(m.inner->len - i - 1LL) * sizeof({mname}_entry));\n      }}\n      m.inner->len -= 1LL;\n      return true;\n    }}\n  }}\n  return false;\n}}\n",
         mname = mname,
         k_ct = k_ct,
         key_eq = key_eq
@@ -1251,6 +1538,11 @@ fn collect_spawned_workers_expr(e: &Expr, out: &mut Vec<String>, seen: &mut Hash
                 collect_spawned_workers_expr(v, out, seen);
             }
         }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            collect_spawned_workers_expr(cond, out, seen);
+            collect_spawned_workers_expr(then_expr, out, seen);
+            collect_spawned_workers_expr(else_expr, out, seen);
+        }
         _ => {}
     }
 }
@@ -1280,6 +1572,10 @@ fn collect_spawned_workers_stmts(stmts: &[Stmt], out: &mut Vec<String>, seen: &m
             Stmt::ForRange { start, end, body, .. } => {
                 collect_spawned_workers_expr(start, out, seen);
                 collect_spawned_workers_expr(end, out, seen);
+                collect_spawned_workers_stmts(body, out, seen);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                collect_spawned_workers_expr(iter, out, seen);
                 collect_spawned_workers_stmts(body, out, seen);
             }
             Stmt::Match { scrutinee, arms, .. } => {
@@ -1312,6 +1608,9 @@ fn expr_uses_http(e: &Expr) -> bool {
         ExprKind::Index { target, index } => expr_uses_http(target) || expr_uses_http(index),
         ExprKind::ListLit(elems) => elems.iter().any(expr_uses_http),
         ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_http(v)),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            expr_uses_http(cond) || expr_uses_http(then_expr) || expr_uses_http(else_expr)
+        }
         _ => false,
     }
 }
@@ -1331,6 +1630,8 @@ fn stmts_use_http(stmts: &[Stmt]) -> bool {
         Stmt::ForRange { start, end, body, .. } => {
             expr_uses_http(start) || expr_uses_http(end) || stmts_use_http(body)
         }
+        Stmt::ForIn { iter, body, .. } => expr_uses_http(iter) || stmts_use_http(body),
+        Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Match { scrutinee, arms, .. } => {
             expr_uses_http(scrutinee) || arms.iter().any(|a| stmts_use_http(&a.body))
         }
@@ -1350,6 +1651,9 @@ fn expr_contains_try(e: &Expr) -> bool {
         ExprKind::Index { target, index } => expr_contains_try(target) || expr_contains_try(index),
         ExprKind::ListLit(elems) => elems.iter().any(expr_contains_try),
         ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_contains_try(v)),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            expr_contains_try(cond) || expr_contains_try(then_expr) || expr_contains_try(else_expr)
+        }
         _ => false,
     }
 }
@@ -1402,15 +1706,15 @@ pub fn emit_c(m: &Module, decisions: &[OptDecision], test_mode: bool) -> String 
     }
 
     let mut out = String::new();
-    out.push_str("/* Generated by vexil_codegen_c (Vexil v1.0.0-rc1) */\n");
+    out.push_str("/* Generated by vexil_codegen_c (Vexil v1.0.0) */\n");
     out.push_str("#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
     out.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define VXL_MAYBE_UNUSED __attribute__((unused))\n#else\n#define VXL_MAYBE_UNUSED\n#endif\n");
-    out.push_str("#include <limits.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n");
+    out.push_str("#include <errno.h>\n#include <limits.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n");
     if uses_concurrency {
         out.push_str("#include <pthread.h>\n");
     }
     if uses_http || seen_generics.contains("vxl_res_str_str") {
-        out.push_str("#include <errno.h>\n#include <netdb.h>\n#include <sys/socket.h>\n#include <sys/time.h>\n#include <sys/types.h>\n#include <unistd.h>\n");
+        out.push_str("#include <netdb.h>\n#include <sys/socket.h>\n#include <sys/time.h>\n#include <sys/types.h>\n#include <unistd.h>\n");
     }
     out.push('\n');
 
@@ -1779,6 +2083,95 @@ VXL_MAYBE_UNUSED static inline const char* vxl_str_slice(const char* s, int64_t 
   out[len] = '\0';
   return out;
 }
+VXL_MAYBE_UNUSED static int g_vxl_argc = 0;
+VXL_MAYBE_UNUSED static char** g_vxl_argv = NULL;
+VXL_MAYBE_UNUSED static inline int64_t vxl_arg_count(void) {
+  return (int64_t)g_vxl_argc;
+}
+VXL_MAYBE_UNUSED static inline bool vxl_is_ws(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+VXL_MAYBE_UNUSED static inline const char* vxl_str_trim(const char* s) {
+  if (!s) {
+    char* empty = (char*)vxl_alloc(1u);
+    empty[0] = '\0';
+    return empty;
+  }
+  const char* start = s;
+  while (*start && vxl_is_ws(*start)) { start++; }
+  const char* end = start + strlen(start);
+  while (end > start && vxl_is_ws(end[-1])) { end--; }
+  size_t len = (size_t)(end - start);
+  char* out = (char*)vxl_alloc(len + 1u);
+  if (len > 0u) { memcpy(out, start, len); }
+  out[len] = '\0';
+  return out;
+}
+VXL_MAYBE_UNUSED static inline bool vxl_str_starts_with(const char* s, const char* prefix) {
+  if (!s || !prefix) { return false; }
+  size_t plen = strlen(prefix);
+  if (plen == 0u) { return true; }
+  return strncmp(s, prefix, plen) == 0;
+}
+VXL_MAYBE_UNUSED static inline bool vxl_str_ends_with(const char* s, const char* suffix) {
+  if (!s || !suffix) { return false; }
+  size_t slen = strlen(s);
+  size_t suflen = strlen(suffix);
+  if (suflen == 0u) { return true; }
+  if (suflen > slen) { return false; }
+  return memcmp(s + (slen - suflen), suffix, suflen) == 0;
+}
+VXL_MAYBE_UNUSED static inline const char* vxl_str_replace(const char* s, const char* from, const char* to) {
+  if (!s) { s = ""; }
+  if (!from) { from = ""; }
+  if (!to) { to = ""; }
+  size_t slen = strlen(s);
+  size_t flen = strlen(from);
+  size_t tlen = strlen(to);
+  if (flen == 0u) {
+    char* copy = (char*)vxl_alloc(slen + 1u);
+    memcpy(copy, s, slen + 1u);
+    return copy;
+  }
+  size_t count = 0u;
+  const char* p = s;
+  while ((p = strstr(p, from)) != NULL) {
+    count += 1u;
+    p += flen;
+  }
+  if (count == 0u) {
+    char* copy = (char*)vxl_alloc(slen + 1u);
+    memcpy(copy, s, slen + 1u);
+    return copy;
+  }
+  size_t out_len = slen;
+  if (tlen >= flen) {
+    size_t diff = tlen - flen;
+    if (diff > 0u && count > (SIZE_MAX - slen - 1u) / diff) {
+      fprintf(stderr, "VEXIL OUT OF MEMORY\n"); exit(1);
+    }
+    out_len = slen + count * diff;
+  } else {
+    out_len = slen - count * (flen - tlen);
+  }
+  char* out = (char*)vxl_alloc(out_len + 1u);
+  size_t pos = 0u;
+  const char* cur = s;
+  for (;;) {
+    const char* hit = strstr(cur, from);
+    if (!hit) {
+      size_t rem = strlen(cur);
+      if (rem > 0u) { memcpy(out + pos, cur, rem); pos += rem; }
+      break;
+    }
+    size_t pre = (size_t)(hit - cur);
+    if (pre > 0u) { memcpy(out + pos, cur, pre); pos += pre; }
+    if (tlen > 0u) { memcpy(out + pos, to, tlen); pos += tlen; }
+    cur = hit + flen;
+  }
+  out[pos] = '\0';
+  return out;
+}
 VXL_MAYBE_UNUSED static inline const char* vxl_int_to_str(int64_t n) {
   char* out = (char*)vxl_alloc(32u);
   snprintf(out, 32u, "%lld", (long long)n);
@@ -1880,6 +2273,13 @@ VXL_MAYBE_UNUSED static inline const char* vxl_json_kv_int(const char* k, int64_
     if seen_generics.contains("vxl_list_int") && seen_generics.contains("vxl_opt_int") {
         out.push_str("VXL_MAYBE_UNUSED static inline vxl_opt_int vxl_list_min(vxl_list_int xs) {\n  if (xs.len <= 0LL || !xs.data) { return (vxl_opt_int){ .is_some = 0 }; }\n  int64_t m = xs.data[0];\n  for (int64_t i = 1LL; i < xs.len; i++) { if (xs.data[i] < m) { m = xs.data[i]; } }\n  return (vxl_opt_int){ .is_some = 1, .val = m };\n}\n");
         out.push_str("VXL_MAYBE_UNUSED static inline vxl_opt_int vxl_list_max(vxl_list_int xs) {\n  if (xs.len <= 0LL || !xs.data) { return (vxl_opt_int){ .is_some = 0 }; }\n  int64_t m = xs.data[0];\n  for (int64_t i = 1LL; i < xs.len; i++) { if (xs.data[i] > m) { m = xs.data[i]; } }\n  return (vxl_opt_int){ .is_some = 1, .val = m };\n}\n\n");
+    }
+    if seen_generics.contains("vxl_list_float") {
+        out.push_str("VXL_MAYBE_UNUSED static inline double vxl_list_sum_float(vxl_list_float xs) {\n  if (xs.len <= 0LL || !xs.data) { return 0.0; }\n  double total = 0.0;\n  for (int64_t i = 0LL; i < xs.len; i++) { total += xs.data[i]; }\n  return total;\n}\n\n");
+    }
+    if seen_generics.contains("vxl_list_float") && seen_generics.contains("vxl_opt_float") {
+        out.push_str("VXL_MAYBE_UNUSED static inline vxl_opt_float vxl_list_min_float(vxl_list_float xs) {\n  if (xs.len <= 0LL || !xs.data) { return (vxl_opt_float){ .is_some = 0 }; }\n  double m = xs.data[0];\n  for (int64_t i = 1LL; i < xs.len; i++) { if (xs.data[i] < m) { m = xs.data[i]; } }\n  return (vxl_opt_float){ .is_some = 1, .val = m };\n}\n");
+        out.push_str("VXL_MAYBE_UNUSED static inline vxl_opt_float vxl_list_max_float(vxl_list_float xs) {\n  if (xs.len <= 0LL || !xs.data) { return (vxl_opt_float){ .is_some = 0 }; }\n  double m = xs.data[0];\n  for (int64_t i = 1LL; i < xs.len; i++) { if (xs.data[i] > m) { m = xs.data[i]; } }\n  return (vxl_opt_float){ .is_some = 1, .val = m };\n}\n\n");
     }
     if uses_http || seen_generics.contains("vxl_res_str_str") {
         if uses_concurrency {
@@ -2094,7 +2494,123 @@ VXL_MAYBE_UNUSED static inline vxl_res_str_str vxl_http_post(const char* url, co
 "#,
         );
     }
-    if seen_generics.contains("vxl_res_int_str") {
+    if emitted_types.contains("vxl_opt_str") {
+        out.push_str(
+            r#"VXL_MAYBE_UNUSED static inline vxl_opt_str vxl_arg_get(int64_t idx) {
+  if (idx < 0LL || idx >= (int64_t)g_vxl_argc || !g_vxl_argv || !g_vxl_argv[idx]) {
+    return (vxl_opt_str){ .is_some = 0 };
+  }
+  return (vxl_opt_str){ .is_some = 1, .val = g_vxl_argv[idx] };
+}
+VXL_MAYBE_UNUSED static inline vxl_opt_str vxl_env_get(const char* key) {
+  if (!key || key[0] == '\0') { return (vxl_opt_str){ .is_some = 0 }; }
+  const char* val = getenv(key);
+  if (!val) { return (vxl_opt_str){ .is_some = 0 }; }
+  return (vxl_opt_str){ .is_some = 1, .val = val };
+}
+VXL_MAYBE_UNUSED static inline vxl_opt_str vxl_read_line(void) {
+  size_t cap = 128u;
+  size_t len = 0u;
+  char* buf = (char*)vxl_alloc(cap);
+  int ch = 0;
+  int got_any = 0;
+  while ((ch = fgetc(stdin)) != EOF) {
+    got_any = 1;
+    if (ch == '\n') { break; }
+    if (len + 1u >= cap) {
+      if (cap > SIZE_MAX / 2u) { vxl_free(buf); fprintf(stderr, "VEXIL OUT OF MEMORY\n"); exit(1); }
+      cap *= 2u;
+      buf = (char*)vxl_realloc(buf, cap);
+    }
+    buf[len++] = (char)ch;
+  }
+  if (!got_any) {
+    vxl_free(buf);
+    return (vxl_opt_str){ .is_some = 0 };
+  }
+  if (len > 0u && buf[len - 1u] == '\r') {
+    len -= 1u;
+  }
+  buf[len] = '\0';
+  return (vxl_opt_str){ .is_some = 1, .val = buf };
+}
+
+"#,
+        );
+    }
+    if emitted_types.contains("vxl_list_str") {
+        out.push_str(
+            r#"VXL_MAYBE_UNUSED static inline vxl_list_str vxl_str_split(const char* s, const char* delim) {
+  if (!s) { s = ""; }
+  if (!delim) { delim = ""; }
+  size_t slen = strlen(s);
+  size_t dlen = strlen(delim);
+  if (dlen == 0u) {
+    if (slen == 0u) {
+      return (vxl_list_str){ .data = NULL, .len = 0LL };
+    }
+    const char** arr = (const char**)vxl_alloc_array(1u, sizeof(const char*));
+    char* copy = (char*)vxl_alloc(slen + 1u);
+    memcpy(copy, s, slen + 1u);
+    arr[0] = copy;
+    return (vxl_list_str){ .data = arr, .len = 1LL };
+  }
+  int64_t count = 1LL;
+  const char* p = s;
+  while ((p = strstr(p, delim)) != NULL) {
+    count += 1LL;
+    p += dlen;
+  }
+  const char** arr = (const char**)vxl_alloc_array((size_t)count, sizeof(const char*));
+  int64_t idx = 0LL;
+  const char* start = s;
+  while (idx < count) {
+    const char* hit = strstr(start, delim);
+    size_t part_len = hit ? (size_t)(hit - start) : strlen(start);
+    char* part = (char*)vxl_alloc(part_len + 1u);
+    if (part_len > 0u) { memcpy(part, start, part_len); }
+    part[part_len] = '\0';
+    arr[idx++] = part;
+    if (!hit) { break; }
+    start = hit + dlen;
+  }
+  return (vxl_list_str){ .data = arr, .len = count };
+}
+VXL_MAYBE_UNUSED static inline const char* vxl_str_join(vxl_list_str parts, const char* sep) {
+  if (parts.len <= 0LL || !parts.data) {
+    char* empty = (char*)vxl_alloc(1u);
+    empty[0] = '\0';
+    return empty;
+  }
+  if (!sep) { sep = ""; }
+  size_t sep_len = strlen(sep);
+  size_t total = 0u;
+  for (int64_t i = 0LL; i < parts.len; i++) {
+    const char* item = parts.data[i] ? parts.data[i] : "";
+    size_t ilen = strlen(item);
+    if (total > SIZE_MAX - ilen - 1u) { fprintf(stderr, "VEXIL OUT OF MEMORY\n"); exit(1); }
+    total += ilen;
+    if (i + 1LL < parts.len) {
+      if (total > SIZE_MAX - sep_len - 1u) { fprintf(stderr, "VEXIL OUT OF MEMORY\n"); exit(1); }
+      total += sep_len;
+    }
+  }
+  char* out = (char*)vxl_alloc(total + 1u);
+  size_t pos = 0u;
+  for (int64_t i = 0LL; i < parts.len; i++) {
+    const char* item = parts.data[i] ? parts.data[i] : "";
+    size_t ilen = strlen(item);
+    if (ilen > 0u) { memcpy(out + pos, item, ilen); pos += ilen; }
+    if (i + 1LL < parts.len && sep_len > 0u) { memcpy(out + pos, sep, sep_len); pos += sep_len; }
+  }
+  out[pos] = '\0';
+  return out;
+}
+
+"#,
+        );
+    }
+    if emitted_types.contains("vxl_res_int_str") {
         out.push_str(
             r#"VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_fs_write(const char* path, const char* content) {
   if (!path) { return (vxl_res_int_str){ .is_ok = 0, .err = "fs_write: null path" }; }
@@ -2106,9 +2622,115 @@ VXL_MAYBE_UNUSED static inline vxl_res_str_str vxl_http_post(const char* url, co
   if (nwritten != len || rc != 0) { return (vxl_res_int_str){ .is_ok = 0, .err = "fs_write: write failed" }; }
   return (vxl_res_int_str){ .is_ok = 1, .ok = (int64_t)nwritten };
 }
+VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_fs_append(const char* path, const char* data) {
+  if (!path) { return (vxl_res_int_str){ .is_ok = 0, .err = "fs_append failed" }; }
+  FILE* f = fopen(path, "ab");
+  if (!f) { return (vxl_res_int_str){ .is_ok = 0, .err = "fs_append failed" }; }
+  size_t len = data ? strlen(data) : 0u;
+  size_t nwritten = (len > 0u) ? fwrite(data, 1u, len, f) : 0u;
+  int rc = fclose(f);
+  if (nwritten != len || rc != 0) { return (vxl_res_int_str){ .is_ok = 0, .err = "fs_append failed" }; }
+  return (vxl_res_int_str){ .is_ok = 1, .ok = (int64_t)nwritten };
+}
+VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_str_to_int(const char* s) {
+  if (!s) { return (vxl_res_int_str){ .is_ok = 0, .err = "str_to_int: invalid integer" }; }
+  const char* p = s;
+  while (*p && vxl_is_ws(*p)) { p++; }
+  if (*p == '\0') { return (vxl_res_int_str){ .is_ok = 0, .err = "str_to_int: empty string" }; }
+  const char* check = p;
+  if (*check == '+' || *check == '-') { check++; }
+  if (*check < '0' || *check > '9') {
+    return (vxl_res_int_str){ .is_ok = 0, .err = "str_to_int: invalid integer" };
+  }
+  errno = 0;
+  char* end = NULL;
+  long long val = strtoll(p, &end, 10);
+  if (end == p || errno == ERANGE) {
+    return (vxl_res_int_str){ .is_ok = 0, .err = "str_to_int: integer out of range" };
+  }
+  while (*end && vxl_is_ws(*end)) { end++; }
+  if (*end != '\0') {
+    return (vxl_res_int_str){ .is_ok = 0, .err = "str_to_int: trailing characters" };
+  }
+  return (vxl_res_int_str){ .is_ok = 1, .ok = (int64_t)val };
+}
 
 "#,
         );
+    }
+    if emitted_types.contains("vxl_res_float_str") {
+        out.push_str(
+            r#"VXL_MAYBE_UNUSED static inline vxl_res_float_str vxl_str_to_float(const char* s) {
+  if (!s) { return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: invalid float" }; }
+  const char* p = s;
+  while (*p && vxl_is_ws(*p)) { p++; }
+  if (*p == '\0') { return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: empty string" }; }
+  const char* check = p;
+  if (*check == '+' || *check == '-') { check++; }
+  if (!((*check >= '0' && *check <= '9') || *check == '.')) {
+    return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: invalid float" };
+  }
+  if (*check == '0' && (check[1] == 'x' || check[1] == 'X')) {
+    return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: hex float not supported" };
+  }
+  errno = 0;
+  char* end = NULL;
+  double val = strtod(p, &end);
+  if (end == p) {
+    return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: invalid float" };
+  }
+  uint64_t bits = 0ULL;
+  memcpy(&bits, &val, sizeof(bits));
+  if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
+    return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: non-finite or overflow" };
+  }
+  while (*end && vxl_is_ws(*end)) { end++; }
+  if (*end != '\0') {
+    return (vxl_res_float_str){ .is_ok = 0, .err = "str_to_float: trailing characters" };
+  }
+  return (vxl_res_float_str){ .is_ok = 1, .ok = val };
+}
+
+"#,
+        );
+    }
+    // Generic list_pop and map_keys helpers (emitted once all generic typedefs exist)
+    for inst in &generics {
+        match inst {
+            GenericInst::List(elem_ty) => {
+                let m = c_mangle(elem_ty);
+                let opt_name = format!("vxl_opt_{}", m);
+                if emitted_types.contains(&opt_name) {
+                    let lname = format!("vxl_list_{}", m);
+                    out.push_str(&format!(
+                        "VXL_MAYBE_UNUSED static inline {opt} {lname}_pop({lname}* xs) {{\n  if (!xs || xs->len <= 0LL || !xs->data) {{ return ({opt}){{ .is_some = 0 }}; }}\n  xs->len -= 1LL;\n  return ({opt}){{ .is_some = 1, .val = xs->data[xs->len] }};\n}}\n",
+                        opt = opt_name,
+                        lname = lname
+                    ));
+                    out.push_str(&format!(
+                        "VXL_MAYBE_UNUSED static inline {opt} {lname}_pop_val({lname} xs) {{\n  return {lname}_pop(&xs);\n}}\n\n",
+                        opt = opt_name,
+                        lname = lname
+                    ));
+                }
+            }
+            GenericInst::Map(k_ty, v_ty) => {
+                let km = c_mangle(k_ty);
+                let list_k = format!("vxl_list_{}", km);
+                if emitted_types.contains(&list_k) {
+                    let vm = c_mangle(v_ty);
+                    let mname = format!("vxl_map_{}_{}", km, vm);
+                    let k_ct = c_storage_type(k_ty);
+                    out.push_str(&format!(
+                        "VXL_MAYBE_UNUSED static inline {lk} {mname}_keys({mname} m) {{\n  if (!m.inner || m.inner->len <= 0LL) {{ return ({lk}){{ .data = NULL, .len = 0LL }}; }}\n  int64_t n = m.inner->len;\n  {k_ct}* buf = ({k_ct}*)vxl_alloc_array((size_t)n, sizeof({k_ct}));\n  for (int64_t i = 0LL; i < n; i++) {{ buf[i] = m.inner->entries[i].key; }}\n  return ({lk}){{ .data = buf, .len = n }};\n}}\n\n",
+                        lk = list_k,
+                        mname = mname,
+                        k_ct = k_ct
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 
     let dec_map: HashMap<&str, &OptDecision> = decisions.iter().map(|d| (d.fn_name.as_str(), d)).collect();
@@ -2170,7 +2792,7 @@ VXL_MAYBE_UNUSED static inline vxl_res_str_str vxl_http_post(const char* url, co
             continue;
         }
         if is_main {
-            out.push_str("int main(void) {\n");
+            out.push_str("int main(int argc, char** argv) {\n  g_vxl_argc = argc;\n  g_vxl_argv = argv;\n");
         } else {
             let inline_kw = if dec_map.get(f.name.as_str()).map(|d| d.inline_hint).unwrap_or(false) {
                 "VXL_MAYBE_UNUSED static inline "
@@ -2197,7 +2819,7 @@ VXL_MAYBE_UNUSED static inline vxl_res_str_str vxl_http_post(const char* url, co
     }
 
     if test_mode {
-        out.push_str("int main(void) {\n");
+        out.push_str("int main(int argc, char** argv) {\n  g_vxl_argc = argc;\n  g_vxl_argv = argv;\n");
         for (idx, t) in m.tests.iter().enumerate() {
             let safe_comment = t.name.replace("*/", "* /");
             let safe_name = c_escape_string(&t.name);
@@ -2310,11 +2932,18 @@ fn emit_stmt(
                 ctx.infer_expr_ty(value, vars)
             };
             let val_code = emit_expr_with_tries(value, resolved_ty.as_ref(), ret_ty, &ind, tmp_id, ctx, vars, out);
-            let ct = resolved_ty
-                .as_ref()
-                .map(c_storage_type)
-                .unwrap_or_else(|| "__auto_type".into());
-            out.push_str(&format!("{}VXL_MAYBE_UNUSED {} {} = {};\n", ind, ct, c_var_name(name), val_code));
+            if matches!(resolved_ty, Some(TypeExpr::Void)) {
+                out.push_str(&format!("{}{};\n", ind, val_code));
+                if name != "_" {
+                    out.push_str(&format!("{}VXL_MAYBE_UNUSED uint8_t {} = 0;\n", ind, c_var_name(name)));
+                }
+            } else {
+                let ct = resolved_ty
+                    .as_ref()
+                    .map(c_storage_type)
+                    .unwrap_or_else(|| "__auto_type".into());
+                out.push_str(&format!("{}VXL_MAYBE_UNUSED {} {} = {};\n", ind, ct, c_var_name(name), val_code));
+            }
             if let Some(t) = resolved_ty {
                 vars.insert(name.clone(), t);
             }
@@ -2322,7 +2951,11 @@ fn emit_stmt(
         Stmt::Assign { name, value, .. } => {
             let expected = vars.get(name).cloned();
             let val_code = emit_expr_with_tries(value, expected.as_ref(), ret_ty, &ind, tmp_id, ctx, vars, out);
-            out.push_str(&format!("{}{} = {};\n", ind, c_var_name(name), val_code));
+            if matches!(expected, Some(TypeExpr::Void)) {
+                out.push_str(&format!("{}{};\n", ind, val_code));
+            } else {
+                out.push_str(&format!("{}{} = {};\n", ind, c_var_name(name), val_code));
+            }
         }
         Stmt::Guard { cond, else_stmt, .. } => {
             let cond_c = emit_expr_with_tries(cond, None, ret_ty, &ind, tmp_id, ctx, vars, out);
@@ -2388,31 +3021,278 @@ fn emit_stmt(
             out.push_str(&format!("{}  }}\n", ind));
             out.push_str(&format!("{}}}\n", ind));
         }
+        Stmt::ForIn { var, iter, body, .. } => {
+            let tid = *tmp_id;
+            *tmp_id += 1;
+            let iter_ty = ctx.infer_expr_ty(iter, vars);
+            let elem_ty = iter_ty
+                .as_ref()
+                .and_then(as_list)
+                .cloned()
+                .unwrap_or(TypeExpr::Int);
+            let list_ty = iter_ty.unwrap_or_else(|| TypeExpr::Named("List".into(), vec![elem_ty.clone()]));
+            let iter_ct = c_storage_type(&list_ty);
+            let elem_ct = c_storage_type(&elem_ty);
+            let inner_ind = format!("{}  ", ind);
+            out.push_str(&format!("{}{{\n", ind));
+            let iter_c = emit_expr_with_tries(iter, Some(&list_ty), ret_ty, &inner_ind, tmp_id, ctx, vars, out);
+            out.push_str(&format!("{}{} _vxl_iter_{} = {};\n", inner_ind, iter_ct, tid, iter_c));
+            out.push_str(&format!(
+                "{}for (int64_t _vxl_idx_{} = 0LL; _vxl_idx_{} < _vxl_iter_{}.len; _vxl_idx_{} += 1LL) {{\n",
+                inner_ind, tid, tid, tid, tid
+            ));
+            let mut v_body = vars.clone();
+            if var != "_" {
+                let vname = c_var_name(var);
+                out.push_str(&format!(
+                    "{}  VXL_MAYBE_UNUSED {} {} = _vxl_iter_{}.data[_vxl_idx_{}];\n",
+                    inner_ind, elem_ct, vname, tid, tid
+                ));
+                v_body.insert(var.clone(), elem_ty);
+            }
+            emit_stmts(body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_body, out);
+            out.push_str(&format!("{}}}\n", inner_ind));
+            out.push_str(&format!("{}}}\n", ind));
+        }
+        Stmt::Break { .. } => {
+            out.push_str(&format!("{}break;\n", ind));
+        }
+        Stmt::Continue { .. } => {
+            out.push_str(&format!("{}continue;\n", ind));
+        }
         Stmt::Match { scrutinee, arms, .. } => {
-            let sc_c = emit_expr_with_tries(scrutinee, None, ret_ty, &ind, tmp_id, ctx, vars, out);
-            let has_wildcard = arms.iter().any(|a| matches!(a.pattern, MatchPattern::Wildcard));
-            out.push_str(&format!("{}switch ({}) {{\n", ind, strip_outer_parens(&sc_c)));
-            for arm in arms {
-                match &arm.pattern {
-                    MatchPattern::EnumVariant { enum_name, variant } => {
-                        out.push_str(&format!("{}  case vxl_{}_{}: {{\n", ind, enum_name, variant));
+            let scrut_ty = ctx.infer_expr_ty(scrutinee, vars);
+            let is_opt = scrut_ty.as_ref().and_then(as_option).is_some()
+                || arms.iter().any(|a| matches!(a.pattern, MatchPattern::OptionSome(_) | MatchPattern::OptionNone));
+            let is_res = !is_opt
+                && (scrut_ty.as_ref().and_then(as_result).is_some()
+                    || arms.iter().any(|a| matches!(a.pattern, MatchPattern::ResultOk(_) | MatchPattern::ResultErr(_))));
+            if is_opt {
+                let tid = *tmp_id;
+                *tmp_id += 1;
+                let inner_ty = scrut_ty
+                    .as_ref()
+                    .and_then(as_option)
+                    .cloned()
+                    .unwrap_or(TypeExpr::Int);
+                let opt_ty = TypeExpr::Named("Option".into(), vec![inner_ty.clone()]);
+                let opt_ct = c_storage_type(&opt_ty);
+                let elem_ct = c_storage_type(&inner_ty);
+                let inner_ind = format!("{}  ", ind);
+                out.push_str(&format!("{}{{\n", ind));
+                let sc_c = emit_expr_with_tries(scrutinee, Some(&opt_ty), ret_ty, &inner_ind, tmp_id, ctx, vars, out);
+                out.push_str(&format!("{}VXL_MAYBE_UNUSED {} _vxl_m_{} = {};\n", inner_ind, opt_ct, tid, sc_c));
+                let mut emitted_any = false;
+                let mut hit_wildcard = false;
+                for arm in arms {
+                    if hit_wildcard {
+                        break;
                     }
-                    MatchPattern::Wildcard => {
-                        out.push_str(&format!("{}  default: {{\n", ind));
+                    let mut v_arm = vars.clone();
+                    match &arm.pattern {
+                        MatchPattern::OptionSome(name) => {
+                            let kw = if emitted_any { "} else if" } else { "if" };
+                            out.push_str(&format!("{}{} (_vxl_m_{}.is_some != 0) {{\n", inner_ind, kw, tid));
+                            if name != "_" {
+                                out.push_str(&format!(
+                                    "{}  VXL_MAYBE_UNUSED {} {} = _vxl_m_{}.val;\n",
+                                    inner_ind,
+                                    elem_ct,
+                                    c_var_name(name),
+                                    tid
+                                ));
+                                v_arm.insert(name.clone(), inner_ty.clone());
+                            }
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                        }
+                        MatchPattern::OptionNone => {
+                            let kw = if emitted_any { "} else if" } else { "if" };
+                            out.push_str(&format!("{}{} (_vxl_m_{}.is_some == 0) {{\n", inner_ind, kw, tid));
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                        }
+                        MatchPattern::Wildcard => {
+                            if emitted_any {
+                                out.push_str(&format!("{}}} else {{\n", inner_ind));
+                            } else {
+                                out.push_str(&format!("{}{{\n", inner_ind));
+                            }
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                            hit_wildcard = true;
+                        }
+                        _ => {}
                     }
                 }
-                let mut v_arm = vars.clone();
-                emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
-                out.push_str(&format!("{}    break;\n", ind));
-                out.push_str(&format!("{}  }}\n", ind));
+                if emitted_any {
+                    if !hit_wildcard {
+                        out.push_str(&format!(
+                            "{}}} else {{\n{}  fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1);\n",
+                            inner_ind, inner_ind
+                        ));
+                    }
+                    out.push_str(&format!("{}}}\n", inner_ind));
+                }
+                out.push_str(&format!("{}}}\n", ind));
+            } else if is_res {
+                let tid = *tmp_id;
+                *tmp_id += 1;
+                let (ok_ty, err_ty) = scrut_ty
+                    .as_ref()
+                    .and_then(as_result)
+                    .map(|(o, e)| (o.clone(), e.clone()))
+                    .unwrap_or((TypeExpr::Int, TypeExpr::Str));
+                let res_ty = TypeExpr::Named("Result".into(), vec![ok_ty.clone(), err_ty.clone()]);
+                let res_ct = c_storage_type(&res_ty);
+                let ok_ct = c_storage_type(&ok_ty);
+                let err_ct = c_storage_type(&err_ty);
+                let inner_ind = format!("{}  ", ind);
+                out.push_str(&format!("{}{{\n", ind));
+                let sc_c = emit_expr_with_tries(scrutinee, Some(&res_ty), ret_ty, &inner_ind, tmp_id, ctx, vars, out);
+                out.push_str(&format!("{}VXL_MAYBE_UNUSED {} _vxl_m_{} = {};\n", inner_ind, res_ct, tid, sc_c));
+                let mut emitted_any = false;
+                let mut hit_wildcard = false;
+                for arm in arms {
+                    if hit_wildcard {
+                        break;
+                    }
+                    let mut v_arm = vars.clone();
+                    match &arm.pattern {
+                        MatchPattern::ResultOk(name) => {
+                            let kw = if emitted_any { "} else if" } else { "if" };
+                            out.push_str(&format!("{}{} (_vxl_m_{}.is_ok != 0) {{\n", inner_ind, kw, tid));
+                            if name != "_" {
+                                out.push_str(&format!(
+                                    "{}  VXL_MAYBE_UNUSED {} {} = _vxl_m_{}.ok;\n",
+                                    inner_ind,
+                                    ok_ct,
+                                    c_var_name(name),
+                                    tid
+                                ));
+                                v_arm.insert(name.clone(), ok_ty.clone());
+                            }
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                        }
+                        MatchPattern::ResultErr(name) => {
+                            let kw = if emitted_any { "} else if" } else { "if" };
+                            out.push_str(&format!("{}{} (_vxl_m_{}.is_ok == 0) {{\n", inner_ind, kw, tid));
+                            if name != "_" {
+                                out.push_str(&format!(
+                                    "{}  VXL_MAYBE_UNUSED {} {} = _vxl_m_{}.err;\n",
+                                    inner_ind,
+                                    err_ct,
+                                    c_var_name(name),
+                                    tid
+                                ));
+                                v_arm.insert(name.clone(), err_ty.clone());
+                            }
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                        }
+                        MatchPattern::Wildcard => {
+                            if emitted_any {
+                                out.push_str(&format!("{}}} else {{\n", inner_ind));
+                            } else {
+                                out.push_str(&format!("{}{{\n", inner_ind));
+                            }
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                            hit_wildcard = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if emitted_any {
+                    if !hit_wildcard {
+                        out.push_str(&format!(
+                            "{}}} else {{\n{}  fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1);\n",
+                            inner_ind, inner_ind
+                        ));
+                    }
+                    out.push_str(&format!("{}}}\n", inner_ind));
+                }
+                out.push_str(&format!("{}}}\n", ind));
+            } else if arms.iter().any(|a| stmts_contain_unscoped_break(&a.body)) {
+                // Lower enum match to if/else chain when an arm uses `break` for an enclosing loop
+                let tid = *tmp_id;
+                *tmp_id += 1;
+                let sc_ct = scrut_ty
+                    .as_ref()
+                    .map(c_storage_type)
+                    .unwrap_or_else(|| "__auto_type".into());
+                let inner_ind = format!("{}  ", ind);
+                out.push_str(&format!("{}{{\n", ind));
+                let sc_c = emit_expr_with_tries(scrutinee, None, ret_ty, &inner_ind, tmp_id, ctx, vars, out);
+                out.push_str(&format!("{}VXL_MAYBE_UNUSED {} _vxl_m_{} = {};\n", inner_ind, sc_ct, tid, sc_c));
+                let mut emitted_any = false;
+                let mut hit_wildcard = false;
+                for arm in arms {
+                    if hit_wildcard {
+                        break;
+                    }
+                    let mut v_arm = vars.clone();
+                    match &arm.pattern {
+                        MatchPattern::EnumVariant { enum_name, variant } => {
+                            let kw = if emitted_any { "} else if" } else { "if" };
+                            out.push_str(&format!(
+                                "{}{} (_vxl_m_{} == vxl_{}_{}) {{\n",
+                                inner_ind, kw, tid, enum_name, variant
+                            ));
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                        }
+                        MatchPattern::Wildcard => {
+                            if emitted_any {
+                                out.push_str(&format!("{}}} else {{\n", inner_ind));
+                            } else {
+                                out.push_str(&format!("{}{{\n", inner_ind));
+                            }
+                            emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                            emitted_any = true;
+                            hit_wildcard = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if emitted_any {
+                    if !hit_wildcard {
+                        out.push_str(&format!(
+                            "{}}} else {{\n{}  fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1);\n",
+                            inner_ind, inner_ind
+                        ));
+                    }
+                    out.push_str(&format!("{}}}\n", inner_ind));
+                }
+                out.push_str(&format!("{}}}\n", ind));
+            } else {
+                let sc_c = emit_expr_with_tries(scrutinee, None, ret_ty, &ind, tmp_id, ctx, vars, out);
+                let has_wildcard = arms.iter().any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+                out.push_str(&format!("{}switch ({}) {{\n", ind, strip_outer_parens(&sc_c)));
+                for arm in arms {
+                    match &arm.pattern {
+                        MatchPattern::EnumVariant { enum_name, variant } => {
+                            out.push_str(&format!("{}  case vxl_{}_{}: {{\n", ind, enum_name, variant));
+                        }
+                        MatchPattern::Wildcard => {
+                            out.push_str(&format!("{}  default: {{\n", ind));
+                        }
+                        _ => continue,
+                    }
+                    let mut v_arm = vars.clone();
+                    emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                    out.push_str(&format!("{}    break;\n", ind));
+                    out.push_str(&format!("{}  }}\n", ind));
+                }
+                if !has_wildcard {
+                    out.push_str(&format!(
+                        "{}  default: {{ fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1); }}\n",
+                        ind
+                    ));
+                }
+                out.push_str(&format!("{}}}\n", ind));
             }
-            if !has_wildcard {
-                out.push_str(&format!(
-                    "{}  default: {{ fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1); }}\n",
-                    ind
-                ));
-            }
-            out.push_str(&format!("{}}}\n", ind));
         }
         Stmt::Return { value, .. } => {
             if is_main {
@@ -2671,9 +3551,24 @@ fn emit_expr_with_tries(
                 format!("vxl_list_{}_push({}, {})", c_mangle(&elem_ty), c0, c1)
             }
             "list_sum" | "list_min" | "list_max" if args.len() == 1 => {
-                let list_int = TypeExpr::Named("List".into(), vec![TypeExpr::Int]);
-                let c0 = emit_expr_with_tries(&args[0], Some(&list_int), ret_ty, ind, tmp_id, ctx, vars, pre_out);
-                format!("vxl_{}({})", callee, c0)
+                let elem = ctx
+                    .infer_expr_ty(&args[0], vars)
+                    .and_then(|t| as_list(&t).cloned())
+                    .or_else(|| {
+                        if callee == "list_sum" {
+                            expected_ty.cloned()
+                        } else {
+                            expected_ty.and_then(as_option).cloned()
+                        }
+                    })
+                    .unwrap_or(TypeExpr::Int);
+                let list_ty = TypeExpr::Named("List".into(), vec![elem.clone()]);
+                let c0 = emit_expr_with_tries(&args[0], Some(&list_ty), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                if matches!(elem, TypeExpr::Float) {
+                    format!("vxl_{}_float({})", callee, c0)
+                } else {
+                    format!("vxl_{}({})", callee, c0)
+                }
             }
             "Some" if args.len() == 1 => {
                 let inner_ty = expected_ty
@@ -2791,6 +3686,44 @@ fn emit_expr_with_tries(
                 let c0 = emit_expr_with_tries(&args[0], None, ret_ty, ind, tmp_id, ctx, vars, pre_out);
                 let c1 = emit_expr_with_tries(&args[1], Some(&k), ret_ty, ind, tmp_id, ctx, vars, pre_out);
                 format!("vxl_map_{}_{}_has({}, {})", c_mangle(&k), c_mangle(&v), c0, c1)
+            }
+            "map_keys" if args.len() == 1 => {
+                let (k, v) = ctx
+                    .infer_expr_ty(&args[0], vars)
+                    .and_then(|t| as_map(&t).map(|(k, v)| (k.clone(), v.clone())))
+                    .unwrap_or((TypeExpr::Int, TypeExpr::Int));
+                let c0 = emit_expr_with_tries(&args[0], None, ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                format!("vxl_map_{}_{}_keys({})", c_mangle(&k), c_mangle(&v), c0)
+            }
+            "map_remove" if args.len() == 2 => {
+                let (k, v) = ctx
+                    .infer_expr_ty(&args[0], vars)
+                    .and_then(|t| as_map(&t).map(|(k, v)| (k.clone(), v.clone())))
+                    .unwrap_or((TypeExpr::Int, TypeExpr::Int));
+                let c0 = emit_expr_with_tries(&args[0], None, ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                let c1 = emit_expr_with_tries(&args[1], Some(&k), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                format!("vxl_map_{}_{}_remove({}, {})", c_mangle(&k), c_mangle(&v), c0, c1)
+            }
+            "list_pop" if args.len() == 1 => {
+                let elem_ty = expected_ty
+                    .and_then(as_option)
+                    .cloned()
+                    .or_else(|| ctx.infer_expr_ty(&args[0], vars).and_then(|t| as_list(&t).cloned()))
+                    .unwrap_or(TypeExpr::Int);
+                let list_ty = TypeExpr::Named("List".into(), vec![elem_ty.clone()]);
+                let c0 = emit_expr_with_tries(&args[0], Some(&list_ty), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                let m = c_mangle(&elem_ty);
+                if is_c_lvalue(&args[0]) {
+                    format!("vxl_list_{}_pop(&({}))", m, c0)
+                } else {
+                    format!("vxl_list_{}_pop_val({})", m, c0)
+                }
+            }
+            "str_join" if args.len() == 2 => {
+                let list_str = TypeExpr::Named("List".into(), vec![TypeExpr::Str]);
+                let c0 = emit_expr_with_tries(&args[0], Some(&list_str), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                let c1 = emit_expr_with_tries(&args[1], Some(&TypeExpr::Str), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                format!("vxl_str_join({}, {})", c0, c1)
             }
             "chan_new" if args.len() == 1 => {
                 let elem = expected_ty.and_then(as_channel).cloned().unwrap_or(TypeExpr::Int);
@@ -2952,6 +3885,32 @@ fn emit_expr_with_tries(
                     ind, tid, rname, tid
                 ));
                 format!("(_vxl_t{}.ok)", tid)
+            }
+        }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            let branch_ty = expected_ty.cloned().or_else(|| ctx.infer_expr_ty(e, vars));
+            let cc = emit_expr_with_tries(cond, Some(&TypeExpr::Bool), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+            if expr_contains_try(then_expr) || expr_contains_try(else_expr) {
+                let tid = *tmp_id;
+                *tmp_id += 1;
+                let res_ct = branch_ty
+                    .as_ref()
+                    .map(c_storage_type)
+                    .unwrap_or_else(|| "int64_t".into());
+                let inner_ind = format!("{}  ", ind);
+                pre_out.push_str(&format!("{}{} _vxl_ife_{};\n", ind, res_ct, tid));
+                pre_out.push_str(&format!("{}if ({}) {{\n", ind, strip_outer_parens(&cc)));
+                let tc = emit_expr_with_tries(then_expr, branch_ty.as_ref(), ret_ty, &inner_ind, tmp_id, ctx, vars, pre_out);
+                pre_out.push_str(&format!("{}_vxl_ife_{} = {};\n", inner_ind, tid, tc));
+                pre_out.push_str(&format!("{}}} else {{\n", ind));
+                let ec = emit_expr_with_tries(else_expr, branch_ty.as_ref(), ret_ty, &inner_ind, tmp_id, ctx, vars, pre_out);
+                pre_out.push_str(&format!("{}_vxl_ife_{} = {};\n", inner_ind, tid, ec));
+                pre_out.push_str(&format!("{}}}\n", ind));
+                format!("_vxl_ife_{}", tid)
+            } else {
+                let tc = emit_expr_with_tries(then_expr, branch_ty.as_ref(), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                let ec = emit_expr_with_tries(else_expr, branch_ty.as_ref(), ret_ty, ind, tmp_id, ctx, vars, pre_out);
+                format!("(({}) ? ({}) : ({}))", strip_outer_parens(&cc), tc, ec)
             }
         }
     }
@@ -3954,5 +4913,926 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&c_path);
+    }
+
+    #[test]
+    fn emit_c_v1_for_in_break_continue_if_expr_and_option_result_match() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let call = |name: &str, args: Vec<Expr>| Expr {
+            kind: ExprKind::Call { callee: name.into(), args },
+            span: sp,
+        };
+        let var = |name: &str| Expr { kind: ExprKind::Var(name.into()), span: sp };
+        let int_e = |n: i64| Expr { kind: ExprKind::Int(n), span: sp };
+        let str_e = |s: &str| Expr { kind: ExprKind::Str(s.into()), span: sp };
+        let bool_e = |b: bool| Expr { kind: ExprKind::Bool(b), span: sp };
+        let bin = |op: BinOp, l: Expr, r: Expr| Expr {
+            kind: ExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) },
+            span: sp,
+        };
+
+        let opt_str = TypeExpr::Named("Option".into(), vec![TypeExpr::Str]);
+        let res_int = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
+        let map_si = TypeExpr::Named("Map".into(), vec![TypeExpr::Str, TypeExpr::Int]);
+        let list_str = TypeExpr::Named("List".into(), vec![TypeExpr::Str]);
+
+        let m = Module {
+            name: Some("v1_cf_and_exprs".into()),
+            structs: vec![],
+            enums: vec![EnumDecl {
+                name: "Action".into(),
+                variants: vec!["Stop".into(), "Go".into()],
+                span: sp,
+            }],
+            tests: vec![TestDecl {
+                name: "v1_smoke_test".into(),
+                body: vec![Stmt::ExprStmt {
+                    expr: call("assert", vec![bin(BinOp::Ge, call("arg_count", vec![]), int_e(1))]),
+                    span: sp,
+                }],
+                span: sp,
+            }],
+            functions: vec![
+                // Function exercising IfExpr with `?` short-circuiting
+                FnDecl {
+                    name: "cond_try".into(),
+                    params: vec![Param {
+                        name: "use_ok".into(),
+                        ownership: Ownership::Let,
+                        ty: TypeExpr::Bool,
+                        span: sp,
+                    }],
+                    effects: vec![],
+                    ret_ty: res_int.clone(),
+                    pre_conds: vec![],
+                    post_conds: vec![],
+                    body: vec![
+                        Stmt::Let {
+                            name: "v".into(),
+                            ownership: Ownership::Let,
+                            ty: Some(TypeExpr::Int),
+                            value: Expr {
+                                kind: ExprKind::IfExpr {
+                                    cond: Box::new(var("use_ok")),
+                                    then_expr: Box::new(Expr {
+                                        kind: ExprKind::Try(Box::new(call("str_to_int", vec![str_e("77")]))),
+                                        span: sp,
+                                    }),
+                                    else_expr: Box::new(Expr {
+                                        kind: ExprKind::Try(Box::new(call("str_to_int", vec![str_e("bad")]))),
+                                        span: sp,
+                                    }),
+                                },
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::Return {
+                            value: Some(call("Ok", vec![var("v")])),
+                            span: sp,
+                        },
+                    ],
+                    span: sp,
+                },
+                FnDecl {
+                    name: "main".into(),
+                    params: vec![],
+                    effects: vec!["io".into()],
+                    ret_ty: TypeExpr::Int,
+                    pre_conds: vec![],
+                    post_conds: vec![],
+                    body: vec![
+                        // Nested ForIn + discard `_` + break + continue
+                        Stmt::Let {
+                            name: "total".into(),
+                            ownership: Ownership::Mut,
+                            ty: Some(TypeExpr::Int),
+                            value: int_e(0),
+                            span: sp,
+                        },
+                        Stmt::ForIn {
+                            var: "x".into(),
+                            iter: Expr {
+                                kind: ExprKind::ListLit(vec![int_e(1), int_e(2), int_e(3), int_e(4), int_e(5)]),
+                                span: sp,
+                            },
+                            body: vec![
+                                Stmt::If {
+                                    cond: bin(BinOp::Eq, var("x"), int_e(2)),
+                                    then_body: vec![Stmt::Continue { span: sp }],
+                                    else_body: vec![],
+                                    span: sp,
+                                },
+                                Stmt::If {
+                                    cond: bin(BinOp::Eq, var("x"), int_e(5)),
+                                    then_body: vec![Stmt::Break { span: sp }],
+                                    else_body: vec![],
+                                    span: sp,
+                                },
+                                Stmt::ForIn {
+                                    var: "_".into(),
+                                    iter: Expr {
+                                        kind: ExprKind::ListLit(vec![int_e(10), int_e(20)]),
+                                        span: sp,
+                                    },
+                                    body: vec![Stmt::Assign {
+                                        name: "total".into(),
+                                        value: bin(BinOp::Add, var("total"), var("x")),
+                                        span: sp,
+                                    }],
+                                    span: sp,
+                                },
+                            ],
+                            span: sp,
+                        },
+                        // x in {1, 3, 4}, each added twice => 2 * (1 + 3 + 4) = 16
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, var("total"), int_e(16))]),
+                            span: sp,
+                        },
+                        // IfExpr propagating expected types to [], None, Ok, Err, map_new()
+                        Stmt::Let {
+                            name: "empty_or_list".into(),
+                            ownership: Ownership::Let,
+                            ty: Some(list_str),
+                            value: Expr {
+                                kind: ExprKind::IfExpr {
+                                    cond: Box::new(bool_e(true)),
+                                    then_expr: Box::new(Expr { kind: ExprKind::ListLit(vec![]), span: sp }),
+                                    else_expr: Box::new(Expr { kind: ExprKind::ListLit(vec![str_e("a")]), span: sp }),
+                                },
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("empty_or_list")]), int_e(0))]),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "unannot_list".into(),
+                            ownership: Ownership::Let,
+                            ty: None,
+                            value: Expr {
+                                kind: ExprKind::IfExpr {
+                                    cond: Box::new(bool_e(false)),
+                                    then_expr: Box::new(Expr { kind: ExprKind::ListLit(vec![]), span: sp }),
+                                    else_expr: Box::new(Expr { kind: ExprKind::ListLit(vec![str_e("hi")]), span: sp }),
+                                },
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("unannot_list")]), int_e(1))]),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "maybe_s".into(),
+                            ownership: Ownership::Let,
+                            ty: Some(opt_str),
+                            value: Expr {
+                                kind: ExprKind::IfExpr {
+                                    cond: Box::new(bool_e(false)),
+                                    then_expr: Box::new(var("None")),
+                                    else_expr: Box::new(call("Some", vec![str_e("vexil")])),
+                                },
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "opt_hit".into(),
+                            ownership: Ownership::Mut,
+                            ty: Some(TypeExpr::Int),
+                            value: int_e(0),
+                            span: sp,
+                        },
+                        Stmt::Match {
+                            scrutinee: var("maybe_s"),
+                            arms: vec![
+                                MatchArm {
+                                    pattern: MatchPattern::OptionSome("s".into()),
+                                    body: vec![Stmt::Assign {
+                                        name: "opt_hit".into(),
+                                        value: call("str_len", vec![var("s")]),
+                                        span: sp,
+                                    }],
+                                    span: sp,
+                                },
+                                MatchArm {
+                                    pattern: MatchPattern::OptionNone,
+                                    body: vec![Stmt::Assign { name: "opt_hit".into(), value: int_e(-1), span: sp }],
+                                    span: sp,
+                                },
+                            ],
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, var("opt_hit"), int_e(5))]),
+                            span: sp,
+                        },
+                        // IfExpr with Ok/Err and Result match (including `_` binding)
+                        Stmt::Let {
+                            name: "res_val".into(),
+                            ownership: Ownership::Let,
+                            ty: None,
+                            value: Expr {
+                                kind: ExprKind::IfExpr {
+                                    cond: Box::new(bool_e(true)),
+                                    then_expr: Box::new(call("Ok", vec![int_e(42)])),
+                                    else_expr: Box::new(call("Err", vec![str_e("fail")])),
+                                },
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::Match {
+                            scrutinee: var("res_val"),
+                            arms: vec![
+                                MatchArm {
+                                    pattern: MatchPattern::ResultOk("n".into()),
+                                    body: vec![Stmt::ExprStmt {
+                                        expr: call("assert", vec![bin(BinOp::Eq, var("n"), int_e(42))]),
+                                        span: sp,
+                                    }],
+                                    span: sp,
+                                },
+                                MatchArm {
+                                    pattern: MatchPattern::ResultErr("_".into()),
+                                    body: vec![Stmt::ExprStmt {
+                                        expr: call("assert", vec![bool_e(false)]),
+                                        span: sp,
+                                    }],
+                                    span: sp,
+                                },
+                            ],
+                            span: sp,
+                        },
+                        // IfExpr with map_new()
+                        Stmt::Let {
+                            name: "m_if".into(),
+                            ownership: Ownership::Mut,
+                            ty: Some(map_si),
+                            value: Expr {
+                                kind: ExprKind::IfExpr {
+                                    cond: Box::new(bool_e(true)),
+                                    then_expr: Box::new(call("map_new", vec![])),
+                                    else_expr: Box::new(call("map_new", vec![])),
+                                },
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("m_if")]), int_e(0))]),
+                            span: sp,
+                        },
+                        // Break inside Option match inside While loop + Enum match break inside loop
+                        Stmt::Let {
+                            name: "steps".into(),
+                            ownership: Ownership::Mut,
+                            ty: Some(TypeExpr::Int),
+                            value: int_e(0),
+                            span: sp,
+                        },
+                        Stmt::While {
+                            cond: bool_e(true),
+                            body: vec![
+                                Stmt::Assign {
+                                    name: "steps".into(),
+                                    value: bin(BinOp::Add, var("steps"), int_e(1)),
+                                    span: sp,
+                                },
+                                Stmt::Match {
+                                    scrutinee: Expr {
+                                        kind: ExprKind::IfExpr {
+                                            cond: Box::new(bin(BinOp::Eq, var("steps"), int_e(3))),
+                                            then_expr: Box::new(var("None")),
+                                            else_expr: Box::new(call("Some", vec![var("steps")])),
+                                        },
+                                        span: sp,
+                                    },
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: MatchPattern::OptionNone,
+                                            body: vec![Stmt::Break { span: sp }],
+                                            span: sp,
+                                        },
+                                        MatchArm {
+                                            pattern: MatchPattern::OptionSome("_".into()),
+                                            body: vec![Stmt::Continue { span: sp }],
+                                            span: sp,
+                                        },
+                                    ],
+                                    span: sp,
+                                },
+                            ],
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, var("steps"), int_e(3))]),
+                            span: sp,
+                        },
+                        // Enum match with `break` inside loop
+                        Stmt::Let {
+                            name: "enum_loops".into(),
+                            ownership: Ownership::Mut,
+                            ty: Some(TypeExpr::Int),
+                            value: int_e(0),
+                            span: sp,
+                        },
+                        Stmt::While {
+                            cond: bool_e(true),
+                            body: vec![
+                                Stmt::Assign {
+                                    name: "enum_loops".into(),
+                                    value: bin(BinOp::Add, var("enum_loops"), int_e(1)),
+                                    span: sp,
+                                },
+                                Stmt::Match {
+                                    scrutinee: Expr {
+                                        kind: ExprKind::EnumVariant {
+                                            enum_name: "Action".into(),
+                                            variant: "Stop".into(),
+                                        },
+                                        span: sp,
+                                    },
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: MatchPattern::EnumVariant {
+                                                enum_name: "Action".into(),
+                                                variant: "Stop".into(),
+                                            },
+                                            body: vec![Stmt::Break { span: sp }],
+                                            span: sp,
+                                        },
+                                        MatchArm {
+                                            pattern: MatchPattern::Wildcard,
+                                            body: vec![],
+                                            span: sp,
+                                        },
+                                    ],
+                                    span: sp,
+                                },
+                            ],
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![bin(BinOp::Eq, var("enum_loops"), int_e(1))]),
+                            span: sp,
+                        },
+                        // Verify IfExpr with `?` short-circuiting works
+                        Stmt::Match {
+                            scrutinee: call("cond_try", vec![bool_e(true)]),
+                            arms: vec![
+                                MatchArm {
+                                    pattern: MatchPattern::ResultOk("v".into()),
+                                    body: vec![Stmt::ExprStmt {
+                                        expr: call("assert", vec![bin(BinOp::Eq, var("v"), int_e(77))]),
+                                        span: sp,
+                                    }],
+                                    span: sp,
+                                },
+                                MatchArm {
+                                    pattern: MatchPattern::Wildcard,
+                                    body: vec![Stmt::ExprStmt {
+                                        expr: call("assert", vec![bool_e(false)]),
+                                        span: sp,
+                                    }],
+                                    span: sp,
+                                },
+                            ],
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: call("assert", vec![call("is_err", vec![call("cond_try", vec![bool_e(false)])])]),
+                            span: sp,
+                        },
+                        Stmt::Return { value: Some(int_e(0)), span: sp },
+                    ],
+                    span: sp,
+                },
+            ],
+        };
+
+        let c_code = emit_c(&m, &[], false);
+        assert!(c_code.contains("_vxl_iter_"));
+        assert!(c_code.contains("_vxl_idx_"));
+        assert!(c_code.contains("_vxl_m_"));
+        assert!(c_code.contains("break;"));
+        assert!(c_code.contains("continue;"));
+
+        let pid = std::process::id();
+        let c_path = std::env::temp_dir().join(format!("vxl_v1_cf_{}.c", pid));
+        std::fs::write(&c_path, &c_code).expect("write temp c");
+
+        // Compile & execute with GCC (ASan + UBSan + LSan) and Clang (-Werror)
+        for (cc, extra_flags) in [
+            ("gcc", vec!["-fsanitize=address,undefined"]),
+            ("clang", vec![]),
+        ] {
+            let probe = std::process::Command::new(cc).arg("--version").output();
+            if probe.map(|o| o.status.success()).unwrap_or(false) {
+                let bin_path = std::env::temp_dir().join(format!("vxl_v1_cf_{}_{}", cc, pid));
+                let mut cmd = std::process::Command::new(cc);
+                cmd.args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1"]);
+                for fl in extra_flags {
+                    cmd.arg(fl);
+                }
+                let comp = cmd.arg(&c_path).arg("-o").arg(&bin_path).output().expect("compile");
+                assert!(
+                    comp.status.success(),
+                    "{} failed:\n{}\n--- C CODE ---\n{}",
+                    cc,
+                    String::from_utf8_lossy(&comp.stderr),
+                    c_code
+                );
+                let run = std::process::Command::new(&bin_path)
+                    .env("ASAN_OPTIONS", "detect_leaks=1")
+                    .output()
+                    .expect("run");
+                assert!(
+                    run.status.success(),
+                    "{} runtime failed (code={:?}):\nstderr={}",
+                    cc,
+                    run.status.code(),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                let _ = std::fs::remove_file(&bin_path);
+            }
+        }
+        let _ = std::fs::remove_file(&c_path);
+
+        // Also check test_mode compiles cleanly under both compilers
+        let c_test = emit_c(&m, &[], true);
+        let ct_path = std::env::temp_dir().join(format!("vxl_v1_cft_{}.c", pid));
+        std::fs::write(&ct_path, &c_test).expect("write temp test c");
+        for cc in ["gcc", "clang"] {
+            let probe = std::process::Command::new(cc).arg("--version").output();
+            if probe.map(|o| o.status.success()).unwrap_or(false) {
+                let bin_path = std::env::temp_dir().join(format!("vxl_v1_cft_{}_{}", cc, pid));
+                let comp = std::process::Command::new(cc)
+                    .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1"])
+                    .arg(&ct_path)
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .output()
+                    .expect("compile test mode");
+                assert!(
+                    comp.status.success(),
+                    "{} test_mode failed:\n{}",
+                    cc,
+                    String::from_utf8_lossy(&comp.stderr)
+                );
+                let run = std::process::Command::new(&bin_path).output().expect("run test mode");
+                assert!(run.status.success());
+                let _ = std::fs::remove_file(&bin_path);
+            }
+        }
+        let _ = std::fs::remove_file(&ct_path);
+    }
+
+    #[test]
+    fn emit_c_v1_all_16_builtins_e2e_gcc_asan_lsan_and_clang() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let call = |name: &str, args: Vec<Expr>| Expr {
+            kind: ExprKind::Call { callee: name.into(), args },
+            span: sp,
+        };
+        let var = |name: &str| Expr { kind: ExprKind::Var(name.into()), span: sp };
+        let int_e = |n: i64| Expr { kind: ExprKind::Int(n), span: sp };
+        let float_e = |f: f64| Expr { kind: ExprKind::Float(f), span: sp };
+        let str_e = |s: &str| Expr { kind: ExprKind::Str(s.into()), span: sp };
+        let bin = |op: BinOp, l: Expr, r: Expr| Expr {
+            kind: ExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) },
+            span: sp,
+        };
+        let idx = |t: Expr, i: Expr| Expr {
+            kind: ExprKind::Index { target: Box::new(t), index: Box::new(i) },
+            span: sp,
+        };
+
+        let pid = std::process::id();
+        let append_file = std::env::temp_dir().join(format!("vxl_v1_append_{}.txt", pid));
+        let _ = std::fs::remove_file(&append_file);
+        let append_path_str = append_file.to_string_lossy().to_string();
+
+        let map_si = TypeExpr::Named("Map".into(), vec![TypeExpr::Str, TypeExpr::Int]);
+        let m = Module {
+            name: Some("v1_16_builtins".into()),
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "main".into(),
+                params: vec![],
+                effects: vec!["io".into(), "fs".into()],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    // 1 & 2: arg_count & arg_get
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("arg_count", vec![]), int_e(3))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("arg_get", vec![int_e(1)]), str_e("")]),
+                                str_e("alpha"),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("arg_get", vec![int_e(2)]), str_e("")]),
+                                str_e("beta"),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_none", vec![call("arg_get", vec![int_e(-1)])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_none", vec![call("arg_get", vec![int_e(99)])])]),
+                        span: sp,
+                    },
+                    // 3: env_get
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("env_get", vec![str_e("VXL_TEST_ENV_KEY")]), str_e("")]),
+                                str_e("secret_42"),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_none", vec![call("env_get", vec![str_e("VXL_DOES_NOT_EXIST_999")])])]),
+                        span: sp,
+                    },
+                    // 4: read_line (reads CRLF line, empty line, long line, final line without \n, then None)
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("read_line", vec![]), str_e("ERR")]),
+                                str_e("line1"),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("read_line", vec![]), str_e("ERR")]),
+                                str_e(""),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "long_line".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Str),
+                        value: call("unwrap_or", vec![call("read_line", vec![]), str_e("")]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_len", vec![var("long_line")]), int_e(300))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("read_line", vec![]), str_e("ERR")]),
+                                str_e("tail"),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_none", vec![call("read_line", vec![])])]),
+                        span: sp,
+                    },
+                    // 5: fs_append
+                    Stmt::Let {
+                        name: "w1".into(),
+                        ownership: Ownership::Let,
+                        ty: None,
+                        value: call("fs_append", vec![str_e(&append_path_str), str_e("hello ")]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![var("w1"), int_e(-1)]), int_e(6))]),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "w2".into(),
+                        ownership: Ownership::Let,
+                        ty: None,
+                        value: call("fs_append", vec![str_e(&append_path_str), str_e("world")]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![var("w2"), int_e(-1)]), int_e(5))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call(
+                            "assert",
+                            vec![bin(
+                                BinOp::Eq,
+                                call("unwrap_or", vec![call("fs_read", vec![str_e(&append_path_str)]), str_e("")]),
+                                str_e("hello world"),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("fs_append", vec![str_e("/nonexistent_dir_vxl_xyz/f.txt"), str_e("x")])])]),
+                        span: sp,
+                    },
+                    // 6 & 7: str_split & str_join
+                    Stmt::Let {
+                        name: "parts".into(),
+                        ownership: Ownership::Let,
+                        ty: None,
+                        value: call("str_split", vec![str_e("a,b,"), str_e(",")]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("parts")]), int_e(3))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, idx(var("parts"), int_e(0)), str_e("a"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, idx(var("parts"), int_e(1)), str_e("b"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, idx(var("parts"), int_e(2)), str_e(""))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_join", vec![var("parts"), str_e("-")]), str_e("a-b-"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_join", vec![Expr { kind: ExprKind::ListLit(vec![]), span: sp }, str_e(",")]), str_e(""))]),
+                        span: sp,
+                    },
+                    // Empty delim edge cases & empty string split
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![call("str_split", vec![str_e("abc"), str_e("")])]), int_e(1))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![call("str_split", vec![str_e(""), str_e("")])]), int_e(0))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![call("str_split", vec![str_e(""), str_e(",")])]), int_e(1))]),
+                        span: sp,
+                    },
+                    // 8: str_replace
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_replace", vec![str_e("banana"), str_e("na"), str_e("NA")]), str_e("baNANA"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_replace", vec![str_e("abc"), str_e(""), str_e("X")]), str_e("abc"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_replace", vec![str_e("a-b-c"), str_e("-"), str_e("")]), str_e("abc"))]),
+                        span: sp,
+                    },
+                    // 9: str_trim
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_trim", vec![str_e(" \t\r\n vexil \n\t ")]), str_e("vexil"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_trim", vec![str_e("   \t\r\n")]), str_e(""))]),
+                        span: sp,
+                    },
+                    // 10 & 11: str_starts_with & str_ends_with
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("str_starts_with", vec![str_e("vexil"), str_e("vex")])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![Expr { kind: ExprKind::Unary { op: UnOp::Not, expr: Box::new(call("str_starts_with", vec![str_e("ve"), str_e("vex")])) }, span: sp }]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("str_ends_with", vec![str_e("vexil"), str_e("xil")])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![Expr { kind: ExprKind::Unary { op: UnOp::Not, expr: Box::new(call("str_ends_with", vec![str_e("il"), str_e("xil")])) }, span: sp }]),
+                        span: sp,
+                    },
+                    // 12: str_to_int
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![call("str_to_int", vec![str_e(" -42\n")]), int_e(0)]), int_e(-42))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_int", vec![str_e("")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_int", vec![str_e("12abc")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_int", vec![str_e("99999999999999999999999999")])])]),
+                        span: sp,
+                    },
+                    // 13: str_to_float
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![call("str_to_float", vec![str_e(" 2.5 ")]), float_e(0.0)]), float_e(2.5))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_float", vec![str_e("")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_float", vec![str_e("nan")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_float", vec![str_e("inf")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_float", vec![str_e("1e500")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_err", vec![call("str_to_float", vec![str_e("1.2x")])])]),
+                        span: sp,
+                    },
+                    // 14: list_pop (mut lvalue + rvalue)
+                    Stmt::Let {
+                        name: "stack".into(),
+                        ownership: Ownership::Mut,
+                        ty: None,
+                        value: Expr { kind: ExprKind::ListLit(vec![int_e(10), int_e(20), int_e(30)]), span: sp },
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![call("list_pop", vec![var("stack")]), int_e(-1)]), int_e(30))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("stack")]), int_e(2))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![call("list_pop", vec![var("stack")]), int_e(-1)]), int_e(20))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![call("list_pop", vec![var("stack")]), int_e(-1)]), int_e(10))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("is_none", vec![call("list_pop", vec![var("stack")])])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("stack")]), int_e(0))]),
+                        span: sp,
+                    },
+                    // rvalue list_pop
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("unwrap_or", vec![call("list_pop", vec![Expr { kind: ExprKind::ListLit(vec![int_e(7), int_e(9)]), span: sp }]), int_e(-1)]), int_e(9))]),
+                        span: sp,
+                    },
+                    // 15 & 16: map_keys & map_remove
+                    Stmt::Let {
+                        name: "mp".into(),
+                        ownership: Ownership::Mut,
+                        ty: Some(map_si),
+                        value: call("map_new", vec![]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt { expr: call("map_set", vec![var("mp"), str_e("k1"), int_e(1)]), span: sp },
+                    Stmt::ExprStmt { expr: call("map_set", vec![var("mp"), str_e("k2"), int_e(2)]), span: sp },
+                    Stmt::ExprStmt { expr: call("map_set", vec![var("mp"), str_e("k3"), int_e(3)]), span: sp },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![call("map_remove", vec![var("mp"), str_e("k2")])]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![Expr { kind: ExprKind::Unary { op: UnOp::Not, expr: Box::new(call("map_remove", vec![var("mp"), str_e("k2")])) }, span: sp }]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("len", vec![var("mp")]), int_e(2))]),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "ks".into(),
+                        ownership: Ownership::Let,
+                        ty: None,
+                        value: call("map_keys", vec![var("mp")]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("assert", vec![bin(BinOp::Eq, call("str_join", vec![var("ks"), str_e(",")]), str_e("k1,k3"))]),
+                        span: sp,
+                    },
+                    Stmt::ExprStmt {
+                        expr: call("println", vec![str_e("ALL_16_OK")]),
+                        span: sp,
+                    },
+                    Stmt::Return { value: Some(int_e(0)), span: sp },
+                ],
+                span: sp,
+            }],
+        };
+
+        let c_code = emit_c(&m, &[], false);
+        let c_path = std::env::temp_dir().join(format!("vxl_v1_16b_{}.c", pid));
+        std::fs::write(&c_path, &c_code).expect("write temp c");
+
+        let long_payload = "x".repeat(300);
+        let stdin_data = format!("line1\r\n\n{}\ntail", long_payload);
+
+        for (cc, extra_flags) in [
+            ("gcc", vec!["-fsanitize=address,undefined"]),
+            ("clang", vec![]),
+        ] {
+            let probe = std::process::Command::new(cc).arg("--version").output();
+            if probe.map(|o| o.status.success()).unwrap_or(false) {
+                let _ = std::fs::remove_file(&append_file);
+                let bin_path = std::env::temp_dir().join(format!("vxl_v1_16b_{}_{}", cc, pid));
+                let mut cmd = std::process::Command::new(cc);
+                cmd.args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1"]);
+                for fl in extra_flags {
+                    cmd.arg(fl);
+                }
+                let comp = cmd.arg(&c_path).arg("-o").arg(&bin_path).output().expect("compile");
+                assert!(
+                    comp.status.success(),
+                    "{} failed:\n{}\n--- C CODE ---\n{}",
+                    cc,
+                    String::from_utf8_lossy(&comp.stderr),
+                    c_code
+                );
+                let mut child = std::process::Command::new(&bin_path)
+                    .args(["alpha", "beta"])
+                    .env("VXL_TEST_ENV_KEY", "secret_42")
+                    .env("ASAN_OPTIONS", "detect_leaks=1")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn");
+                {
+                    use std::io::Write;
+                    let stdin = child.stdin.as_mut().expect("stdin");
+                    stdin.write_all(stdin_data.as_bytes()).expect("write stdin");
+                }
+                let run = child.wait_with_output().expect("wait");
+                assert!(
+                    run.status.success(),
+                    "{} runtime failed (code={:?}):\nstdout={}\nstderr={}",
+                    cc,
+                    run.status.code(),
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&run.stdout), "ALL_16_OK\n");
+                let _ = std::fs::remove_file(&bin_path);
+            }
+        }
+        let _ = std::fs::remove_file(&c_path);
+        let _ = std::fs::remove_file(&append_file);
     }
 }

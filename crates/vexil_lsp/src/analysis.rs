@@ -41,8 +41,10 @@ const VEXIL_KEYWORDS: &[(&str, &str)] = &[
     ("if", "keyword: conditional branch"),
     ("else", "keyword: alternate branch"),
     ("while", "keyword: conditional loop"),
-    ("for", "keyword: range loop"),
+    ("for", "keyword: range or collection loop"),
     ("in", "keyword: loop iterator"),
+    ("break", "keyword: exit innermost loop"),
+    ("continue", "keyword: advance to next loop iteration"),
     ("match", "keyword: exhaustive pattern match"),
     ("guard", "keyword: early-exit precondition guard"),
     ("return", "keyword: return from function"),
@@ -77,11 +79,32 @@ const VEXIL_BUILTINS: &[(&str, i64, &str)] = &[
     ("is_ok", COMPLETION_KIND_FUNCTION, "fn is_ok(res: Result[T, E]) @[pure] -> bool"),
     ("is_err", COMPLETION_KIND_FUNCTION, "fn is_err(res: Result[T, E]) @[pure] -> bool"),
     ("map_new", COMPLETION_KIND_FUNCTION, "fn map_new() @[pure] -> Map[K, V]"),
-    ("map_set", COMPLETION_KIND_FUNCTION, "fn map_set(m: Map[K, V], key: K, val: V) @[pure] -> Map[K, V]"),
+    ("map_set", COMPLETION_KIND_FUNCTION, "fn map_set(m: Map[K, V], key: K, val: V) @[pure] -> void"),
     ("map_get", COMPLETION_KIND_FUNCTION, "fn map_get(m: Map[K, V], key: K) @[pure] -> Option[V]"),
     ("map_has", COMPLETION_KIND_FUNCTION, "fn map_has(m: Map[K, V], key: K) @[pure] -> bool"),
+    ("map_keys", COMPLETION_KIND_FUNCTION, "fn map_keys(m: Map[K, V]) @[pure] -> List[K]"),
+    ("map_remove", COMPLETION_KIND_FUNCTION, "fn map_remove(m: Map[K, V], key: K) @[pure] -> bool"),
     ("len", COMPLETION_KIND_FUNCTION, "fn len(xs: List[T] | Map[K, V] | str) @[pure] -> int"),
+    ("list_push", COMPLETION_KIND_FUNCTION, "fn list_push(xs: List[T], val: T) @[pure] -> List[T]"),
+    ("list_pop", COMPLETION_KIND_FUNCTION, "fn list_pop(xs: List[T]) @[pure] -> Option[T]"),
+    ("list_sum", COMPLETION_KIND_FUNCTION, "fn list_sum(xs: List[int] | List[float]) @[pure] -> int | float"),
+    ("list_min", COMPLETION_KIND_FUNCTION, "fn list_min(xs: List[int] | List[float]) @[pure] -> Option[int | float]"),
+    ("list_max", COMPLETION_KIND_FUNCTION, "fn list_max(xs: List[int] | List[float]) @[pure] -> Option[int | float]"),
+    ("str_split", COMPLETION_KIND_FUNCTION, "fn str_split(s: str, delim: str) @[pure] -> List[str]"),
+    ("str_join", COMPLETION_KIND_FUNCTION, "fn str_join(parts: List[str], sep: str) @[pure] -> str"),
+    ("str_replace", COMPLETION_KIND_FUNCTION, "fn str_replace(s: str, from: str, to: str) @[pure] -> str"),
+    ("str_trim", COMPLETION_KIND_FUNCTION, "fn str_trim(s: str) @[pure] -> str"),
+    ("str_starts_with", COMPLETION_KIND_FUNCTION, "fn str_starts_with(s: str, prefix: str) @[pure] -> bool"),
+    ("str_ends_with", COMPLETION_KIND_FUNCTION, "fn str_ends_with(s: str, suffix: str) @[pure] -> bool"),
+    ("str_to_int", COMPLETION_KIND_FUNCTION, "fn str_to_int(s: str) @[pure] -> Result[int, str]"),
+    ("str_to_float", COMPLETION_KIND_FUNCTION, "fn str_to_float(s: str) @[pure] -> Result[float, str]"),
+    ("arg_count", COMPLETION_KIND_FUNCTION, "fn arg_count() @[io] -> int"),
+    ("arg_get", COMPLETION_KIND_FUNCTION, "fn arg_get(idx: int) @[io] -> Option[str]"),
+    ("env_get", COMPLETION_KIND_FUNCTION, "fn env_get(key: str) @[io] -> Option[str]"),
+    ("read_line", COMPLETION_KIND_FUNCTION, "fn read_line() @[io] -> Option[str]"),
+    ("fs_append", COMPLETION_KIND_FUNCTION, "fn fs_append(path: str, data: str) @[fs] -> Result[int, str]"),
     ("print", COMPLETION_KIND_FUNCTION, "fn print(v: int) @[io] -> void"),
+    ("println", COMPLETION_KIND_FUNCTION, "fn println(s: str) @[io] -> void"),
     ("assert", COMPLETION_KIND_FUNCTION, "fn assert(cond: bool) @[pure] -> void"),
 ];
 
@@ -92,6 +115,7 @@ const VEXIL_EFFECTS: &[(&str, &str)] = &[
     ("dom", "algebraic effect: DOM / UI mutation"),
     ("rand", "algebraic effect: non-deterministic randomness"),
     ("clock", "algebraic effect: system clock / time"),
+    ("async", "algebraic effect: structured concurrency tasks and channels"),
 ];
 
 pub struct DocumentState {
@@ -822,6 +846,11 @@ fn collect_stmt_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 collect_expr_calls(end, out);
                 collect_stmt_calls(body, out);
             }
+            Stmt::ForIn { iter, body, .. } => {
+                collect_expr_calls(iter, out);
+                collect_stmt_calls(body, out);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -869,6 +898,11 @@ fn collect_expr_calls(expr: &Expr, out: &mut BTreeSet<String>) {
         ExprKind::Index { target, index } => {
             collect_expr_calls(target, out);
             collect_expr_calls(index, out);
+        }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            collect_expr_calls(cond, out);
+            collect_expr_calls(then_expr, out);
+            collect_expr_calls(else_expr, out);
         }
         ExprKind::Int(_)
         | ExprKind::Float(_)

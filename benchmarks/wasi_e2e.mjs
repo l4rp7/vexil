@@ -252,11 +252,134 @@ async function runRc1Suite(vexilBin) {
   }
 }
 
+async function runV1FullSuite(vexilBin) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vexil_v1_full_wasi_'));
+  try {
+    const v13Src = path.join(repoRoot, 'examples', 'v13_v1_full_wasi.vxl');
+    const standalonePath = path.join(tmpDir, 'v13_standalone.wasm');
+    const wasiPath = path.join(tmpDir, 'v13_wasi.wasm');
+    const nativePath = path.join(tmpDir, 'v13_native');
+
+    execFileSync(vexilBin, ['build', v13Src, '--target', 'wasm', '-o', standalonePath]);
+    execFileSync(vexilBin, ['build', v13Src, '--target', 'wasi', '-o', wasiPath]);
+    execFileSync(vexilBin, ['build', v13Src, '-o', nativePath]);
+
+    // 1. Standalone zero-import WASM verification (lists, options, results, if-expr, break/continue, strings)
+    const standaloneBytes = fs.readFileSync(standalonePath);
+    assert.equal(WebAssembly.validate(standaloneBytes), true, 'v13 standalone wasm must validate');
+    const sMod = new WebAssembly.Module(standaloneBytes);
+    assert.equal(
+      WebAssembly.Module.imports(sMod).length,
+      0,
+      'v13 standalone wasm must have ZERO imports'
+    );
+    const sInst = await WebAssembly.instantiate(sMod);
+    const ex = sInst.exports;
+    const { readStr, writeStr } = makeStrHelpers(ex);
+
+    // If-expr & else-if
+    assert.equal(readStr(ex.classify_temp(-5.0)), 'freezing');
+    assert.equal(readStr(ex.classify_temp(12.5)), 'cool');
+    assert.equal(readStr(ex.classify_temp(24.5)), 'warm');
+    assert.equal(readStr(ex.classify_temp(35.0)), 'hot');
+    assert.equal(ex.clamp_i64(-10n, 0n, 100n), 0n);
+    assert.equal(ex.clamp_i64(42n, 0n, 100n), 42n);
+    assert.equal(ex.clamp_i64(150n, 0n, 100n), 100n);
+
+    // Break & continue inside for-range and while
+    assert.equal(ex.sum_range_skip_and_stop(20n, 3n, 7n), 18n);
+    assert.equal(ex.while_skip_even_stop(20n), 25n);
+
+    // Lists: List[int] growth + pop + sum/min/max, List[float], List[Struct] + for-in
+    assert.equal(ex.int_list_pipeline(), 578n);
+    assert.equal(ex.float_list_weighted_sum(), 15.0);
+    assert.equal(ex.struct_list_valid_sum(), 20.0);
+
+    // Bounds-checked indexing traps on negative & >= len
+    assert.equal(ex.index_int_list(0n), 100n);
+    assert.equal(ex.index_int_list(2n), 300n);
+    assert.throws(() => ex.index_int_list(-1n), WebAssembly.RuntimeError);
+    assert.throws(() => ex.index_int_list(3n), WebAssembly.RuntimeError);
+
+    // Result + `?` propagation + str_to_int C11 error parity + match
+    const rOk = ex.chained_parse_div(writeStr('  84 '), writeStr('7'));
+    assert.equal(rOk % 8, 0, 'Result heap pointer must be 8-byte aligned');
+    assert.equal(readStr(ex.describe_res(rOk)), 'ok:120');
+    assert.equal(readStr(ex.describe_res(ex.chained_parse_div(writeStr('10'), writeStr('0')))), 'err:div0');
+    assert.equal(
+      readStr(ex.describe_res(ex.chained_parse_div(writeStr('abc'), writeStr('2')))),
+      'err:str_to_int: invalid integer'
+    );
+    assert.equal(
+      readStr(ex.describe_res(ex.chained_parse_div(writeStr('  \t '), writeStr('2')))),
+      'err:str_to_int: empty string'
+    );
+    assert.equal(
+      readStr(ex.describe_res(ex.chained_parse_div(writeStr('12xyz'), writeStr('2')))),
+      'err:str_to_int: trailing characters'
+    );
+    assert.equal(
+      readStr(ex.describe_res(ex.chained_parse_div(writeStr('99999999999999999999'), writeStr('2')))),
+      'err:str_to_int: integer out of range'
+    );
+
+    // Pure string builtins: str_trim, str_starts_with, str_ends_with, str_slice
+    assert.equal(readStr(ex.normalize_tag(writeStr('  \t vxl:runtime-v1.wasm \n '))), 'runtime-v1');
+    assert.equal(readStr(ex.normalize_tag(writeStr('other.txt'))), 'invalid');
+
+    // 2. WASI Preview 1 vs Native C11 exact byte-for-byte stdout/stderr/exit parity
+    const wasiMain = runWasiCapture(wasiPath);
+    const nativeMain = runNativeCapture(nativePath);
+    const expectedStdout = [
+      'temp:warm',
+      'clamp:100',
+      'range_bc:18',
+      'while_bc:25',
+      'int_pipe:578',
+      'flt_sum:15',
+      'struct_sum:20',
+      'opt1:some:42',
+      'opt2:none',
+      'res1:ok:120',
+      'res2:err:div0',
+      'res3:err:str_to_int: invalid integer',
+      'tag:runtime-v1',
+      'bad_tag:invalid',
+      'popped:s2=2.5',
+      'rem_len:1',
+      '',
+    ].join('\n');
+
+    assert.equal(wasiMain.status, 0);
+    assert.equal(nativeMain.status, 0);
+    assert.equal(wasiMain.stderr, '');
+    assert.equal(nativeMain.stderr, '');
+    assert.equal(wasiMain.stdout, expectedStdout, 'v13 WASI stdout must match expected output');
+    assert.equal(wasiMain.stdout, nativeMain.stdout, 'v13 WASI stdout must match native C11 byte-for-byte');
+
+    console.log(
+      `WASM+WASI v1.0.0 Full E2E OK (standalone=${standaloneBytes.length} B [0 imports], wasi=${wasiMain.bytes} B, OOB-trap=verified, stdout/stderr/exit C11 parity=exact)`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+const defaultVexilBin = () =>
+  process.argv[3] ||
+  path.join(process.env.CARGO_TARGET_DIR || '/tmp/vexil_target', 'debug', 'vexil');
+
 if (process.argv[2] === '--rc1') {
-  const vexilBin =
-    process.argv[3] ||
-    path.join(process.env.CARGO_TARGET_DIR || '/tmp/vexil_target', 'debug', 'vexil');
-  await runRc1Suite(vexilBin);
+  await runRc1Suite(defaultVexilBin());
+} else if (process.argv[2] === '--v1') {
+  await runV1FullSuite(defaultVexilBin());
+} else if (
+  process.argv[2] === '--all' ||
+  (!process.argv[2] && !fs.existsSync('/tmp/v11_standalone.wasm'))
+) {
+  const bin = defaultVexilBin();
+  await runRc1Suite(bin);
+  await runV1FullSuite(bin);
 } else {
   const standalonePath = process.argv[2] || '/tmp/v11_standalone.wasm';
   const wasiPath = process.argv[3] || '/tmp/v11_wasi.wasm';

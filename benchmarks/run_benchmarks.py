@@ -39,7 +39,7 @@ from typing import Callable, Dict, List, Tuple
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / "benchmarks"
 BUILD_DIR = BENCH_DIR / "_build"
-VEXIL_BIN = ROOT / "target" / "release" / "vexil"
+VEXIL_BIN = Path(os.environ.get("VEXIL_BIN", str(ROOT / "target" / "release" / "vexil")))
 SKILL_MD = ROOT / "skill" / "SKILL.md"
 REPORT_MD = BENCH_DIR / "REPORT.md"
 RESULTS_JSON = BENCH_DIR / "results.json"
@@ -1279,7 +1279,7 @@ def render_report(results: Dict) -> str:
             "",
             f"- **Oracle vs. `rustc` note**: Vexil's JSON oracle reports all **{ora['vexil_oracle']['roots']} multi-phase roots**, suppresses **{ora['vexil_oracle']['cascades_suppressed']} cascading errors**, and embeds **{ora['vexil_oracle']['verified_patches']} machine-applicable `verified: true` byte-span patches** in a single pass ({ora['vexil_oracle']['o200k_base_tokens']} `o200k_base` / {ora['vexil_oracle']['cl100k_base_tokens']} `cl100k_base` tokens; delta vs. single-phase `rustc` abort: {ora['token_reduction_o200k_pct']:+.1f}% `o200k_base`, {ora['token_reduction_cl100k_pct']:+.1f}% `cl100k_base`).",
             "",
-            "## 6. Agent Skill Prompt-Caching Token Budget (`skill/SKILL.md` v0.11)",
+            "## 6. Agent Skill Prompt-Caching Token Budget (`skill/SKILL.md` v1.0.0)",
             "",
             "| File | Bytes | Lines | `o200k_base` Tokens | `cl100k_base` Tokens | Target Window | Status |",
             "| :--- | ---: | ---: | ---: | ---: | :---: | :---: |",
@@ -1333,7 +1333,7 @@ def main() -> int:
     print("[5/6] Comparing JSON Self-Repair Oracle vs raw rustc stderr...")
     oracle_res = benchmark_oracle(o200k, cl100k)
 
-    print("[6/6] Verifying skill/SKILL.md v0.11 token budget (1,050-1,750)...")
+    print("[6/6] Verifying skill/SKILL.md v1.0.0 token budget (1,050-1,750)...")
     skill_res = benchmark_skill_tokens(o200k, cl100k)
 
     results = {

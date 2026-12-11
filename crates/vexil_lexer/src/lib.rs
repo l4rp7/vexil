@@ -41,6 +41,8 @@ pub enum TokenKind {
     While,
     For,
     In,
+    Break,
+    Continue,
     Match,
     Guard,
     Return,
@@ -85,6 +87,7 @@ pub enum TokenKind {
     ColonColon,  // ::
     Semi,        // ;
     Dot,         // .
+    DotDot,      // ..
     Arrow,       // ->
     FatArrow,    // =>
     At,          // @
@@ -374,6 +377,8 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
                 "while" => TokenKind::While,
                 "for" => TokenKind::For,
                 "in" => TokenKind::In,
+                "break" => TokenKind::Break,
+                "continue" => TokenKind::Continue,
                 "match" => TokenKind::Match,
                 "guard" => TokenKind::Guard,
                 "return" => TokenKind::Return,
@@ -414,6 +419,7 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
             (b'<', Some(b'=')) => Some(TokenKind::LtEq),
             (b'>', Some(b'=')) => Some(TokenKind::GtEq),
             (b':', Some(b':')) => Some(TokenKind::ColonColon),
+            (b'.', Some(b'.')) => Some(TokenKind::DotDot),
             (b'&', Some(b'&')) => Some(TokenKind::And),
             (b'|', Some(b'|')) => Some(TokenKind::Or),
             _ => None,
@@ -606,5 +612,25 @@ mod tests {
             assert_eq!(e[0].message, "unterminated string literal");
             assert_eq!(t.len(), 1);
         }
+    }
+
+    #[test]
+    fn lex_v10_break_continue_and_dotdot() {
+        let src = "for i in 0..10 { if i == 3 { continue; } if i == 7 { break; } }";
+        let (toks, errs) = tokenize(src);
+        assert!(errs.is_empty(), "lex errors: {:?}", errs);
+        assert!(toks.iter().any(|t| t.kind == TokenKind::DotDot));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Continue));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Break));
+        // Ensure float literal still lexes as FloatLit, not IntLit + Dot + IntLit
+        let (ftoks, ferrs) = tokenize("1.5 0..5 a.b");
+        assert!(ferrs.is_empty(), "ferrs: {:?}", ferrs);
+        assert_eq!(ftoks[0].kind, TokenKind::FloatLit(1.5));
+        assert_eq!(ftoks[1].kind, TokenKind::IntLit(0));
+        assert_eq!(ftoks[2].kind, TokenKind::DotDot);
+        assert_eq!(ftoks[3].kind, TokenKind::IntLit(5));
+        assert_eq!(ftoks[4].kind, TokenKind::Ident("a".into()));
+        assert_eq!(ftoks[5].kind, TokenKind::Dot);
+        assert_eq!(ftoks[6].kind, TokenKind::Ident("b".into()));
     }
 }

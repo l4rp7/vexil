@@ -605,6 +605,8 @@ enum EvalErr {
 
 enum Flow {
     Continue,
+    BreakLoop,
+    NextIter,
     Return(ReplVal),
     Fail(ReplVal),
 }
@@ -820,6 +822,86 @@ fn eval_expr_rt(
                     _ => Err(EvalErr::Unsupported),
                 };
             }
+            if callee == "str_trim" && args.len() == 1 {
+                if let ReplVal::Str(s) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return Ok(ReplVal::Str(s.trim().to_string()));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_starts_with" && args.len() == 2 {
+                if let (ReplVal::Str(s), ReplVal::Str(p)) = (
+                    eval_expr_rt(m, &args[0], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[1], env, fuel, printed)?,
+                ) {
+                    return Ok(ReplVal::Bool(s.starts_with(p.as_str())));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_ends_with" && args.len() == 2 {
+                if let (ReplVal::Str(s), ReplVal::Str(p)) = (
+                    eval_expr_rt(m, &args[0], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[1], env, fuel, printed)?,
+                ) {
+                    return Ok(ReplVal::Bool(s.ends_with(p.as_str())));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_split" && args.len() == 2 {
+                if let (ReplVal::Str(s), ReplVal::Str(d)) = (
+                    eval_expr_rt(m, &args[0], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[1], env, fuel, printed)?,
+                ) {
+                    let parts = if d.is_empty() {
+                        if s.is_empty() { Vec::new() } else { vec![ReplVal::Str(s)] }
+                    } else {
+                        s.split(d.as_str()).map(|x| ReplVal::Str(x.to_string())).collect()
+                    };
+                    return Ok(ReplVal::List(parts));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_join" && args.len() == 2 {
+                if let (ReplVal::List(xs), ReplVal::Str(sep)) = (
+                    eval_expr_rt(m, &args[0], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[1], env, fuel, printed)?,
+                ) {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        if let ReplVal::Str(s) = x { out.push(s); } else { return Err(EvalErr::Unsupported); }
+                    }
+                    return Ok(ReplVal::Str(out.join(&sep)));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_replace" && args.len() == 3 {
+                if let (ReplVal::Str(s), ReplVal::Str(from), ReplVal::Str(to)) = (
+                    eval_expr_rt(m, &args[0], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[1], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[2], env, fuel, printed)?,
+                ) {
+                    let out = if from.is_empty() { s } else { s.replace(from.as_str(), to.as_str()) };
+                    return Ok(ReplVal::Str(out));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_to_int" && args.len() == 1 {
+                if let ReplVal::Str(s) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return match s.trim().parse::<i64>() {
+                        Ok(n) => Ok(ReplVal::Result(Ok(Box::new(ReplVal::Int(n))))),
+                        Err(_) => Ok(ReplVal::Result(Err(Box::new(ReplVal::Str("invalid int".into()))))),
+                    };
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "str_to_float" && args.len() == 1 {
+                if let ReplVal::Str(s) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return match s.trim().parse::<f64>() {
+                        Ok(f) if f.is_finite() => Ok(ReplVal::Result(Ok(Box::new(ReplVal::Float(f))))),
+                        _ => Ok(ReplVal::Result(Err(Box::new(ReplVal::Str("invalid float".into()))))),
+                    };
+                }
+                return Err(EvalErr::Unsupported);
+            }
 
             let f = match m.functions.iter().find(|x| x.name == *callee) {
                 Some(f) => f,
@@ -844,7 +926,7 @@ fn eval_expr_rt(
             match eval_stmts_rt(m, &f.body, &mut sub_env, fuel, printed)? {
                 Flow::Return(v) => Ok(v),
                 Flow::Fail(e) => Ok(ReplVal::Result(Err(Box::new(e)))),
-                Flow::Continue => Ok(ReplVal::Void),
+                Flow::Continue | Flow::BreakLoop | Flow::NextIter => Ok(ReplVal::Void),
             }
         }
         ExprKind::Try(inner) => {
@@ -855,6 +937,13 @@ fn eval_expr_rt(
                 ReplVal::Result(Err(e)) => Err(EvalErr::Runtime(format!("unwrapped Err({})", e.display()))),
                 ReplVal::Option(None) => Err(EvalErr::Runtime("unwrapped None".into())),
                 other => Ok(other),
+            }
+        }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            match eval_expr_rt(m, cond, env, fuel, printed)? {
+                ReplVal::Bool(true) => eval_expr_rt(m, then_expr, env, fuel, printed),
+                ReplVal::Bool(false) => eval_expr_rt(m, else_expr, env, fuel, printed),
+                _ => Err(EvalErr::Unsupported),
             }
         }
     }
@@ -905,13 +994,16 @@ fn eval_stmts_rt(
                     other => return Ok(other),
                 }
             }
+            Stmt::Break { .. } => return Ok(Flow::BreakLoop),
+            Stmt::Continue { .. } => return Ok(Flow::NextIter),
             Stmt::While { cond, body, .. } => {
                 while matches!(
                     eval_expr_rt(m, cond, env, fuel, printed)?,
                     ReplVal::Bool(true)
                 ) {
                     match eval_stmts_rt(m, body, env, fuel, printed)? {
-                        Flow::Continue => {}
+                        Flow::Continue | Flow::NextIter => {}
+                        Flow::BreakLoop => break,
                         other => return Ok(other),
                     }
                 }
@@ -936,31 +1028,65 @@ fn eval_stmts_rt(
                     consume_fuel(fuel)?;
                     env.insert(var.clone(), ReplVal::Int(cur));
                     match eval_stmts_rt(m, body, env, fuel, printed)? {
-                        Flow::Continue => {}
+                        Flow::Continue | Flow::NextIter => {}
+                        Flow::BreakLoop => break,
                         other => return Ok(other),
                     }
                     cur = cur.wrapping_add(1);
+                }
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                let items = match eval_expr_rt(m, iter, env, fuel, printed)? {
+                    ReplVal::List(xs) => xs,
+                    _ => return Err(EvalErr::Unsupported),
+                };
+                for item in items {
+                    consume_fuel(fuel)?;
+                    env.insert(var.clone(), item);
+                    match eval_stmts_rt(m, body, env, fuel, printed)? {
+                        Flow::Continue | Flow::NextIter => {}
+                        Flow::BreakLoop => break,
+                        other => return Ok(other),
+                    }
                 }
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
                 let sv = eval_expr_rt(m, scrutinee, env, fuel, printed)?;
-                if let ReplVal::Enum(se, svar) = sv {
-                    for arm in arms {
-                        let matched = match &arm.pattern {
-                            MatchPattern::Wildcard => true,
-                            MatchPattern::EnumVariant { enum_name, variant } => {
-                                enum_name == &se && variant == &svar
-                            }
-                        };
-                        if matched {
-                            match eval_stmts_rt(m, &arm.body, env, fuel, printed)? {
-                                Flow::Continue => {}
-                                other => return Ok(other),
-                            }
-                            break;
+                for arm in arms {
+                    let mut bound: Option<(String, ReplVal)> = None;
+                    let matched = match (&sv, &arm.pattern) {
+                        (_, MatchPattern::Wildcard) => true,
+                        (ReplVal::Enum(se, svar), MatchPattern::EnumVariant { enum_name, variant }) => {
+                            enum_name == se && variant == svar
                         }
+                        (ReplVal::Option(Some(v)), MatchPattern::OptionSome(name)) => {
+                            if name != "_" { bound = Some((name.clone(), (**v).clone())); }
+                            true
+                        }
+                        (ReplVal::Option(None), MatchPattern::OptionNone) => true,
+                        (ReplVal::Result(Ok(v)), MatchPattern::ResultOk(name)) => {
+                            if name != "_" { bound = Some((name.clone(), (**v).clone())); }
+                            true
+                        }
+                        (ReplVal::Result(Err(e)), MatchPattern::ResultErr(name)) => {
+                            if name != "_" { bound = Some((name.clone(), (**e).clone())); }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        if let Some((k, v)) = bound {
+                            env.insert(k, v);
+                        }
+                        match eval_stmts_rt(m, &arm.body, env, fuel, printed)? {
+                            Flow::Continue => {}
+                            other => return Ok(other),
+                        }
+                        break;
                     }
                 }
             }

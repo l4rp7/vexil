@@ -2699,7 +2699,8 @@ pub fn compile_ui(src: &str) -> Result<CompileResult, Diagnostic> {
     }
     let diagnostics = resolver.diagnostics;
     let bundle = build_bundle(&program, &components);
-    let oracle = solve_3_viewports(&components);
+    let mut oracle = solve_3_viewports(&components);
+    merge_diagnostics_into_oracle(&mut oracle, &diagnostics);
 
     Ok(CompileResult {
         program,
@@ -2708,6 +2709,95 @@ pub fn compile_ui(src: &str) -> Result<CompileResult, Diagnostic> {
         bundle,
         oracle,
     })
+}
+
+fn merge_diagnostics_into_oracle(oracle: &mut SpatialOracleReport, diagnostics: &[Diagnostic]) {
+    let all_viewports: Vec<String> = VIEWPORTS.iter().map(|vp| vp.label()).collect();
+    let default_boxes = oracle.boxes_by_viewport.get("375x812");
+
+    // Collect error paths per diagnostic code so descendant nodes inheriting a failing
+    // ancestor contrast pair collapse into their root node, matching spatial collapse rules.
+    let mut paths_by_code: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for d in diagnostics {
+        if d.severity == Severity::Error {
+            paths_by_code
+                .entry(d.code.as_str())
+                .or_default()
+                .insert(d.path.as_str());
+        }
+    }
+
+    let mut existing: BTreeSet<(String, String)> = oracle
+        .collapsed_issues
+        .iter()
+        .map(|i| (i.code.clone(), i.root_node.clone()))
+        .collect();
+
+    let mut added = false;
+    for d in diagnostics {
+        if d.severity != Severity::Error {
+            continue;
+        }
+        // Skip VXL-UI-TOUCH if the spatial solver already reported it for this node.
+        if existing.contains(&(d.code.clone(), d.path.clone())) {
+            continue;
+        }
+        // Collapse descendant contrast/layer diagnostics onto their failing ancestor if present.
+        if let Some(code_paths) = paths_by_code.get(d.code.as_str()) {
+            let parts: Vec<&str> = d.path.split('/').collect();
+            let mut ancestor_found = None;
+            for depth in 1..parts.len() {
+                let prefix = parts[..depth].join("/");
+                if code_paths.contains(prefix.as_str()) {
+                    ancestor_found = Some(prefix);
+                    break;
+                }
+            }
+            if let Some(anc) = ancestor_found {
+                if let Some(root_iss) = oracle
+                    .collapsed_issues
+                    .iter_mut()
+                    .find(|i| i.code == d.code && i.root_node == anc)
+                {
+                    root_iss.collapsed_descendants += 1;
+                    added = true;
+                }
+                continue;
+            }
+        }
+
+        let kind = match d.code.as_str() {
+            "VXL-UI-CONTRAST" => "wcag_contrast_light",
+            "VXL-UI-CONTRAST-DARK" => "wcag_contrast_dark",
+            "VXL-UI-TOUCH" => "touch_target_too_small",
+            "VXL-UI-LAYER" => "invalid_z_layer",
+            "VXL-UI-TOKEN" => "undefined_design_token",
+            _ => "ui_diagnostic",
+        };
+
+        let (measured_w, measured_h) = default_boxes
+            .and_then(|boxes| boxes.iter().find(|b| b.path == d.path))
+            .map(|b| (b.w, b.h))
+            .unwrap_or((0.0, 0.0));
+
+        existing.insert((d.code.clone(), d.path.clone()));
+        oracle.collapsed_issues.push(CollapsedRenderDiffIssue {
+            code: d.code.clone(),
+            kind: kind.to_string(),
+            root_node: d.path.clone(),
+            viewports: all_viewports.clone(),
+            max_overflow_px: 0.0,
+            measured_w,
+            measured_h,
+            collapsed_descendants: 0,
+            fix_hint: d.fix_hint.clone(),
+        });
+        added = true;
+    }
+
+    if added {
+        oracle.render_diff_json = format_render_diff_json(&oracle.collapsed_issues);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3173,5 +3263,36 @@ mod tests {
         assert!(Dim::parse("NaNpx").is_none());
         assert!(Dim::parse("inf").is_none());
         assert!(Dim::parse("-inf%").is_none());
+    }
+
+    #[test]
+    fn test_render_diff_json_includes_wcag_contrast_diagnostics() {
+        let light_fail = r#"
+            tokens light { bg_card: #FFFFFF fg_low: #CBD5E1 }
+            tokens dark { bg_card: #0F172A fg_low: #F8FAFC }
+            ui LightFail {
+              col(bg: $bg_card, fg: $fg_low, pad: 16px, w: 100%) {
+                txt(label: "Faint", fg: $fg_low)
+              }
+            }
+        "#;
+        let res_light = compile_ui(light_fail).expect("parse succeeds");
+        assert!(res_light.oracle.render_diff_json.contains("\"status\":\"repair_required\""));
+        assert!(res_light.oracle.render_diff_json.contains("\"code\":\"VXL-UI-CONTRAST\""));
+        assert!(res_light.oracle.render_diff_json.contains("\"kind\":\"wcag_contrast_light\""));
+
+        let dark_fail = r#"
+            tokens light { bg_card: #FFFFFF fg_body: #0F172A }
+            tokens dark { bg_card: #0F172A fg_body: #334155 }
+            ui DarkFail {
+              col(bg: $bg_card, fg: $fg_body, pad: 16px, w: 100%) {
+                txt(label: "Dim dark", fg: $fg_body)
+              }
+            }
+        "#;
+        let res_dark = compile_ui(dark_fail).expect("parse succeeds");
+        assert!(res_dark.oracle.render_diff_json.contains("\"status\":\"repair_required\""));
+        assert!(res_dark.oracle.render_diff_json.contains("\"code\":\"VXL-UI-CONTRAST-DARK\""));
+        assert!(res_dark.oracle.render_diff_json.contains("\"kind\":\"wcag_contrast_dark\""));
     }
 }

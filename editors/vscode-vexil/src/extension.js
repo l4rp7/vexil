@@ -106,7 +106,7 @@ class VexilLspClient {
         },
         clientInfo: {
           name: 'vscode-vexil',
-          version: '1.0.0-rc1'
+          version: '1.0.0'
         }
       });
       this.sendNotification('initialized', {});

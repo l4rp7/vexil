@@ -237,7 +237,7 @@ fn eff_test() @[io, ] -> void { }
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
             .collect();
-        assert_eq!(map_labels, vec!["map_new", "map_set", "map_get", "map_has"]);
+        assert_eq!(map_labels, vec!["map_new", "map_set", "map_get", "map_has", "map_keys", "map_remove"]);
 
         // Inside `@[...]` effect row: line 6, char 20 (`fn eff_test() @[io, ] -> void { }`)
         let eff_comp = doc.complete(Position { line: 6, character: 20 });
@@ -247,7 +247,7 @@ fn eff_test() @[io, ] -> void { }
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
             .collect();
-        assert_eq!(eff_labels, vec!["io", "net", "fs", "dom", "rand", "clock"]);
+        assert_eq!(eff_labels, vec!["io", "net", "fs", "dom", "rand", "clock", "async"]);
     }
 
     #[test]

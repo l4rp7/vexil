@@ -805,7 +805,7 @@ test \"greet_ok\" {assert(true);}
         .iter()
         .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
         .collect();
-    assert_eq!(eff_labels, vec!["io", "net", "fs", "dom", "rand", "clock"]);
+    assert_eq!(eff_labels, vec!["io", "net", "fs", "dom", "rand", "clock", "async"]);
 
     // 4. general completion -> locals + v0.3 builtins + keywords
     let gen_items = msgs[4].get("result").and_then(|r| r.as_array()).unwrap();

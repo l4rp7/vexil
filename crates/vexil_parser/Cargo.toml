@@ -1,6 +1,6 @@
 [package]
 name = "vexil_parser"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Strict LL(1) + Pratt parser, GBNF/Lark exporter, canonical/--wire formatter, and human decompiler for Vexil"
 

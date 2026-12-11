@@ -1,6 +1,6 @@
 [package]
 name = "vexil_cli"
-version = "1.0.0-rc1"
+version = "1.0.0"
 edition = "2021"
 description = "Vexil (.vxl) AI-native compiler CLI, zero-dep MCP server, REPL, multi-file bundler & self-repair JSON oracle"
 
