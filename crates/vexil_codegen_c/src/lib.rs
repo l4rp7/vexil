@@ -1654,8 +1654,97 @@ VXL_MAYBE_UNUSED static inline int64_t vxl_float_to_int(double v) {
   return (int64_t)v;
 }
 VXL_MAYBE_UNUSED static inline const char* vxl_float_to_str(double v) {
-  char* out = (char*)vxl_alloc(64u);
-  snprintf(out, 64u, "%.17g", v);
+  uint64_t bits = 0ULL;
+  memcpy(&bits, &v, sizeof(bits));
+  uint64_t abs_bits = bits & 0x7fffffffffffffffULL;
+  if (abs_bits > 0x7ff0000000000000ULL) { return "nan"; }
+  if (abs_bits == 0x7ff0000000000000ULL) {
+    return (bits >> 63) ? "-inf" : "inf";
+  }
+  if (abs_bits == 0ULL) {
+    return (bits >> 63) ? "-0" : "0";
+  }
+  char buf[64];
+  int pos = 0;
+  double ax = v;
+  if (bits >> 63) {
+    buf[pos++] = '-';
+    ax = -ax;
+  }
+  int use_exp = 0;
+  int exp10 = 0;
+  if (ax >= 1e17 || ax < 1e-4) {
+    use_exp = 1;
+    while (ax >= 10.0 && exp10 < 400) { ax /= 10.0; exp10++; }
+    while (ax < 1.0 && exp10 > -400) { ax *= 10.0; exp10--; }
+  }
+  uint64_t int_part = (uint64_t)ax;
+  double rem = ax - (double)int_part;
+  uint64_t frac = (uint64_t)(rem * 1000000000.0 + 0.5);
+  if (frac >= 1000000000ULL) {
+    frac -= 1000000000ULL;
+    int_part += 1ULL;
+    if (use_exp && int_part >= 10ULL) {
+      int_part = 1ULL;
+      exp10 += 1;
+    }
+  }
+  char digits[32];
+  int dlen = 0;
+  if (int_part == 0ULL) {
+    digits[dlen++] = '0';
+  } else {
+    uint64_t u = int_part;
+    while (u > 0ULL) {
+      digits[dlen++] = (char)('0' + (u % 10ULL));
+      u /= 10ULL;
+    }
+  }
+  for (int i = dlen - 1; i >= 0; i--) {
+    buf[pos++] = digits[i];
+  }
+  if (frac > 0ULL) {
+    char fbuf[9];
+    uint64_t f = frac;
+    for (int i = 8; i >= 0; i--) {
+      fbuf[i] = (char)('0' + (f % 10ULL));
+      f /= 10ULL;
+    }
+    int fend = 9;
+    while (fend > 0 && fbuf[fend - 1] == '0') { fend--; }
+    if (fend > 0) {
+      buf[pos++] = '.';
+      for (int i = 0; i < fend; i++) {
+        buf[pos++] = fbuf[i];
+      }
+    }
+  }
+  if (use_exp) {
+    buf[pos++] = 'e';
+    if (exp10 < 0) {
+      buf[pos++] = '-';
+      exp10 = -exp10;
+    } else {
+      buf[pos++] = '+';
+    }
+    if (exp10 < 10) {
+      buf[pos++] = '0';
+      buf[pos++] = (char)('0' + exp10);
+    } else {
+      char ebuf[16];
+      int elen = 0;
+      while (exp10 > 0) {
+        ebuf[elen++] = (char)('0' + (exp10 % 10));
+        exp10 /= 10;
+      }
+      for (int i = elen - 1; i >= 0; i--) {
+        buf[pos++] = ebuf[i];
+      }
+    }
+  }
+  char* out = (char*)vxl_alloc((size_t)pos + 1u);
+  memcpy(out, buf, (size_t)pos);
+  out[pos] = '\0';
   return out;
 }
 VXL_MAYBE_UNUSED static inline int64_t vxl_str_len(const char* s) { return s ? (int64_t)strlen(s) : 0LL; }
@@ -3851,7 +3940,7 @@ mod tests {
                 assert_eq!(run.status.code(), Some(42), "{} wrong exit code", cc);
                 assert_eq!(
                     String::from_utf8_lossy(&run.stdout),
-                    "3.1415926535897931\n",
+                    "3.141592654\n",
                     "{} wrong stdout",
                     cc
                 );

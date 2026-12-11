@@ -19,7 +19,7 @@ Vexil is designed for both human readability and 1-token BPE alignment (`cl100k_
   - `float`: IEEE 754 `f64` (`double`), supported in both native C11 and WASM/WASI backends.
   - `bool`: `true` | `false`.
   - `str`: UTF-8 string literal with escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\0`).
-- **Keywords**: `fn`, `let`, `mut`, `own`, `ref`, `type`, `enum`, `new`, `if`, `else`, `while`, `for`, `in`, `match`, `return`, `break`, `continue`, `import`, `mod`, `test`, `pre`, `post`, `and`, `or`, `not`, `true`, `false`, `ui`, `theme`, `dark`, `light`, `assert`, `assert_eq`.
+- **Keywords**: `fn`, `let`, `mut`, `own`, `ref`, `type`, `enum`, `new`, `if`, `else`, `while`, `for`, `in`, `match`, `return`, `break`, `continue`, `import`, `mod`, `test`, `pre`, `post`, `and`, `or`, `not`, `true`, `false`, `ui`, `tokens`, `assert`, `assert_eq`.
 - **Canonical Formatting**: `vexil fmt` (and `--check`) formats `.vxl` modules deterministically, preserving `import`, `test`, `pre`/`post`, and string escape sequences.
 
 ---
