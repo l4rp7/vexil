@@ -293,6 +293,45 @@ pub fn bundle_file(entry_path: &Path) -> Result<BundleResult, PkgError> {
     })
 }
 
+
+fn builtin_std_by_name(name: &str) -> Option<&'static str> {
+    match name {
+        "math" => Some(include_str!("../../../std/math.vxl")),
+        "algo" => Some(include_str!("../../../std/algo.vxl")),
+        "result" => Some(include_str!("../../../std/result.vxl")),
+        "str" => Some(include_str!("../../../std/str.vxl")),
+        "collections" => Some(include_str!("../../../std/collections.vxl")),
+        "json" => Some(include_str!("../../../std/json.vxl")),
+        "http" => Some(include_str!("../../../std/http.vxl")),
+        _ => None,
+    }
+}
+
+fn builtin_std_source(path: &Path) -> Option<&'static str> {
+    let s = path.to_str()?;
+    let rest = s.strip_prefix("__vexil_std__/std/")?;
+    let name = rest.strip_suffix(".vxl").unwrap_or(rest);
+    builtin_std_by_name(name)
+}
+
+fn resolve_builtin_std(current_file: &Path, spec: &str) -> Option<PathBuf> {
+    let normalized = spec.replace('\\', "/");
+    let rest = if let Some(r) = normalized.strip_prefix("std/") {
+        r
+    } else if current_file.starts_with("__vexil_std__") {
+        let r = normalized.strip_prefix("./").unwrap_or(&normalized);
+        r.strip_prefix("std/").unwrap_or(r)
+    } else {
+        return None;
+    };
+    let name = rest.strip_suffix(".vxl").unwrap_or(rest);
+    if builtin_std_by_name(name).is_some() {
+        Some(PathBuf::from(format!("__vexil_std__/std/{}.vxl", name)))
+    } else {
+        None
+    }
+}
+
 fn dfs_resolve(
     current: &Path,
     entry_dir: &Path,
@@ -319,14 +358,18 @@ fn dfs_resolve(
         return Ok(());
     }
 
-    let raw_src = fs::read_to_string(current).map_err(|e| {
-        PkgError::new(
-            DIAG_IO,
-            format!("failed to read module `{}`: {}", current.display(), e),
-            Some(normalize_rel_path(current, entry_dir)),
-            None,
-        )
-    })?;
+    let raw_src = if let Some(embedded) = builtin_std_source(current) {
+        embedded.to_string()
+    } else {
+        fs::read_to_string(current).map_err(|e| {
+            PkgError::new(
+                DIAG_IO,
+                format!("failed to read module `{}`: {}", current.display(), e),
+                Some(normalize_rel_path(current, entry_dir)),
+                None,
+            )
+        })?
+    };
 
     let directives = parse_imports(&raw_src);
     raw_cache.insert(current.to_path_buf(), (raw_src, directives.clone()));
@@ -406,7 +449,7 @@ fn resolve_import_spec(current_file: &Path, entry_dir: &Path, spec: &str) -> Opt
             }
         }
     }
-    None
+    resolve_builtin_std(current_file, spec)
 }
 
 fn with_vxl_ext(path: &Path) -> PathBuf {
@@ -427,6 +470,9 @@ fn derive_module_name(path: &Path) -> String {
 }
 
 fn normalize_rel_path(path: &Path, base_dir: &Path) -> String {
+    if path.starts_with("__vexil_std__") {
+        return path.to_string_lossy().replace('\\', "/");
+    }
     let rel = diff_paths(path, base_dir).unwrap_or_else(|| path.to_path_buf());
     let parts: Vec<String> = rel
         .components()
