@@ -38,7 +38,7 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="badge">VEXIL v0.10.0 · ZERO-DEP RUST COMPILER · BUILT-IN MCP SERVER</div>
+    <div class="badge">VEXIL v1.0.0-rc1 · ZERO-DEP RUST COMPILER · WASM f64/STRUCTS/WASI · RFC 8259 MCP & LSP 3.17</div>
     <h1>The systems language built for AI coding agents.</h1>
     <p class="lead">Vexil (<code>.vxl</code>) pairs a 13-crate zero-dependency Rust compiler with a <strong>sub-millisecond causal self-repair JSON oracle</strong>, explicit algebraic effects, native C11 + pure WebAssembly compilation, and a built-in <code>vexil mcp</code> server for Claude Code, Cursor, and Codex.</p>
     <div class="cta-row">
@@ -53,9 +53,9 @@
   </header>
 
   <div class="grid">
-    <div class="card"><div class="metric">0.86 ms</div><div class="label">Median self-repair JSON oracle latency (352 B / 121 tokens)</div></div>
-    <div class="card"><div class="metric">100%</div><div class="label">Pass@1 auto-repair on patchable oracle cases (30/30 CLI hit rate)</div></div>
-    <div class="card"><div class="metric">254 B</div><div class="label">Standalone <code>.wasm</code> binary for <code>gcd</code> + <code>is_prime</code> + <code>count_primes</code></div></div>
+    <div class="card"><div class="metric">1.02 ms</div><div class="label">Median 60-case adversarial oracle latency (350 B / 121 tokens)</div></div>
+    <div class="card"><div class="metric">95.2%</div><div class="label">Pass@1 on 60-case adversarial eval (11,500 fuzz inputs: 0 panics)</div></div>
+    <div class="card"><div class="metric">246 B / 1.3 KB</div><div class="label">Pure <code>.wasm</code> &amp; WASI Preview 1 (<code>f64</code>, structs, strings, <code>fd_write</code>, <code>proc_exit</code>)</div></div>
     <div class="card"><div class="metric">0 deps</div><div class="label">13 pure-Rust crates, built-in <code>vexil mcp</code> &amp; <code>vexild</code> LSP</div></div>
   </div>
 
@@ -88,17 +88,19 @@
     }
   }
 }</pre>
-  <p class="lead" style="font-size:14px;margin-top:10px;">Exposes <code>vexil_check</code> (causal JSON oracle), <code>vexil_run</code>, <code>vexil_test</code>, <code>vexil_verify</code> (formal contract checker), and <code>vexil_grammar</code> (GBNF / Lark constrained decoding) over stdio JSON-RPC 2.0 with zero external dependencies.</p>
+  <p class="lead" style="font-size:14px;margin-top:10px;">Exposes 8 tools (<code>vexil_check</code>, <code>vexil_run</code>, <code>vexil_test</code>, <code>vexil_verify</code>, <code>vexil_fmt</code>, <code>vexil_build_wasm</code>, <code>vexil_ui</code>, and <code>vexil_grammar</code>) over RFC 8259 stdio JSON-RPC 2.0 with zero external dependencies.</p>
 
   <h2>Quickstart</h2>
   <pre>vexil new hello_ai
 cd hello_ai
-vexil test src/main.vxl
-vexil run src/main.vxl</pre>
+vexil check
+vexil test
+vexil run
+vexil run --target wasi</pre>
 
   <footer>
     <span>Built by <strong>Shlok Bendkule</strong> (<a href="https://github.com/l4rp7">l4rp7</a> · <a href="https://orcid.org/0009-0004-8376-4387">ORCID</a>)</span>
-    <span>MIT License · <a href="https://github.com/l4rp7/vexil/blob/main/benchmarks/ORACLE_EVAL_REPORT.md">Oracle Eval Report</a></span>
+    <span>MIT License · <a href="https://github.com/l4rp7/vexil/blob/main/benchmarks/REPORT.md">tiktoken Benchmarks</a> · <a href="https://github.com/l4rp7/vexil/blob/main/benchmarks/ORACLE_EVAL_REPORT.md">Oracle Eval Report</a></span>
   </footer>
 </div>
 <script>

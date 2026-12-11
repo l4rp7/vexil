@@ -780,7 +780,7 @@ test \"greet_ok\" {assert(true);}
             .get("serverInfo")
             .and_then(|s| s.get("version"))
             .and_then(|v| v.as_str()),
-        Some("0.4.0")
+        Some(env!("CARGO_PKG_VERSION"))
     );
 
     // 2. documentSymbol

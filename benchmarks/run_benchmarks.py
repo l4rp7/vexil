@@ -78,9 +78,10 @@ def build_tokenizer(encoding_name: str) -> TokenizerBackend:
         enc = tiktoken.get_encoding(encoding_name)
         # Smoke test
         _ = enc.encode("hello")
+        tk_ver = getattr(tiktoken, "__version__", "unknown")
         return TokenizerBackend(
             name=encoding_name,
-            mode="tiktoken",
+            mode=f"tiktoken ({tk_ver})",
             count_fn=lambda text, e=enc: len(e.encode(text, disallowed_special=())),
         )
     except Exception:
@@ -993,6 +994,8 @@ def benchmark_wasm() -> Dict:
     demo_wasm = BUILD_DIR / "demo.wasm"
     prime_vxl = BUILD_DIR / "prime_bench.vxl"
     prime_wasm = BUILD_DIR / "prime_bench.wasm"
+    wasi_vxl = ROOT / "examples" / "v11_wasm_strings_wasi.vxl"
+    wasi_wasm = BUILD_DIR / "v11_wasi.wasm"
 
     t0 = time.perf_counter_ns()
     run_cmd([str(VEXIL_BIN), "build", str(demo_vxl), "--target", "wasm", "-o", str(demo_wasm)])
@@ -1001,6 +1004,10 @@ def benchmark_wasm() -> Dict:
     t0 = time.perf_counter_ns()
     run_cmd([str(VEXIL_BIN), "build", str(prime_vxl), "--target", "wasm", "-o", str(prime_wasm)])
     prime_compile_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+
+    t0 = time.perf_counter_ns()
+    run_cmd([str(VEXIL_BIN), "build", str(wasi_vxl), "--target", "wasi", "-o", str(wasi_wasm)])
+    wasi_compile_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
 
     node_script = f"""
 const fs = require('fs');
@@ -1049,6 +1056,69 @@ console.log(JSON.stringify(out));
     data["count_primes"]["p50_ms"] = round(data["count_primes"]["p50_ms"], 3)
     data["count_primes"]["p95_ms"] = round(data["count_primes"]["p95_ms"], 3)
     data["count_primes"]["instantiate_ms"] = round(data["count_primes"]["instantiate_ms"], 3)
+
+    # Verify real node:wasi stdout parity + benchmark in-process WASI fd_write execution
+    wasi_runner = ROOT / "benchmarks" / "wasi_e2e.mjs"
+    wp_real = run_cmd(["node", "--no-warnings", str(wasi_runner), "--wasi-child", str(wasi_wasm)])
+    wasi_real_first = wp_real.stdout.strip().splitlines()[0] if wp_real.stdout.strip() else ""
+    wasi_bench_js = f"""
+const fs = require('fs');
+const buf = fs.readFileSync({json.dumps(str(wasi_wasm))});
+let mem = null;
+const dec = new TextDecoder('utf-8');
+let chunks = [];
+const imports = {{
+  wasi_snapshot_preview1: {{
+    fd_write(fd, iovs, iovsLen, nwritten) {{
+      const dv = new DataView(mem.buffer);
+      let written = 0;
+      for (let i = 0; i < iovsLen; i++) {{
+        const ptr = dv.getUint32(iovs + i * 8, true);
+        const len = dv.getUint32(iovs + i * 8 + 4, true);
+        chunks.push(dec.decode(new Uint8Array(mem.buffer, ptr, len)));
+        written += len;
+      }}
+      dv.setUint32(nwritten, written, true);
+      return 0;
+    }}
+  }}
+}};
+const tInst0 = process.hrtime.bigint();
+const mod = new WebAssembly.Module(buf);
+const inst = new WebAssembly.Instance(mod, imports);
+const tInst1 = process.hrtime.bigint();
+mem = inst.exports.memory;
+for (let i = 0; i < 5; i++) {{ chunks = []; inst.exports._start(); }}
+const times = [];
+for (let i = 0; i < 100; i++) {{
+  chunks = [];
+  const t0 = process.hrtime.bigint();
+  inst.exports._start();
+  const t1 = process.hrtime.bigint();
+  times.push(Number(t1 - t0) / 1e6);
+}}
+times.sort((a, b) => a - b);
+console.log(JSON.stringify({{
+  bytes: buf.length,
+  instantiate_ms: Number(tInst1 - tInst0) / 1e6,
+  p50_ms: times[Math.floor(times.length * 0.5)],
+  p95_ms: times[Math.min(times.length - 1, Math.floor(times.length * 0.95))],
+  first_line: chunks.join('').trim().split(String.fromCharCode(10))[0] || '',
+  iters: times.length,
+}}));
+"""
+    wb = json.loads(run_cmd(["node", "-e", wasi_bench_js]).stdout)
+    if wb["first_line"] != wasi_real_first:
+        raise RuntimeError(f"WASI stdout mismatch: in-proc={wb['first_line']!r} vs node:wasi={wasi_real_first!r}")
+    data["wasi_strings"] = {
+        "bytes": wb["bytes"],
+        "compile_ms": round(wasi_compile_ms, 2),
+        "instantiate_ms": round(wb["instantiate_ms"], 3),
+        "p50_ms": round(wb["p50_ms"], 4),
+        "p95_ms": round(wb["p95_ms"], 4),
+        "result": wasi_real_first,
+        "iters": wb["iters"],
+    }
     return data
 
 
@@ -1179,25 +1249,26 @@ def render_report(results: Dict) -> str:
             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             f"| `{chk['file']}` | {chk['runs']} | {chk['min_ms']} | **{chk['p50_ms']}** | **{chk['p95_ms']}** | {chk['max_ms']} | {chk['mean_ms']} |",
             "",
-            f"## 3. Native C23 (`learned` vs. `deterministic`) vs. `rustc -O3`",
+            f"## 3. Native C11 (`learned` vs. `deterministic`) vs. `rustc -O3`",
             "",
             f"Workload: `{nat['workload']}` (verified stdout across all 3 binaries: `{nat['verified_output']}`, {nat['runs']} runs each).",
             "",
             "| Backend | Compile (ms) | Binary Size (KB) | p50 Runtime (ms) | p95 Runtime (ms) | Mean (ms) |",
             "| :--- | ---: | ---: | ---: | ---: | ---: |",
-            f"| Vexil C23 (`--opt-policy learned`) | {nat['vexil_learned']['compile_ms']} | {nat['vexil_learned']['binary_bytes']/1024:.1f} | **{nat['vexil_learned']['p50_ms']}** | {nat['vexil_learned']['p95_ms']} | {nat['vexil_learned']['mean_ms']} |",
-            f"| Vexil C23 (`--opt-policy deterministic`) | {nat['vexil_deterministic']['compile_ms']} | {nat['vexil_deterministic']['binary_bytes']/1024:.1f} | **{nat['vexil_deterministic']['p50_ms']}** | {nat['vexil_deterministic']['p95_ms']} | {nat['vexil_deterministic']['mean_ms']} |",
+            f"| Vexil C11 (`--opt-policy learned`) | {nat['vexil_learned']['compile_ms']} | {nat['vexil_learned']['binary_bytes']/1024:.1f} | **{nat['vexil_learned']['p50_ms']}** | {nat['vexil_learned']['p95_ms']} | {nat['vexil_learned']['mean_ms']} |",
+            f"| Vexil C11 (`--opt-policy deterministic`) | {nat['vexil_deterministic']['compile_ms']} | {nat['vexil_deterministic']['binary_bytes']/1024:.1f} | **{nat['vexil_deterministic']['p50_ms']}** | {nat['vexil_deterministic']['p95_ms']} | {nat['vexil_deterministic']['mean_ms']} |",
             f"| `rustc -C opt-level=3` | {nat['rustc_o3']['compile_ms']} | {nat['rustc_o3']['binary_bytes']/1024:.1f} | **{nat['rustc_o3']['p50_ms']}** | {nat['rustc_o3']['p95_ms']} | {nat['rustc_o3']['mean_ms']} |",
             "",
             f"- **Speed ratio (`learned` / `rustc -O3`)**: `{nat['learned_vs_rustc_ratio']}x` (values <= 1.0x mean Vexil is faster or equal).",
             f"- **Binary size advantage**: Vexil native binary is **{nat['rustc_o3']['binary_bytes'] / nat['vexil_learned']['binary_bytes']:.1f}x smaller** than `rustc -O3`.",
             "",
-            "## 4. Direct WASM 2.0 Binary Size & Node.js V8 Execution",
+            "## 4. Direct WASM & WASI Preview 1 Binary Size & Node.js V8 Execution",
             "",
             "| WASM Module / Export | Compile (ms) | Binary Size (bytes) | V8 Instantiate (ms) | p50 Exec (ms) | p95 Exec (ms) | Verified Result |",
             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             f"| `demo.wasm` (`fib(40)`) | {wasm['fib_40']['compile_ms']} | **{wasm['fib_40']['bytes']}** | {wasm['fib_40']['instantiate_ms']} | {wasm['fib_40']['p50_ms']} | {wasm['fib_40']['p95_ms']} | `{wasm['fib_40']['result']}` |",
             f"| `prime_bench.wasm` (`count_primes({COMPUTE_LIMIT})`) | {wasm['count_primes']['compile_ms']} | **{wasm['count_primes']['bytes']}** | {wasm['count_primes']['instantiate_ms']} | {wasm['count_primes']['p50_ms']} | {wasm['count_primes']['p95_ms']} | `{wasm['count_primes']['result']}` |",
+            f"| `v11_wasi.wasm` (`_start` + WASI `fd_write` strings) | {wasm['wasi_strings']['compile_ms']} | **{wasm['wasi_strings']['bytes']}** | {wasm['wasi_strings']['instantiate_ms']} | {wasm['wasi_strings']['p50_ms']} | {wasm['wasi_strings']['p95_ms']} | `{wasm['wasi_strings']['result']}` |",
             "",
             "## 5. JSON Self-Repair Oracle vs. Raw `rustc` Error Output",
             "",
@@ -1208,7 +1279,7 @@ def render_report(results: Dict) -> str:
             "",
             f"- **Oracle vs. `rustc` note**: Vexil's JSON oracle reports all **{ora['vexil_oracle']['roots']} multi-phase roots**, suppresses **{ora['vexil_oracle']['cascades_suppressed']} cascading errors**, and embeds **{ora['vexil_oracle']['verified_patches']} machine-applicable `verified: true` byte-span patches** in a single pass ({ora['vexil_oracle']['o200k_base_tokens']} `o200k_base` / {ora['vexil_oracle']['cl100k_base_tokens']} `cl100k_base` tokens; delta vs. single-phase `rustc` abort: {ora['token_reduction_o200k_pct']:+.1f}% `o200k_base`, {ora['token_reduction_cl100k_pct']:+.1f}% `cl100k_base`).",
             "",
-            "## 6. Agent Skill Prompt-Caching Token Budget (`skill/SKILL.md` v0.2)",
+            "## 6. Agent Skill Prompt-Caching Token Budget (`skill/SKILL.md` v0.11)",
             "",
             "| File | Bytes | Lines | `o200k_base` Tokens | `cl100k_base` Tokens | Target Window | Status |",
             "| :--- | ---: | ---: | ---: | ---: | :---: | :---: |",
@@ -1235,8 +1306,12 @@ def main() -> int:
         shutil.rmtree(BUILD_DIR)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
 
+    require_tiktoken = "--require-tiktoken" in sys.argv
     o200k = build_tokenizer("o200k_base")
     cl100k = build_tokenizer("cl100k_base")
+    if require_tiktoken and (not o200k.mode.startswith("tiktoken") or not cl100k.mode.startswith("tiktoken")):
+        print(f"ERROR: --require-tiktoken set, got o200k={o200k.mode}, cl100k={cl100k.mode}", file=sys.stderr)
+        return 1
 
     _hp = run_cmd([str(VEXIL_BIN), "--help"], check=False)
     vexil_ver = (_hp.stdout or _hp.stderr).splitlines()[0].strip()
@@ -1249,7 +1324,7 @@ def main() -> int:
     print("[2/6] Measuring live `vexil check --json` latency (50 runs)...")
     check_res = benchmark_check_latency(runs=50)
 
-    print("[3/6] Benchmarking native C23 (learned vs deterministic) vs rustc -O3...")
+    print("[3/6] Benchmarking native C11 (learned vs deterministic) vs rustc -O3...")
     native_res = benchmark_native_runtime(runs=10)
 
     print("[4/6] Benchmarking direct WASM 2.0 binary size & Node.js V8 execution...")
@@ -1258,7 +1333,7 @@ def main() -> int:
     print("[5/6] Comparing JSON Self-Repair Oracle vs raw rustc stderr...")
     oracle_res = benchmark_oracle(o200k, cl100k)
 
-    print("[6/6] Verifying skill/SKILL.md v0.2 token budget (1,050-1,750)...")
+    print("[6/6] Verifying skill/SKILL.md v0.11 token budget (1,050-1,750)...")
     skill_res = benchmark_skill_tokens(o200k, cl100k)
 
     results = {

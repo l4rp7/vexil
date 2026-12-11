@@ -41,6 +41,11 @@ pub fn verify_module(m: &Module) -> Vec<VerifyReport> {
 
 fn refine_env_from_pre(pre: &Expr, env: &mut HashMap<String, Interval>) {
     if let ExprKind::Binary { op, lhs, rhs } = &pre.kind {
+        if *op == BinOp::And {
+            refine_env_from_pre(lhs, env);
+            refine_env_from_pre(rhs, env);
+            return;
+        }
         match (&lhs.kind, &rhs.kind) {
             (ExprKind::Var(v), ExprKind::Int(c)) => {
                 let entry = env.entry(v.clone()).or_insert_with(Interval::top);
@@ -49,21 +54,36 @@ fn refine_env_from_pre(pre: &Expr, env: &mut HashMap<String, Interval>) {
                     BinOp::Ge => entry.lo = entry.lo.max(*c),
                     BinOp::Lt => entry.hi = entry.hi.min(c.saturating_sub(1)),
                     BinOp::Le => entry.hi = entry.hi.min(*c),
+                    BinOp::Eq => {
+                        entry.lo = entry.lo.max(*c);
+                        entry.hi = entry.hi.min(*c);
+                    }
                     BinOp::Ne if *c == 0 => {
                         if entry.lo == 0 { entry.lo = 1; }
+                        else if entry.hi == 0 { entry.hi = -1; }
                     }
                     _ => {}
                 }
             }
-            (ExprKind::Binary { op: BinOp::And, lhs: a, rhs: b }, _) if *op == BinOp::And => {
-                refine_env_from_pre(a, env);
-                refine_env_from_pre(b, env);
+            (ExprKind::Int(c), ExprKind::Var(v)) => {
+                let entry = env.entry(v.clone()).or_insert_with(Interval::top);
+                match op {
+                    BinOp::Lt => entry.lo = entry.lo.max(c.saturating_add(1)),
+                    BinOp::Le => entry.lo = entry.lo.max(*c),
+                    BinOp::Gt => entry.hi = entry.hi.min(c.saturating_sub(1)),
+                    BinOp::Ge => entry.hi = entry.hi.min(*c),
+                    BinOp::Eq => {
+                        entry.lo = entry.lo.max(*c);
+                        entry.hi = entry.hi.min(*c);
+                    }
+                    BinOp::Ne if *c == 0 => {
+                        if entry.lo == 0 { entry.lo = 1; }
+                        else if entry.hi == 0 { entry.hi = -1; }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
-        }
-        if *op == BinOp::And {
-            refine_env_from_pre(lhs, env);
-            refine_env_from_pre(rhs, env);
         }
     }
 }
@@ -74,7 +94,7 @@ fn eval_interval(expr: &Expr, env: &HashMap<String, Interval>, proven: &mut usiz
         ExprKind::Var(n) => *env.get(n).unwrap_or(&Interval::top()),
         ExprKind::Unary { op: UnOp::Neg, expr } => {
             let i = eval_interval(expr, env, proven, warnings);
-            Interval { lo: -i.hi, hi: -i.lo }
+            Interval { lo: i.hi.saturating_neg(), hi: i.lo.saturating_neg() }
         }
         ExprKind::Binary { op, lhs, rhs } => {
             let a = eval_interval(lhs, env, proven, warnings);
@@ -148,8 +168,10 @@ fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, pro
             Stmt::Return { value: Some(v), .. } | Stmt::ExprStmt { expr: v, .. } => {
                 let _ = eval_interval(v, env, proven, warnings);
             }
-            Stmt::If { then_body, else_body, .. } => {
+            Stmt::If { cond, then_body, else_body, .. } => {
+                let _ = eval_interval(cond, env, proven, warnings);
                 let mut e1 = env.clone();
+                refine_env_from_pre(cond, &mut e1);
                 let mut e2 = env.clone();
                 check_stmts_interval(then_body, &mut e1, proven, warnings);
                 check_stmts_interval(else_body, &mut e2, proven, warnings);
@@ -229,8 +251,8 @@ fn eval_expr_rt(m: &Module, e: &Expr, env: &HashMap<String, Val>, fuel: &mut usi
                 (BinOp::Add, Val::Int(a), Val::Int(b)) => Some(Val::Int(a.wrapping_add(b))),
                 (BinOp::Sub, Val::Int(a), Val::Int(b)) => Some(Val::Int(a.wrapping_sub(b))),
                 (BinOp::Mul, Val::Int(a), Val::Int(b)) => Some(Val::Int(a.wrapping_mul(b))),
-                (BinOp::Div, Val::Int(a), Val::Int(b)) if b != 0 => Some(Val::Int(a / b)),
-                (BinOp::Mod, Val::Int(a), Val::Int(b)) if b != 0 => Some(Val::Int(a % b)),
+                (BinOp::Div, Val::Int(a), Val::Int(b)) if b != 0 => a.checked_div(b).map(Val::Int),
+                (BinOp::Mod, Val::Int(a), Val::Int(b)) if b != 0 => a.checked_rem(b).map(Val::Int),
                 (BinOp::Eq, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a == b)),
                 (BinOp::Ne, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a != b)),
                 (BinOp::Lt, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a < b)),
@@ -676,5 +698,93 @@ mod tests {
         assert!(reports[0].tier1_warnings.is_empty());
         assert!(reports[0].counterexample.is_none());
         assert!(reports[0].tier3_cases_tested > 0);
+    }
+
+    #[test]
+    fn verify_flipped_precondition_and_if_branch_refinement() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let m = Module {
+            name: Some("v_flip".into()),
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "safe_div_flipped".into(),
+                params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                        rhs: Box::new(Expr { kind: ExprKind::Var("x".into()), span: sp }),
+                    },
+                    span: sp,
+                }],
+                post_conds: vec![],
+                body: vec![Stmt::Return {
+                    value: Some(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Div,
+                            lhs: Box::new(Expr { kind: ExprKind::Int(100), span: sp }),
+                            rhs: Box::new(Expr { kind: ExprKind::Var("x".into()), span: sp }),
+                        },
+                        span: sp,
+                    }),
+                    span: sp,
+                }],
+                span: sp,
+            }],
+        };
+        let reports = verify_module(&m);
+        assert_eq!(reports[0].tier1_div_checks_proven, 1);
+        assert!(reports[0].tier1_warnings.is_empty());
+    }
+
+    #[test]
+    fn verify_i64_min_neg_and_counterexample_witness() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let mut env = HashMap::new();
+        env.insert("x".into(), Interval { lo: i64::MIN, hi: i64::MIN });
+        let neg_expr = Expr {
+            kind: ExprKind::Unary {
+                op: UnOp::Neg,
+                expr: Box::new(Expr { kind: ExprKind::Var("x".into()), span: sp }),
+            },
+            span: sp,
+        };
+        let mut proven = 0;
+        let mut warnings = Vec::new();
+        let iv = eval_interval(&neg_expr, &env, &mut proven, &mut warnings);
+        assert_eq!(iv.lo, i64::MAX);
+
+        let m = Module {
+            name: Some("v_cex".into()),
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "bad_abs".into(),
+                params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Ge,
+                        lhs: Box::new(Expr { kind: ExprKind::Var("result".into()), span: sp }),
+                        rhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                    },
+                    span: sp,
+                }],
+                body: vec![Stmt::Return { value: Some(Expr { kind: ExprKind::Var("x".into()), span: sp }), span: sp }],
+                span: sp,
+            }],
+        };
+        let reports = verify_module(&m);
+        assert!(reports[0].counterexample.is_some());
+        let (witness, ret) = reports[0].counterexample.as_ref().unwrap();
+        assert_eq!(witness[0].0, "x");
+        assert!(witness[0].1 < 0 && *ret < 0);
     }
 }

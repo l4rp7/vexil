@@ -71,7 +71,7 @@
       "patterns": [
         {
           "name": "entity.name.tag.effect.vexil",
-          "match": "\\b(?:io|net|fs|dom|rand|clock)\\b"
+          "match": "\\b(?:io|net|fs|dom|rand|clock|async|pure|alloc|ffi)\\b"
         },
         {
           "name": "variable.parameter.effect.vexil",

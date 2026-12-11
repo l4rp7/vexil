@@ -3,6 +3,8 @@
 //!
 //! Compatible with `rustc 1.63.0` and uses only the Rust standard library.
 
+pub mod manifest;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -373,12 +375,18 @@ fn resolve_import_spec(current_file: &Path, entry_dir: &Path, spec: &str) -> Opt
             candidates.push(base.join("mod.vxl"));
         }
     } else {
-        // Bare module name: search sibling dir, entry dir, and entry_dir/vexil_modules
-        let search_roots = [
+        // Bare module or `std/*`: search sibling dir, entry dir, vexil_modules, and std roots
+        let mut search_roots = vec![
             current_dir.to_path_buf(),
             entry_dir.to_path_buf(),
             entry_dir.join("vexil_modules"),
+            entry_dir.join("std"),
+            entry_dir.join(".."),
+            entry_dir.join("../.."),
         ];
+        if let Ok(std_env) = std::env::var("VEXIL_STD_DIR") {
+            search_roots.push(PathBuf::from(std_env));
+        }
         for root in &search_roots {
             let direct = root.join(spec);
             if direct.extension().is_some() {

@@ -304,6 +304,9 @@ impl<'a> JsonParser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err(self.err("incomplete \\uXXXX escape"));
         }
+        if !self.bytes[self.pos..self.pos + 4].iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.err("invalid hex in \\uXXXX"));
+        }
         let s = &self.src[self.pos..self.pos + 4];
         let val = u16::from_str_radix(s, 16).map_err(|_| self.err("invalid hex in \\uXXXX"))?;
         self.pos += 4;

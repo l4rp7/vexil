@@ -10,11 +10,16 @@ pub struct Span {
 
 impl Span {
     pub fn merge(self, other: Span) -> Span {
+        let (line, col) = if self.start <= other.start {
+            (self.line, self.col)
+        } else {
+            (other.line, other.col)
+        };
         Span {
             start: self.start.min(other.start),
             end: self.end.max(other.end),
-            line: self.line.min(other.line),
-            col: if self.start <= other.start { self.col } else { other.col },
+            line,
+            col,
         }
     }
 }
@@ -63,6 +68,8 @@ pub enum TokenKind {
     // Literals & Identifiers
     Ident(String),
     IntLit(i64),
+    /// Exact magnitude `9223372036854775808` (`|i64::MIN|`), valid only when immediately negated.
+    IntMinLit,
     FloatLit(f64),
     StrLit(String),
 
@@ -138,8 +145,12 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
         }
         // Line comment //
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
+            while i < len {
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '\n' {
+                    break;
+                }
+                i += ch.len_utf8();
                 col += 1;
             }
             continue;
@@ -152,25 +163,26 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
             i += 2;
             col += 2;
             let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            while i < len {
+                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                     i += 2;
                     col += 2;
                     closed = true;
                     break;
                 }
-                if bytes[i] == b'\n' {
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '\n' {
                     line += 1;
                     col = 1;
                 } else {
                     col += 1;
                 }
-                i += 1;
+                i += ch.len_utf8();
             }
             if !closed {
                 errors.push(LexError {
                     message: "unterminated block comment".to_string(),
-                    span: Span { start, end: i, line: start_line, col: start_col },
+                    span: Span { start, end: len, line: start_line, col: start_col },
                 });
             }
             continue;
@@ -180,42 +192,69 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
         let start_line = line;
         let start_col = col;
 
-        // String literal
+        // String literal (full UTF-8 safe decoding + strict escape validation)
         if b == b'"' {
             i += 1;
             col += 1;
             let mut out = String::new();
             let mut terminated = false;
             while i < len {
-                let c = bytes[i];
-                if c == b'"' {
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '"' {
                     i += 1;
                     col += 1;
                     terminated = true;
                     break;
                 }
-                if c == b'\\' && i + 1 < len {
+                if ch == '\\' {
+                    let esc_start = i;
+                    let esc_line = line;
+                    let esc_col = col;
                     i += 1;
                     col += 1;
-                    match bytes[i] {
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        other => out.push(other as char),
+                    if i < len {
+                        let esc = src[i..].chars().next().unwrap();
+                        let esc_len = esc.len_utf8();
+                        match esc {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'r' => out.push('\r'),
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '0' => out.push('\0'),
+                            '\'' => out.push('\''),
+                            other => {
+                                errors.push(LexError {
+                                    message: format!("invalid escape sequence `\\{}`", other),
+                                    span: Span {
+                                        start: esc_start,
+                                        end: i + esc_len,
+                                        line: esc_line,
+                                        col: esc_col,
+                                    },
+                                });
+                                out.push(other);
+                            }
+                        }
+                        i += esc_len;
+                        if esc == '\n' {
+                            line += 1;
+                            col = 1;
+                        } else {
+                            col += 1;
+                        }
+                    } else {
+                        break;
                     }
-                    i += 1;
-                    col += 1;
                 } else {
-                    if c == b'\n' {
+                    if ch == '\n' {
                         line += 1;
                         col = 1;
                     } else {
                         col += 1;
                     }
-                    out.push(c as char);
-                    i += 1;
+                    out.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             let span = Span { start, end: i, line: start_line, col: start_col };
@@ -227,9 +266,10 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
             continue;
         }
 
-        // Number literal
+        // Number literal (int, i64::MIN magnitude, float, scientific notation)
         if b.is_ascii_digit() {
             let mut is_float = false;
+            let mut bad_exp = false;
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                 i += 1;
                 col += 1;
@@ -243,17 +283,70 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
                     col += 1;
                 }
             }
+            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                is_float = true;
+                i += 1;
+                col += 1;
+                if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                    col += 1;
+                }
+                let mut exp_digits = 0usize;
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    if bytes[i].is_ascii_digit() {
+                        exp_digits += 1;
+                    }
+                    i += 1;
+                    col += 1;
+                }
+                if exp_digits == 0 {
+                    bad_exp = true;
+                }
+            }
             let raw: String = src[start..i].chars().filter(|&c| c != '_').collect();
             let span = Span { start, end: i, line: start_line, col: start_col };
             if is_float {
-                match raw.parse::<f64>() {
-                    Ok(v) => tokens.push(Token { kind: TokenKind::FloatLit(v), span }),
-                    Err(_) => errors.push(LexError { message: format!("invalid float literal `{}`", raw), span }),
+                if bad_exp {
+                    errors.push(LexError {
+                        message: format!("invalid float literal `{}`: missing exponent digits", raw),
+                        span,
+                    });
+                    tokens.push(Token { kind: TokenKind::FloatLit(0.0), span });
+                } else {
+                    match raw.parse::<f64>() {
+                        Ok(v) if v.is_finite() => {
+                            tokens.push(Token { kind: TokenKind::FloatLit(v), span });
+                        }
+                        Ok(_) => {
+                            errors.push(LexError {
+                                message: format!("float literal `{}` overflows f64", raw),
+                                span,
+                            });
+                            tokens.push(Token { kind: TokenKind::FloatLit(0.0), span });
+                        }
+                        Err(_) => {
+                            errors.push(LexError {
+                                message: format!("invalid float literal `{}`", raw),
+                                span,
+                            });
+                            tokens.push(Token { kind: TokenKind::FloatLit(0.0), span });
+                        }
+                    }
                 }
             } else {
                 match raw.parse::<i64>() {
                     Ok(v) => tokens.push(Token { kind: TokenKind::IntLit(v), span }),
-                    Err(_) => errors.push(LexError { message: format!("invalid int literal `{}`", raw), span }),
+                    Err(_) => {
+                        if raw == "9223372036854775808" {
+                            tokens.push(Token { kind: TokenKind::IntMinLit, span });
+                        } else {
+                            errors.push(LexError {
+                                message: format!("integer literal `{}` overflows i64", raw),
+                                span,
+                            });
+                            tokens.push(Token { kind: TokenKind::IntLit(0), span });
+                        }
+                    }
                 }
             }
             continue;
@@ -370,10 +463,11 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
                 span: Span { start, end: i, line: start_line, col: start_col },
             });
         } else {
-            i += 1;
+            let ch = src[i..].chars().next().unwrap();
+            i += ch.len_utf8();
             col += 1;
             errors.push(LexError {
-                message: format!("unexpected character `{}`", b as char),
+                message: format!("unexpected character `{}`", ch),
                 span: Span { start, end: i, line: start_line, col: start_col },
             });
         }
@@ -411,5 +505,106 @@ mod tests {
         assert!(toks.iter().any(|t| t.kind == TokenKind::Ident("Map".into())));
         assert!(toks.iter().any(|t| t.kind == TokenKind::Ident("Some".into())));
         assert!(toks.iter().any(|t| t.kind == TokenKind::Ident("Ok".into())));
+    }
+
+    #[test]
+    fn lex_utf8_strings_preserve_multibyte_and_emoji() {
+        let src = "\"héllo 🚀 日本語\" x";
+        let (toks, errs) = tokenize(src);
+        assert!(errs.is_empty(), "unexpected lex errors: {:?}", errs);
+        assert_eq!(toks[0].kind, TokenKind::StrLit("héllo 🚀 日本語".into()));
+        assert_eq!(toks[1].kind, TokenKind::Ident("x".into()));
+        // '"' + 11 unicode chars + '"' + ' ' = 14 chars -> col 15
+        assert_eq!(toks[1].span.col, 15);
+    }
+
+    #[test]
+    fn lex_utf8_unexpected_char_emits_single_char_boundary_error() {
+        let src = "let x = 🚀;";
+        let (toks, errs) = tokenize(src);
+        assert_eq!(errs.len(), 1, "expected 1 error for emoji, got: {:?}", errs);
+        assert!(errs[0].message.contains('🚀'));
+        // Span must be valid UTF-8 char boundaries
+        assert_eq!(&src[errs[0].span.start..errs[0].span.end], "🚀");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Semi));
+    }
+
+    #[test]
+    fn lex_unterminated_block_comment_consumes_to_eof() {
+        for src in &["/* abc", "/* *", "/* \"", "/* héllo 🚀"] {
+            let (toks, errs) = tokenize(src);
+            assert_eq!(errs.len(), 1, "src={:?}, errs={:?}", src, errs);
+            assert_eq!(errs[0].message, "unterminated block comment");
+            assert_eq!(errs[0].span.end, src.len());
+            assert_eq!(toks.len(), 1, "leaked tokens on {:?}: {:?}", src, toks);
+            assert_eq!(toks[0].kind, TokenKind::Eof);
+        }
+    }
+
+    #[test]
+    fn lex_escape_sequences_valid_and_invalid() {
+        let (toks, errs) = tokenize("\"a\\nb\\tc\\r\\\"\\\\\\0\\'\"");
+        assert!(errs.is_empty(), "errs: {:?}", errs);
+        assert_eq!(toks[0].kind, TokenKind::StrLit("a\nb\tc\r\"\\\0'".into()));
+
+        let (toks2, errs2) = tokenize("\"bad\\qand\\é\"");
+        assert_eq!(errs2.len(), 2, "errs: {:?}", errs2);
+        assert!(errs2[0].message.contains("\\q"));
+        assert!(errs2[1].message.contains("\\é"));
+        assert!(matches!(toks2[0].kind, TokenKind::StrLit(_)));
+    }
+
+    #[test]
+    fn lex_escaped_newline_updates_line_and_col() {
+        let src = "\"a\\\nb\" x";
+        let (toks, errs) = tokenize(src);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(toks[1].kind, TokenKind::Ident("x".into()));
+        assert_eq!(toks[1].span.line, 2);
+        assert_eq!(toks[1].span.col, 4);
+    }
+
+    #[test]
+    fn lex_i64_max_min_magnitude_and_overflow() {
+        let (toks, errs) = tokenize("9223372036854775807 -9223372036854775808 99999999999999999999999");
+        assert_eq!(errs.len(), 1, "expected 1 overflow error, got: {:?}", errs);
+        assert!(errs[0].message.contains("overflows i64"));
+        assert_eq!(toks[0].kind, TokenKind::IntLit(i64::MAX));
+        assert_eq!(toks[1].kind, TokenKind::Minus);
+        assert_eq!(toks[2].kind, TokenKind::IntMinLit);
+        assert_eq!(toks[3].kind, TokenKind::IntLit(0)); // recovery token
+    }
+
+    #[test]
+    fn lex_float_scientific_notation_and_overflow() {
+        let (toks, errs) = tokenize("1e5 1.5e-3 2.5E+2 1e400 1e");
+        assert_eq!(errs.len(), 2, "errs: {:?}", errs);
+        assert!(errs[0].message.contains("overflows f64"));
+        assert!(errs[1].message.contains("missing exponent digits"));
+        assert_eq!(toks[0].kind, TokenKind::FloatLit(1e5));
+        assert_eq!(toks[1].kind, TokenKind::FloatLit(1.5e-3));
+        assert_eq!(toks[2].kind, TokenKind::FloatLit(250.0));
+        assert_eq!(toks[3].kind, TokenKind::FloatLit(0.0));
+        assert_eq!(toks[4].kind, TokenKind::FloatLit(0.0));
+    }
+
+    #[test]
+    fn lex_empty_whitespace_and_unterminated_backslash_str() {
+        let (toks, errs) = tokenize("");
+        assert!(errs.is_empty());
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].kind, TokenKind::Eof);
+
+        let (toks2, errs2) = tokenize("   \n\t// comment 🚀\n");
+        assert!(errs2.is_empty());
+        assert_eq!(toks2.len(), 1);
+        assert_eq!(toks2[0].kind, TokenKind::Eof);
+
+        for bad in &["\"abc\\", "\"abc\\\""] {
+            let (t, e) = tokenize(bad);
+            assert_eq!(e.len(), 1, "bad={:?}, e={:?}", bad, e);
+            assert_eq!(e[0].message, "unterminated string literal");
+            assert_eq!(t.len(), 1);
+        }
     }
 }

@@ -1,0 +1,60 @@
+mod v11_wasm_strings_wasi;
+
+fn greet(name: str, ver: int) -> str {
+	let head = str_concat("Hello, ", name);
+	let tag = str_concat(" #", int_to_str(ver));
+	return str_concat(head, tag);
+}
+
+fn slice_word(s: str, lo: int, hi: int) -> str {
+	return str_slice(s, lo, hi);
+}
+
+fn has_tag(s: str, needle: str) -> bool {
+	return str_contains(s, needle);
+}
+
+fn check_label(a: str, b: str) -> bool {
+	return str_eq(a, b) and a == b;
+}
+
+fn measure_len(s: str) -> int {
+	return str_len(s);
+}
+
+fn format_num(n: int) -> str {
+	return int_to_str(n);
+}
+
+fn repeat_grow(n: int) -> int {
+	mut acc = "vxl";
+	mut i = 0;
+	while i < n {
+		acc = str_concat(acc, acc);
+		i = i + 1;
+	}
+	return str_len(acc);
+}
+
+fn main() @[io] -> void {
+	let msg = greet("Vexil", 11);
+	println(msg);
+	println(slice_word(msg, 7, 12));
+	println(format_num(-42));
+	println(format_num(0));
+	print(measure_len(msg));
+}
+
+test "v11_wasm_strings_parity" {
+	let g = greet("Vexil", 11);
+	assert(check_label(g, "Hello, Vexil #11"));
+	assert(measure_len(g) == 16);
+	assert(has_tag(g, "Vexil"));
+	assert(not has_tag(g, "Rust"));
+	assert(str_eq(slice_word(g, 7, 12), "Vexil"));
+	assert(str_eq(slice_word(g, -5, 5), "Hello"));
+	assert(str_eq(slice_word(g, 10, 999), "il #11"));
+	assert(str_eq(format_num(0), "0"));
+	assert(str_eq(format_num(-42), "-42"));
+	assert(repeat_grow(4) == 48);
+}

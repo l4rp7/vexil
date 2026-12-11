@@ -1,120 +1,67 @@
 //! Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`vexil mcp`).
-//! Exposes Vexil's sub-millisecond self-repair JSON oracle, compiler, test runner, formal verifier,
-//! and constrained-decoding grammars directly to Claude Code, Cursor, Codex, Windsurf, and Gemini CLI.
+//! Supports both NDJSON and `Content-Length` framing with strict RFC 8259 JSON parsing.
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vexil_ir::{optimize_module, OptPolicyMode};
 
+#[cfg(not(test))]
+use crate::json::{parse_json, JsonValue};
+#[cfg(test)]
+use crate::json::{parse_json, JsonValue};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
 
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+const ERR_PARSE: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+
+fn jsonrpc_result(id: JsonValue, result: JsonValue) -> String {
+    JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".to_string())),
+        ("id", id),
+        ("result", result),
+    ])
+    .to_json_string()
 }
 
-/// Minimal zero-dep JSON string extractor for a top-level or nested key `"key": "value"`.
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let mut search_from = 0usize;
-    while let Some(pos) = json[search_from..].find(&needle) {
-        let abs = search_from + pos + needle.len();
-        let rest = json[abs..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val_part = after_colon.trim_start();
-            if val_part.starts_with('"') {
-                let mut chars = val_part[1..].chars();
-                let mut res = String::new();
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        match chars.next() {
-                            Some('"') => res.push('"'),
-                            Some('\\') => res.push('\\'),
-                            Some('/') => res.push('/'),
-                            Some('n') => res.push('\n'),
-                            Some('r') => res.push('\r'),
-                            Some('t') => res.push('\t'),
-                            Some('u') => {
-                                let hex: String = chars.by_ref().take(4).collect();
-                                if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                    if let Some(uc) = char::from_u32(code) {
-                                        res.push(uc);
-                                    }
-                                }
-                            }
-                            Some(other) => res.push(other),
-                            None => break,
-                        }
-                    } else if c == '"' {
-                        return Some(res);
-                    } else {
-                        res.push(c);
-                    }
-                }
-            }
-        }
-        search_from = abs;
-    }
-    None
+fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> String {
+    JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".to_string())),
+        ("id", id),
+        (
+            "error",
+            JsonValue::object(vec![
+                ("code", JsonValue::Int(code)),
+                ("message", JsonValue::Str(message.to_string())),
+            ]),
+        ),
+    ])
+    .to_json_string()
 }
 
-/// Extract raw JSON `id` token (integer or quoted string) for JSON-RPC 2.0 replies.
-fn extract_json_id(json: &str) -> Option<String> {
-    let needle = "\"id\"";
-    let pos = json.find(needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let after = rest.strip_prefix(':')?.trim_start();
-    if after.starts_with('"') {
-        let mut end = 1usize;
-        let bytes = after.as_bytes();
-        let mut esc = false;
-        while end < bytes.len() {
-            if esc {
-                esc = false;
-            } else if bytes[end] == b'\\' {
-                esc = true;
-            } else if bytes[end] == b'"' {
-                return Some(after[..=end].to_string());
-            }
-            end += 1;
-        }
-        None
-    } else if after.starts_with("null") {
-        Some("null".to_string())
-    } else {
-        let tok: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if tok.is_empty() { None } else { Some(tok) }
+fn load_source_from_args(args: Option<&JsonValue>) -> Result<String, String> {
+    let args = args.ok_or_else(|| "missing `arguments` object".to_string())?;
+    if let Some(src) = args
+        .get("source")
+        .or_else(|| args.get("code"))
+        .and_then(|v| v.as_str())
+    {
+        return Ok(src.to_string());
     }
-}
-
-fn load_source_arg(line: &str) -> Result<String, String> {
-    if let Some(src) = extract_json_string(line, "source") {
-        return Ok(src);
-    }
-    if let Some(path) = extract_json_string(line, "path") {
-        let raw = fs::read_to_string(&path).map_err(|e| format!("failed to read `{}`: {}", path, e))?;
+    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {}", path, e))?;
         if vexil_pkg::parse_imports(&raw).is_empty() {
             return Ok(raw);
         }
-        return vexil_pkg::bundle_file(Path::new(&path))
+        return vexil_pkg::bundle_file(Path::new(path))
             .map(|b| b.bundled_source)
             .map_err(|e| format!("[{}] {}", e.code, e.message));
     }
@@ -138,7 +85,11 @@ fn run_compiled_vxl(src: &str, test_mode: bool) -> (bool, String) {
     if let Err(e) = fs::write(&c_path, &c_code) {
         return (false, format!("failed to write temporary C file: {}", e));
     }
-    let cc = if Command::new("clang").arg("--version").output().is_ok() { "clang" } else { "gcc" };
+    let cc = if Command::new("clang").arg("--version").output().is_ok() {
+        "clang"
+    } else {
+        "gcc"
+    };
     let build = Command::new(cc)
         .args(&["-std=gnu11", "-O2", "-pthread", &c_path, "-o", &bin_path])
         .output();
@@ -165,7 +116,14 @@ fn run_compiled_vxl(src: &str, test_mode: bool) -> (bool, String) {
         }
         Ok(out) => {
             let _ = fs::remove_file(&bin_path);
-            (false, format!("{} compile failed:\n{}", cc, String::from_utf8_lossy(&out.stderr)))
+            (
+                false,
+                format!(
+                    "{} compile failed:\n{}",
+                    cc,
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
         }
         Err(e) => {
             let _ = fs::remove_file(&bin_path);
@@ -174,9 +132,9 @@ fn run_compiled_vxl(src: &str, test_mode: bool) -> (bool, String) {
     }
 }
 
-fn dispatch_tool(name: &str, raw_request: &str) -> (bool, String) {
+fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
     match name {
-        "vexil_check" => match load_source_arg(raw_request) {
+        "vexil_check" => match load_source_from_args(args) {
             Ok(src) => {
                 let (_m, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&src);
                 let json = vexil_typeck::format_oracle_json(&src, &res, &pre_errs);
@@ -185,15 +143,15 @@ fn dispatch_tool(name: &str, raw_request: &str) -> (bool, String) {
             }
             Err(e) => (false, e),
         },
-        "vexil_run" => match load_source_arg(raw_request) {
+        "vexil_run" => match load_source_from_args(args) {
             Ok(src) => run_compiled_vxl(&src, false),
             Err(e) => (false, e),
         },
-        "vexil_test" => match load_source_arg(raw_request) {
+        "vexil_test" => match load_source_from_args(args) {
             Ok(src) => run_compiled_vxl(&src, true),
             Err(e) => (false, e),
         },
-        "vexil_verify" => match load_source_arg(raw_request) {
+        "vexil_verify" => match load_source_from_args(args) {
             Ok(src) => {
                 let (module, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&src);
                 if !pre_errs.is_empty() || !res.diagnostics.is_empty() {
@@ -205,17 +163,23 @@ fn dispatch_tool(name: &str, raw_request: &str) -> (bool, String) {
                 for r in &reports {
                     lines.push(format!(
                         "[VERIFY] fn `{}`: tier1_div_proven={}, tier1_warnings={}, tier3_tested={}",
-                        r.fn_name, r.tier1_div_checks_proven, r.tier1_warnings.len(), r.tier3_cases_tested
+                        r.fn_name,
+                        r.tier1_div_checks_proven,
+                        r.tier1_warnings.len(),
+                        r.tier3_cases_tested
                     ));
                     for w in &r.tier1_warnings {
                         lines.push(format!("  [WARN] {}", w));
                     }
                     if let Some((inputs, ret)) = &r.counterexample {
                         ok = false;
-                        let kv: Vec<String> = inputs.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
+                        let kv: Vec<String> =
+                            inputs.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
                         lines.push(format!(
                             "  [COUNTEREXAMPLE] {{\"fn\":\"{}\",\"inputs\":{{{}}},\"returned\":{}}}",
-                            r.fn_name, kv.join(","), ret
+                            r.fn_name,
+                            kv.join(","),
+                            ret
                         ));
                     }
                 }
@@ -223,16 +187,220 @@ fn dispatch_tool(name: &str, raw_request: &str) -> (bool, String) {
             }
             Err(e) => (false, e),
         },
+        "vexil_fmt" => match load_source_from_args(args) {
+            Ok(src) => {
+                let (tokens, lex_errs) = vexil_lexer::tokenize(&src);
+                if !lex_errs.is_empty() {
+                    return (
+                        false,
+                        lex_errs
+                            .iter()
+                            .map(|e| format!("L{}:{}: {}", e.span.line, e.span.col, e.message))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+                let (module, parse_errs) = vexil_parser::parse(&tokens);
+                if !parse_errs.is_empty() {
+                    return (
+                        false,
+                        parse_errs
+                            .iter()
+                            .map(|e| format!("L{}:{}: {}", e.span.line, e.span.col, e.message))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+                (true, vexil_parser::format_module(&module, false))
+            }
+            Err(e) => (false, e),
+        },
+        "vexil_build_wasm" => match load_source_from_args(args) {
+            Ok(src) => {
+                let target_str = args
+                    .and_then(|a| a.get("target"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("wasm");
+                let target = match target_str {
+                    "wasm" => vexil_codegen_wasm::WasmTarget::Standalone,
+                    "wasi" => vexil_codegen_wasm::WasmTarget::Wasi,
+                    other => {
+                        return (
+                            false,
+                            format!("unknown wasm target `{}` (expected `wasm` or `wasi`)", other),
+                        );
+                    }
+                };
+                let (module, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&src);
+                if !pre_errs.is_empty() || !res.diagnostics.is_empty() {
+                    return (false, vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
+                }
+                match vexil_codegen_wasm::emit_wasm_with_target(&module, target) {
+                    Ok(bytes) => {
+                        let out = JsonValue::object(vec![
+                            ("target", JsonValue::Str(target_str.to_string())),
+                            ("bytes", JsonValue::Int(bytes.len() as i64)),
+                            ("valid_header", JsonValue::Bool(bytes.starts_with(b"\0asm\x01\0\0\0"))),
+                        ]);
+                        (true, out.to_json_string())
+                    }
+                    Err(e) => (false, e.to_string()),
+                }
+            }
+            Err(e) => (false, e),
+        },
+        "vexil_ui" => match load_source_from_args(args) {
+            Ok(src) => match vexil_ui::compile_ui(&src) {
+                Ok(ui) => {
+                    let diag_vals: Vec<JsonValue> = ui
+                        .diagnostics
+                        .iter()
+                        .map(|d| {
+                            JsonValue::object(vec![
+                                ("code", JsonValue::Str(d.code.clone())),
+                                ("message", JsonValue::Str(d.message.clone())),
+                                ("fix_hint", JsonValue::Str(d.fix_hint.clone())),
+                            ])
+                        })
+                        .collect();
+                    let ok = !ui.has_errors() && ui.oracle.collapsed_issues.is_empty();
+                    let payload = JsonValue::object(vec![
+                        ("ok", JsonValue::Bool(ok)),
+                        ("raw_bytes", JsonValue::Int(ui.bundle.raw_bytes as i64)),
+                        ("gzip_bytes", JsonValue::Int(ui.bundle.gzip_bytes as i64)),
+                        ("diagnostics", JsonValue::Array(diag_vals)),
+                        ("render_diff_json", JsonValue::Str(ui.oracle.render_diff_json)),
+                    ]);
+                    (ok, payload.to_json_string())
+                }
+                Err(e) => (false, e.to_string()),
+            },
+            Err(e) => (false, e),
+        },
         "vexil_grammar" => {
-            let fmt = extract_json_string(raw_request, "format").unwrap_or_else(|| "gbnf".into());
-            match fmt.as_str() {
+            let fmt = args
+                .and_then(|a| a.get("format"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("gbnf");
+            match fmt {
                 "gbnf" => (true, vexil_parser::export_gbnf().to_string()),
                 "lark" => (true, vexil_parser::export_lark().to_string()),
-                other => (false, format!("unknown grammar format `{}` (expected `gbnf` or `lark`)", other)),
+                other => (
+                    false,
+                    format!(
+                        "unknown grammar format `{}` (expected `gbnf` or `lark`)",
+                        other
+                    ),
+                ),
             }
         }
         other => (false, format!("unknown MCP tool `{}`", other)),
     }
+}
+
+fn tool_schema_source_or_path() -> JsonValue {
+    JsonValue::object(vec![
+        ("type", JsonValue::Str("object".to_string())),
+        (
+            "properties",
+            JsonValue::object(vec![
+                (
+                    "source",
+                    JsonValue::object(vec![
+                        ("type", JsonValue::Str("string".to_string())),
+                        ("description", JsonValue::Str("Inline Vexil (.vxl) source code".to_string())),
+                    ]),
+                ),
+                (
+                    "path",
+                    JsonValue::object(vec![
+                        ("type", JsonValue::Str("string".to_string())),
+                        ("description", JsonValue::Str("Path to a .vxl file".to_string())),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn tools_list_json() -> JsonValue {
+    let tools = vec![
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_check".to_string())),
+            ("description", JsonValue::Str("Run Vexil's sub-millisecond causal self-repair JSON oracle with verified byte-span patches.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_run".to_string())),
+            ("description", JsonValue::Str("Typecheck, compile to C11 native binary, and execute Vexil code.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_test".to_string())),
+            ("description", JsonValue::Str("Compile and execute Vexil test blocks.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_verify".to_string())),
+            ("description", JsonValue::Str("Run formal pre/post contract verification and counterexample search on Vexil code.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_fmt".to_string())),
+            ("description", JsonValue::Str("Format Vexil (.vxl) source code into canonical LL(1) style.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_build_wasm".to_string())),
+            ("description", JsonValue::Str("Compile Vexil (.vxl) code to standalone WebAssembly or WASI Preview 1 binary.".to_string())),
+            (
+                "inputSchema",
+                JsonValue::object(vec![
+                    ("type", JsonValue::Str("object".to_string())),
+                    (
+                        "properties",
+                        JsonValue::object(vec![
+                            ("source", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
+                            ("path", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
+                            (
+                                "target",
+                                JsonValue::object(vec![
+                                    ("type", JsonValue::Str("string".to_string())),
+                                    ("enum", JsonValue::Array(vec![JsonValue::Str("wasm".to_string()), JsonValue::Str("wasi".to_string())])),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_ui".to_string())),
+            ("description", JsonValue::Str("Compile Vexil spatial UI blocks and audit WCAG 2.2 AA contrast + 3-viewport layout.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_grammar".to_string())),
+            ("description", JsonValue::Str("Export constrained-decoding grammar for Vexil (gbnf or lark).".to_string())),
+            (
+                "inputSchema",
+                JsonValue::object(vec![
+                    ("type", JsonValue::Str("object".to_string())),
+                    (
+                        "properties",
+                        JsonValue::object(vec![(
+                            "format",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::Str("string".to_string())),
+                                ("enum", JsonValue::Array(vec![JsonValue::Str("gbnf".to_string()), JsonValue::Str("lark".to_string())])),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]),
+    ];
+    JsonValue::object(vec![("tools", JsonValue::Array(tools))])
 }
 
 pub fn handle_mcp_line(line: &str) -> Option<String> {
@@ -240,60 +408,120 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let method = extract_json_string(trimmed, "method").unwrap_or_default();
-    let id = extract_json_id(trimmed);
+    let req = match parse_json(trimmed) {
+        Ok(v) => v,
+        Err(e) => return Some(jsonrpc_error(JsonValue::Null, ERR_PARSE, &e.to_string())),
+    };
+    let id = req.get("id").cloned();
+    let method = match req.get("method").and_then(|v| v.as_str()) {
+        Some(m) => m,
+        None => {
+            return id.map(|req_id| jsonrpc_error(req_id, ERR_INVALID_REQUEST, "missing `method` field"));
+        }
+    };
+    let req_id = id?;
+    let params = req.get("params");
 
-    // Notifications (no id) get no JSON-RPC response
-    let id_str = id?;
-
-    let response = match method.as_str() {
-        "initialize" => format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"vexil\",\"version\":\"{}\"}}}}}}",
-            id_str, VERSION
+    let resp = match method {
+        "initialize" => jsonrpc_result(
+            req_id,
+            JsonValue::object(vec![
+                ("protocolVersion", JsonValue::Str("2024-11-05".to_string())),
+                ("capabilities", JsonValue::object(vec![("tools", JsonValue::object(vec![]))])),
+                (
+                    "serverInfo",
+                    JsonValue::object(vec![
+                        ("name", JsonValue::Str("vexil".to_string())),
+                        ("version", JsonValue::Str(VERSION.to_string())),
+                    ]),
+                ),
+            ]),
         ),
-        "ping" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}", id_str),
-        "tools/list" => format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[\
-{{\"name\":\"vexil_check\",\"description\":\"Run Vexil's sub-millisecond causal self-repair JSON oracle with verified byte-span patches.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\",\"description\":\"Inline Vexil (.vxl) source code\"}},\"path\":{{\"type\":\"string\",\"description\":\"Path to a .vxl file\"}}}}}}}},\
-{{\"name\":\"vexil_run\",\"description\":\"Typecheck, compile to C11 native binary, and execute Vexil code.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"path\":{{\"type\":\"string\"}}}}}}}},\
-{{\"name\":\"vexil_test\",\"description\":\"Compile and execute Vexil test blocks.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"path\":{{\"type\":\"string\"}}}}}}}},\
-{{\"name\":\"vexil_verify\",\"description\":\"Run formal pre/post contract verification and counterexample search on Vexil code.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"path\":{{\"type\":\"string\"}}}}}}}},\
-{{\"name\":\"vexil_grammar\",\"description\":\"Export constrained-decoding grammar for Vexil (gbnf or lark).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"format\":{{\"type\":\"string\",\"enum\":[\"gbnf\",\"lark\"]}}}}}}}}\
-]}}}}",
-            id_str
-        ),
+        "ping" => jsonrpc_result(req_id, JsonValue::object(vec![])),
+        "tools/list" => jsonrpc_result(req_id, tools_list_json()),
         "tools/call" => {
-            let tool_name = extract_json_string(trimmed, "name").unwrap_or_default();
-            let (ok, text) = dispatch_tool(&tool_name, trimmed);
-            format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{}}}}}",
-                id_str,
-                json_escape(&text),
-                if ok { "false" } else { "true" }
+            let p = match params {
+                Some(v) => v,
+                None => {
+                    return Some(jsonrpc_error(req_id, ERR_INVALID_PARAMS, "missing params"));
+                }
+            };
+            let tool_name = match p.get("name").and_then(|v| v.as_str()) {
+                Some(n) => n,
+                None => {
+                    return Some(jsonrpc_error(req_id, ERR_INVALID_PARAMS, "missing tool `name`"));
+                }
+            };
+            let args = p.get("arguments");
+            let (ok, text) = dispatch_tool(tool_name, args);
+            jsonrpc_result(
+                req_id,
+                JsonValue::object(vec![
+                    (
+                        "content",
+                        JsonValue::Array(vec![JsonValue::object(vec![
+                            ("type", JsonValue::Str("text".to_string())),
+                            ("text", JsonValue::Str(text)),
+                        ])]),
+                    ),
+                    ("isError", JsonValue::Bool(!ok)),
+                ]),
             )
         }
-        other => format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found: {}\"}}}}",
-            id_str,
-            json_escape(other)
-        ),
+        other => jsonrpc_error(req_id, ERR_METHOD_NOT_FOUND, &format!("method not found: {}", other)),
     };
-    Some(response)
+    Some(resp)
 }
 
 pub fn run_mcp_stdio() {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        match line {
-            Ok(l) => {
-                if let Some(resp) = handle_mcp_line(&l) {
-                    let _ = writeln!(out, "{}", resp);
+
+    loop {
+        let mut first_line = String::new();
+        match reader.read_line(&mut first_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = first_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(len_str) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            let content_len = match len_str.trim().parse::<usize>() {
+                Ok(n) if n <= MAX_CONTENT_LENGTH => n,
+                _ => {
+                    let err = jsonrpc_error(JsonValue::Null, ERR_INVALID_REQUEST, "invalid or oversized Content-Length");
+                    let frame = format!("Content-Length: {}\r\n\r\n{}", err.len(), err);
+                    let _ = out.write_all(frame.as_bytes());
                     let _ = out.flush();
+                    break;
+                }
+            };
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                    break;
                 }
             }
-            Err(_) => break,
+            let mut buf = vec![0u8; content_len];
+            if reader.read_exact(&mut buf).is_err() {
+                break;
+            }
+            let payload = String::from_utf8_lossy(&buf);
+            if let Some(resp) = handle_mcp_line(&payload) {
+                let frame = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
+                let _ = out.write_all(frame.as_bytes());
+                let _ = out.flush();
+            }
+        } else if let Some(resp) = handle_mcp_line(trimmed) {
+            let _ = writeln!(out, "{}", resp);
+            let _ = out.flush();
         }
     }
 }
@@ -310,8 +538,9 @@ mod tests {
 
         let list = handle_mcp_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#).unwrap();
         assert!(list.contains("vexil_check"));
-        assert!(list.contains("vexil_run"));
-        assert!(list.contains("vexil_verify"));
+        assert!(list.contains("vexil_fmt"));
+        assert!(list.contains("vexil_build_wasm"));
+        assert!(list.contains("vexil_ui"));
     }
 
     #[test]
@@ -323,9 +552,28 @@ mod tests {
     }
 
     #[test]
-    fn mcp_grammar_export_works() {
-        let req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vexil_grammar","arguments":{"format":"gbnf"}}}"#;
+    fn mcp_malformed_json_returns_parse_error_and_string_key_not_hijacked() {
+        let bad = handle_mcp_line("{broken").unwrap();
+        assert!(bad.contains("-32700"));
+
+        // String literal containing `"name":"evil"` must not hijack `tools/call`
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"arguments":{"source":"fn main() -> int { let s = \"\\\"name\\\":\\\"evil\\\"\"; return 0; }"},"name":"vexil_check"}}"#;
         let resp = handle_mcp_line(req).unwrap();
         assert!(resp.contains("\"isError\":false"));
+    }
+
+    #[test]
+    fn mcp_fmt_wasm_ui_and_grammar_work() {
+        let fmt_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vexil_fmt","arguments":{"source":"fn main()->int{return 0;}"}}}"#;
+        assert!(handle_mcp_line(fmt_req).unwrap().contains("\"isError\":false"));
+
+        let wasm_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vexil_build_wasm","arguments":{"source":"fn add(a: int, b: int) -> int { return a + b; }","target":"wasm"}}}"#;
+        assert!(handle_mcp_line(wasm_req).unwrap().contains("\"isError\":false"));
+
+        let ui_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"vexil_ui","arguments":{"source":"ui Card { box(bg: #000000, fg: #FFFFFF, w: 300px) { txt(label: \"Hi\") } }"}}}"#;
+        assert!(handle_mcp_line(ui_req).unwrap().contains("\"isError\":false"));
+
+        let g_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vexil_grammar","arguments":{"format":"gbnf"}}}"#;
+        assert!(handle_mcp_line(g_req).unwrap().contains("\"isError\":false"));
     }
 }

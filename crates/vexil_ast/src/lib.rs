@@ -267,6 +267,8 @@ pub enum ExprKind {
 // Keeps KV-cache prefix stable by separating signature hash from body hash.
 // ============================================================================
 
+const MAX_HASH_DEPTH: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitHash {
     pub sig_hash: u64,
@@ -285,163 +287,214 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+fn fnv1a_mix_len_str(h: u64, s: &str) -> u64 {
+    let h = fnv1a_mix(h, &(s.len() as u64).to_le_bytes());
+    fnv1a_mix(h, s.as_bytes())
+}
+
 fn hash_type(mut h: u64, ty: &TypeExpr) -> u64 {
-    h = fnv1a_mix(h, ty.display_str().as_bytes());
+    h = fnv1a_mix_len_str(h, &ty.display_str());
     fnv1a_mix(h, b"|")
 }
 
-fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String]) -> u64 {
+fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String], depth: usize) -> u64 {
+    if depth >= MAX_HASH_DEPTH {
+        return fnv1a_mix(h, b"<DEPTH>");
+    }
     match &expr.kind {
         ExprKind::Int(v) => fnv1a_mix(fnv1a_mix(h, b"I"), &v.to_le_bytes()),
-        ExprKind::Float(v) => fnv1a_mix(fnv1a_mix(h, b"F"), &v.to_bits().to_le_bytes()),
+        ExprKind::Float(v) => {
+            let bits = if *v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
+            fnv1a_mix(fnv1a_mix(h, b"F"), &bits.to_le_bytes())
+        }
         ExprKind::Bool(b) => fnv1a_mix(h, if *b { b"B1" } else { b"B0" }),
-        ExprKind::Str(s) => fnv1a_mix(fnv1a_mix(h, b"S"), s.as_bytes()),
+        ExprKind::Str(s) => fnv1a_mix_len_str(fnv1a_mix(h, b"S"), s),
         ExprKind::Var(name) => {
             if let Some(idx) = env.iter().rposition(|n| n == name) {
                 fnv1a_mix(fnv1a_mix(h, b"V#"), &(idx as u32).to_le_bytes())
             } else {
-                fnv1a_mix(fnv1a_mix(h, b"G:"), name.as_bytes())
+                fnv1a_mix_len_str(fnv1a_mix(h, b"G:"), name)
             }
         }
         ExprKind::Unary { op, expr } => {
             h = fnv1a_mix(h, match op { UnOp::Neg => b"U-", UnOp::Not => b"U!" });
-            hash_expr_alpha(h, expr, env)
+            hash_expr_alpha(h, expr, env, depth + 1)
         }
         ExprKind::Binary { op, lhs, rhs } => {
+            h = fnv1a_mix(h, b"BIN:");
             h = fnv1a_mix(h, op.as_str().as_bytes());
-            h = hash_expr_alpha(h, lhs, env);
-            hash_expr_alpha(h, rhs, env)
+            h = fnv1a_mix(h, b"(");
+            h = hash_expr_alpha(h, lhs, env, depth + 1);
+            h = fnv1a_mix(h, b",");
+            h = hash_expr_alpha(h, rhs, env, depth + 1);
+            fnv1a_mix(h, b")")
         }
         ExprKind::Call { callee, args } => {
-            h = fnv1a_mix(fnv1a_mix(h, b"C:"), callee.as_bytes());
+            h = fnv1a_mix_len_str(fnv1a_mix(h, b"C:"), callee);
+            h = fnv1a_mix(h, &(args.len() as u64).to_le_bytes());
+            h = fnv1a_mix(h, b"(");
             for a in args {
-                h = hash_expr_alpha(h, a, env);
+                h = hash_expr_alpha(h, a, env, depth + 1);
+                h = fnv1a_mix(h, b",");
             }
-            h
+            fnv1a_mix(h, b")")
         }
         ExprKind::Field { target, field } => {
-            h = fnv1a_mix(fnv1a_mix(h, b"."), field.as_bytes());
-            hash_expr_alpha(h, target, env)
+            h = fnv1a_mix_len_str(fnv1a_mix(h, b"."), field);
+            hash_expr_alpha(h, target, env, depth + 1)
         }
         ExprKind::StructInit { ty_name, fields } => {
-            h = fnv1a_mix(fnv1a_mix(h, b"N:"), ty_name.as_bytes());
+            h = fnv1a_mix_len_str(fnv1a_mix(h, b"N:"), ty_name);
+            h = fnv1a_mix(h, &(fields.len() as u64).to_le_bytes());
+            h = fnv1a_mix(h, b"{");
             for (k, v) in fields {
-                h = fnv1a_mix(h, k.as_bytes());
-                h = hash_expr_alpha(h, v, env);
+                h = fnv1a_mix_len_str(h, k);
+                h = fnv1a_mix(h, b"=");
+                h = hash_expr_alpha(h, v, env, depth + 1);
+                h = fnv1a_mix(h, b";");
             }
-            h
+            fnv1a_mix(h, b"}")
         }
         ExprKind::ListLit(elems) => {
             h = fnv1a_mix(h, b"L[");
+            h = fnv1a_mix(h, &(elems.len() as u64).to_le_bytes());
             for el in elems {
-                h = hash_expr_alpha(h, el, env);
+                h = hash_expr_alpha(h, el, env, depth + 1);
+                h = fnv1a_mix(h, b",");
             }
             fnv1a_mix(h, b"]")
         }
         ExprKind::Index { target, index } => {
-            h = fnv1a_mix(h, b"IDX");
-            h = hash_expr_alpha(h, target, env);
-            hash_expr_alpha(h, index, env)
+            h = fnv1a_mix(h, b"IDX(");
+            h = hash_expr_alpha(h, target, env, depth + 1);
+            h = fnv1a_mix(h, b",");
+            h = hash_expr_alpha(h, index, env, depth + 1);
+            fnv1a_mix(h, b")")
         }
         ExprKind::EnumVariant { enum_name, variant } => {
-            h = fnv1a_mix(fnv1a_mix(h, b"EV:"), enum_name.as_bytes());
-            fnv1a_mix(fnv1a_mix(h, b"::"), variant.as_bytes())
+            h = fnv1a_mix_len_str(fnv1a_mix(h, b"EV:"), enum_name);
+            fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant)
         }
-        ExprKind::Try(inner) => hash_expr_alpha(fnv1a_mix(h, b"?"), inner, env),
+        ExprKind::Try(inner) => hash_expr_alpha(fnv1a_mix(h, b"?"), inner, env, depth + 1),
     }
 }
 
-fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>) -> u64 {
+fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>, depth: usize) -> u64 {
+    if depth >= MAX_HASH_DEPTH {
+        return fnv1a_mix(h, b"<DEPTH>");
+    }
+    h = fnv1a_mix(h, &(stmts.len() as u64).to_le_bytes());
     for st in stmts {
         match st {
             Stmt::Let { name, ownership, ty, value, .. } => {
                 h = fnv1a_mix(h, b"LET");
                 h = fnv1a_mix(h, &[*ownership as u8]);
                 if let Some(t) = ty {
+                    h = fnv1a_mix(h, b"T1");
                     h = hash_type(h, t);
+                } else {
+                    h = fnv1a_mix(h, b"T0");
                 }
-                h = hash_expr_alpha(h, value, env);
+                h = hash_expr_alpha(h, value, env, depth + 1);
                 env.push(name.clone());
             }
             Stmt::Assign { name, value, .. } => {
                 h = fnv1a_mix(h, b"SET");
                 if let Some(idx) = env.iter().rposition(|n| n == name) {
-                    h = fnv1a_mix(h, &(idx as u32).to_le_bytes());
+                    h = fnv1a_mix(fnv1a_mix(h, b"V#"), &(idx as u32).to_le_bytes());
                 } else {
-                    h = fnv1a_mix(h, name.as_bytes());
+                    h = fnv1a_mix_len_str(fnv1a_mix(h, b"G:"), name);
                 }
-                h = hash_expr_alpha(h, value, env);
+                h = hash_expr_alpha(h, value, env, depth + 1);
             }
             Stmt::Guard { cond, else_stmt, .. } => {
                 h = fnv1a_mix(h, b"GRD");
-                h = hash_expr_alpha(h, cond, env);
-                h = hash_stmts_alpha(h, std::slice::from_ref(else_stmt.as_ref()), env);
+                h = hash_expr_alpha(h, cond, env, depth + 1);
+                let mark = env.len();
+                h = hash_stmts_alpha(h, std::slice::from_ref(else_stmt.as_ref()), env, depth + 1);
+                env.truncate(mark);
             }
             Stmt::If { cond, then_body, else_body, .. } => {
                 h = fnv1a_mix(h, b"IF");
-                h = hash_expr_alpha(h, cond, env);
+                h = hash_expr_alpha(h, cond, env, depth + 1);
                 let mark = env.len();
-                h = hash_stmts_alpha(h, then_body, env);
+                h = fnv1a_mix(h, b"THEN");
+                h = hash_stmts_alpha(h, then_body, env, depth + 1);
                 env.truncate(mark);
-                h = hash_stmts_alpha(h, else_body, env);
+                h = fnv1a_mix(h, b"ELSE");
+                h = hash_stmts_alpha(h, else_body, env, depth + 1);
                 env.truncate(mark);
+                h = fnv1a_mix(h, b"ENDIF");
             }
             Stmt::While { cond, body, .. } => {
                 h = fnv1a_mix(h, b"WHL");
-                h = hash_expr_alpha(h, cond, env);
+                h = hash_expr_alpha(h, cond, env, depth + 1);
                 let mark = env.len();
-                h = hash_stmts_alpha(h, body, env);
+                h = fnv1a_mix(h, b"BODY");
+                h = hash_stmts_alpha(h, body, env, depth + 1);
                 env.truncate(mark);
+                h = fnv1a_mix(h, b"ENDWHL");
             }
             Stmt::ForRange { var, start, end, body, .. } => {
                 h = fnv1a_mix(h, b"FOR");
-                h = hash_expr_alpha(h, start, env);
-                h = hash_expr_alpha(h, end, env);
+                h = hash_expr_alpha(h, start, env, depth + 1);
+                h = fnv1a_mix(h, b"..");
+                h = hash_expr_alpha(h, end, env, depth + 1);
                 let mark = env.len();
                 env.push(var.clone());
-                h = hash_stmts_alpha(h, body, env);
+                h = fnv1a_mix(h, b"BODY");
+                h = hash_stmts_alpha(h, body, env, depth + 1);
                 env.truncate(mark);
+                h = fnv1a_mix(h, b"ENDFOR");
             }
             Stmt::Match { scrutinee, arms, .. } => {
                 h = fnv1a_mix(h, b"MCH");
-                h = hash_expr_alpha(h, scrutinee, env);
+                h = hash_expr_alpha(h, scrutinee, env, depth + 1);
+                h = fnv1a_mix(h, &(arms.len() as u64).to_le_bytes());
                 for arm in arms {
                     match &arm.pattern {
                         MatchPattern::EnumVariant { enum_name, variant } => {
-                            h = fnv1a_mix(fnv1a_mix(h, b"ARM:"), enum_name.as_bytes());
-                            h = fnv1a_mix(fnv1a_mix(h, b"::"), variant.as_bytes());
+                            h = fnv1a_mix_len_str(fnv1a_mix(h, b"ARM:"), enum_name);
+                            h = fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant);
                         }
                         MatchPattern::Wildcard => {
                             h = fnv1a_mix(h, b"ARM:_");
                         }
                     }
                     let mark = env.len();
-                    h = hash_stmts_alpha(h, &arm.body, env);
+                    h = hash_stmts_alpha(h, &arm.body, env, depth + 1);
                     env.truncate(mark);
+                    h = fnv1a_mix(h, b"ENDARM");
                 }
+                h = fnv1a_mix(h, b"ENDMCH");
             }
             Stmt::Return { value, .. } => {
                 h = fnv1a_mix(h, b"RET");
                 if let Some(v) = value {
-                    h = hash_expr_alpha(h, v, env);
+                    h = fnv1a_mix(h, b"R1");
+                    h = hash_expr_alpha(h, v, env, depth + 1);
+                } else {
+                    h = fnv1a_mix(h, b"R0");
                 }
             }
             Stmt::Fail { value, .. } => {
                 h = fnv1a_mix(h, b"FAIL");
-                h = hash_expr_alpha(h, value, env);
+                h = hash_expr_alpha(h, value, env, depth + 1);
             }
             Stmt::ExprStmt { expr, .. } => {
-                h = hash_expr_alpha(fnv1a_mix(h, b"E"), expr, env);
+                h = hash_expr_alpha(fnv1a_mix(h, b"E"), expr, env, depth + 1);
             }
         }
+        h = fnv1a_mix(h, b";");
     }
     h
 }
 
 pub fn split_hash_fn(f: &FnDecl) -> SplitHash {
     let mut sh = fnv1a_init();
-    sh = fnv1a_mix(sh, f.name.as_bytes());
+    sh = fnv1a_mix_len_str(sh, &f.name);
     let mut env = Vec::new();
+    sh = fnv1a_mix(sh, &(f.params.len() as u64).to_le_bytes());
     for p in &f.params {
         sh = fnv1a_mix(sh, &[p.ownership as u8]);
         sh = hash_type(sh, &p.ty);
@@ -449,19 +502,22 @@ pub fn split_hash_fn(f: &FnDecl) -> SplitHash {
     }
     let mut effs = f.effects.clone();
     effs.sort();
+    effs.dedup();
+    sh = fnv1a_mix(sh, &(effs.len() as u64).to_le_bytes());
     for e in &effs {
-        sh = fnv1a_mix(sh, b"@");
-        sh = fnv1a_mix(sh, e.as_bytes());
+        sh = fnv1a_mix_len_str(fnv1a_mix(sh, b"@"), e);
     }
     sh = hash_type(sh, &f.ret_ty);
+    sh = fnv1a_mix(sh, &(f.pre_conds.len() as u64).to_le_bytes());
     for c in &f.pre_conds {
-        sh = hash_expr_alpha(fnv1a_mix(sh, b"PRE"), c, &env);
+        sh = hash_expr_alpha(fnv1a_mix(sh, b"PRE"), c, &env, 0);
     }
+    sh = fnv1a_mix(sh, &(f.post_conds.len() as u64).to_le_bytes());
     for c in &f.post_conds {
-        sh = hash_expr_alpha(fnv1a_mix(sh, b"POST"), c, &env);
+        sh = hash_expr_alpha(fnv1a_mix(sh, b"POST"), c, &env, 0);
     }
 
-    let bh = hash_stmts_alpha(fnv1a_init(), &f.body, &mut env);
+    let bh = hash_stmts_alpha(fnv1a_init(), &f.body, &mut env, 0);
     SplitHash { sig_hash: sh, body_hash: bh }
 }
 
@@ -577,5 +633,141 @@ mod tests {
         let h2 = split_hash_fn(&make_fn("found"));
         assert_eq!(h1.sig_hash, h2.sig_hash);
         assert_eq!(h1.body_hash, h2.body_hash);
+    }
+
+    #[test]
+    fn split_hash_distinguishes_call_grouping() {
+        let sp = dummy_span();
+        // f(g(1), 2) vs f(g(1, 2))
+        let f1 = FnDecl {
+            name: "t".into(),
+            params: vec![],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Return {
+                value: Some(Expr {
+                    kind: ExprKind::Call {
+                        callee: "f".into(),
+                        args: vec![
+                            Expr {
+                                kind: ExprKind::Call {
+                                    callee: "g".into(),
+                                    args: vec![Expr { kind: ExprKind::Int(1), span: sp }],
+                                },
+                                span: sp,
+                            },
+                            Expr { kind: ExprKind::Int(2), span: sp },
+                        ],
+                    },
+                    span: sp,
+                }),
+                span: sp,
+            }],
+            span: sp,
+        };
+        let f2 = FnDecl {
+            name: "t".into(),
+            params: vec![],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Return {
+                value: Some(Expr {
+                    kind: ExprKind::Call {
+                        callee: "f".into(),
+                        args: vec![Expr {
+                            kind: ExprKind::Call {
+                                callee: "g".into(),
+                                args: vec![
+                                    Expr { kind: ExprKind::Int(1), span: sp },
+                                    Expr { kind: ExprKind::Int(2), span: sp },
+                                ],
+                            },
+                            span: sp,
+                        }],
+                    },
+                    span: sp,
+                }),
+                span: sp,
+            }],
+            span: sp,
+        };
+        assert_ne!(split_hash_fn(&f1).body_hash, split_hash_fn(&f2).body_hash);
+    }
+
+    #[test]
+    fn split_hash_distinguishes_if_then_vs_else() {
+        let sp = dummy_span();
+        let a = Stmt::ExprStmt { expr: Expr { kind: ExprKind::Int(1), span: sp }, span: sp };
+        let b = Stmt::ExprStmt { expr: Expr { kind: ExprKind::Int(2), span: sp }, span: sp };
+        let make = |then_body: Vec<Stmt>, else_body: Vec<Stmt>| FnDecl {
+            name: "t".into(),
+            params: vec![],
+            effects: vec![],
+            ret_ty: TypeExpr::Void,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::If {
+                cond: Expr { kind: ExprKind::Bool(true), span: sp },
+                then_body,
+                else_body,
+                span: sp,
+            }],
+            span: sp,
+        };
+        let h_split = split_hash_fn(&make(vec![a.clone()], vec![b.clone()])).body_hash;
+        let h_then = split_hash_fn(&make(vec![a.clone(), b.clone()], vec![])).body_hash;
+        let h_else = split_hash_fn(&make(vec![], vec![a, b])).body_hash;
+        assert_ne!(h_split, h_then);
+        assert_ne!(h_split, h_else);
+        assert_ne!(h_then, h_else);
+    }
+
+    #[test]
+    fn split_hash_normalizes_duplicate_effects_and_neg_zero() {
+        let sp = dummy_span();
+        let make = |effects: Vec<String>, val: f64| FnDecl {
+            name: "f".into(),
+            params: vec![],
+            effects,
+            ret_ty: TypeExpr::Float,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Return {
+                value: Some(Expr { kind: ExprKind::Float(val), span: sp }),
+                span: sp,
+            }],
+            span: sp,
+        };
+        let h1 = split_hash_fn(&make(vec!["io".into()], 0.0));
+        let h2 = split_hash_fn(&make(vec!["io".into(), "io".into()], -0.0));
+        assert_eq!(h1.sig_hash, h2.sig_hash);
+        assert_eq!(h1.body_hash, h2.body_hash);
+    }
+
+    #[test]
+    fn split_hash_deeply_nested_ast_no_stack_overflow() {
+        let sp = dummy_span();
+        let mut expr = Expr { kind: ExprKind::Int(1), span: sp };
+        for _ in 0..400 {
+            expr = Expr {
+                kind: ExprKind::Unary { op: UnOp::Neg, expr: Box::new(expr) },
+                span: sp,
+            };
+        }
+        let f = FnDecl {
+            name: "deep".into(),
+            params: vec![],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Return { value: Some(expr), span: sp }],
+            span: sp,
+        };
+        let _h = split_hash_fn(&f);
     }
 }

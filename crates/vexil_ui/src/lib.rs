@@ -116,12 +116,12 @@ impl Dim {
             return Some(Self::Auto);
         }
         if let Some(num) = s.strip_suffix("px") {
-            return num.trim().parse::<f64>().ok().map(Self::Px);
+            return num.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(Self::Px);
         }
         if let Some(num) = s.strip_suffix('%') {
-            return num.trim().parse::<f64>().ok().map(Self::Percent);
+            return num.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(Self::Percent);
         }
-        s.parse::<f64>().ok().map(Self::Px)
+        s.parse::<f64>().ok().filter(|v| v.is_finite()).map(Self::Px)
     }
 
     pub fn to_css(self) -> String {
@@ -152,6 +152,7 @@ impl Rgb {
     /// Parses `#RGB` or `#RRGGBB` hex color strings.
     pub fn parse_hex(raw: &str) -> Option<Self> {
         let hex = raw.trim().strip_prefix('#')?;
+        if !hex.is_ascii() { return None; }
         match hex.len() {
             3 => {
                 let bytes = hex.as_bytes();
@@ -3163,5 +3164,14 @@ mod tests {
             assert!(svg.contains("0 violation(s)"));
             assert!(!svg.contains("stroke-dasharray=\"6,3\""));
         }
+    }
+
+    #[test]
+    fn test_non_ascii_hex_and_nan_dim_no_panic() {
+        assert!(Rgb::parse_hex("#🚀12").is_none());
+        assert!(Rgb::parse_hex("#12345").is_none());
+        assert!(Dim::parse("NaNpx").is_none());
+        assert!(Dim::parse("inf").is_none());
+        assert!(Dim::parse("-inf%").is_none());
     }
 }

@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use Vexil (.vxl) in your research or tooling, please cite it using these metadata."
 type: software
-title: "Vexil (.vxl): AI-Native, Tokenizer-Aligned, Effect-Verified Systems, WASM 2.0 & Spatial-UI Language"
-version: "0.10.0"
+title: "Vexil (.vxl): AI-Native, Tokenizer-Aligned, Effect-Verified Systems, WASM/WASI & Spatial-UI Language"
+version: "1.0.0-rc1"
 date-released: "2026-12-11"
 license: MIT
 repository-code: "https://github.com/l4rp7/vexil"
@@ -16,6 +16,7 @@ keywords:
   - programming-language
   - compiler
   - WebAssembly
+  - WASI
   - effect-system
   - AI-assisted-coding
   - Rust
