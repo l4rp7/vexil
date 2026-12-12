@@ -141,6 +141,14 @@ fn eval_interval(expr: &Expr, env: &HashMap<String, Interval>, proven: &mut usiz
             let _ = eval_interval(inner, env, proven, warnings);
             Interval::top()
         }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            let _ = eval_interval(cond, env, proven, warnings);
+            let mut e1 = env.clone();
+            refine_env_from_pre(cond, &mut e1);
+            let a = eval_interval(then_expr, &e1, proven, warnings);
+            let b = eval_interval(else_expr, env, proven, warnings);
+            Interval { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi) }
+        }
         ExprKind::Call { args, .. } => {
             for a in args {
                 let _ = eval_interval(a, env, proven, warnings);
@@ -192,10 +200,27 @@ fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, pro
                 eb.insert(var.clone(), var_iv);
                 check_stmts_interval(body, &mut eb, proven, warnings);
             }
+            Stmt::ForIn { var, iter, body, .. } => {
+                let _ = eval_interval(iter, env, proven, warnings);
+                let mut eb = env.clone();
+                eb.insert(var.clone(), Interval::top());
+                check_stmts_interval(body, &mut eb, proven, warnings);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 let _ = eval_interval(scrutinee, env, proven, warnings);
                 for arm in arms {
                     let mut ea = env.clone();
+                    match &arm.pattern {
+                        MatchPattern::OptionSome(n)
+                        | MatchPattern::ResultOk(n)
+                        | MatchPattern::ResultErr(n)
+                            if n != "_" =>
+                        {
+                            ea.insert(n.clone(), Interval::top());
+                        }
+                        _ => {}
+                    }
                     check_stmts_interval(&arm.body, &mut ea, proven, warnings);
                 }
             }
@@ -314,9 +339,57 @@ fn eval_expr_rt(m: &Module, e: &Expr, env: &HashMap<String, Val>, fuel: &mut usi
             }
             eval_stmts_rt(m, &f.body, &mut sub_env, fuel)
         }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            match eval_expr_rt(m, cond, env, fuel)? {
+                Val::Bool(true) => eval_expr_rt(m, then_expr, env, fuel),
+                Val::Bool(false) => eval_expr_rt(m, else_expr, env, fuel),
+                _ => None,
+            }
+        }
         ExprKind::Try(inner) => eval_expr_rt(m, inner, env, fuel),
         _ => None,
     }
+}
+
+enum VerifyFlow {
+    Next,
+    Break,
+    Continue,
+    Return(Val),
+}
+
+fn eval_stmts_flow(m: &Module, stmts: &[Stmt], env: &mut HashMap<String, Val>, fuel: &mut usize) -> Option<VerifyFlow> {
+    for st in stmts {
+        if *fuel == 0 { return None; }
+        match st {
+            Stmt::Break { .. } => return Some(VerifyFlow::Break),
+            Stmt::Continue { .. } => return Some(VerifyFlow::Continue),
+            Stmt::Return { value: Some(v), .. } => return Some(VerifyFlow::Return(eval_expr_rt(m, v, env, fuel)?)),
+            Stmt::Return { value: None, .. } => return Some(VerifyFlow::Return(Val::Void)),
+            Stmt::If { cond, then_body, else_body, .. } => {
+                let branch = if let Val::Bool(true) = eval_expr_rt(m, cond, env, fuel)? { then_body } else { else_body };
+                match eval_stmts_flow(m, branch, env, fuel)? {
+                    VerifyFlow::Next => {}
+                    other => return Some(other),
+                }
+            }
+            Stmt::Guard { cond, else_stmt, .. } => {
+                if let Val::Bool(false) = eval_expr_rt(m, cond, env, fuel)? {
+                    return eval_stmts_flow(m, std::slice::from_ref(else_stmt.as_ref()), env, fuel);
+                }
+            }
+            other => {
+                if let Some(v) = eval_stmts_rt(m, std::slice::from_ref(other), env, fuel) {
+                    if !matches!(v, Val::Void) {
+                        return Some(VerifyFlow::Return(v));
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(VerifyFlow::Next)
 }
 
 fn eval_stmts_rt(m: &Module, stmts: &[Stmt], env: &mut HashMap<String, Val>, fuel: &mut usize) -> Option<Val> {
@@ -344,8 +417,10 @@ fn eval_stmts_rt(m: &Module, stmts: &[Stmt], env: &mut HashMap<String, Val>, fue
             }
             Stmt::While { cond, body, .. } => {
                 while let Some(Val::Bool(true)) = eval_expr_rt(m, cond, env, fuel) {
-                    if let Some(v) = eval_stmts_rt(m, body, env, fuel) {
-                        if !matches!(v, Val::Void) { return Some(v); }
+                    match eval_stmts_flow(m, body, env, fuel)? {
+                        VerifyFlow::Next | VerifyFlow::Continue => {}
+                        VerifyFlow::Break => break,
+                        VerifyFlow::Return(v) => return Some(v),
                     }
                 }
             }
@@ -363,10 +438,28 @@ fn eval_stmts_rt(m: &Module, stmts: &[Stmt], env: &mut HashMap<String, Val>, fue
                     if *fuel == 0 { return None; }
                     *fuel -= 1;
                     env.insert(var.clone(), Val::Int(cur));
-                    if let Some(v) = eval_stmts_rt(m, body, env, fuel) {
-                        if !matches!(v, Val::Void) { return Some(v); }
+                    match eval_stmts_flow(m, body, env, fuel)? {
+                        VerifyFlow::Next | VerifyFlow::Continue => {}
+                        VerifyFlow::Break => break,
+                        VerifyFlow::Return(v) => return Some(v),
                     }
                     cur = cur.wrapping_add(1);
+                }
+            }
+            Stmt::ForIn { var, iter, body, .. } => {
+                let items = match eval_expr_rt(m, iter, env, fuel)? {
+                    Val::List(xs) => xs,
+                    _ => return None,
+                };
+                for item in items {
+                    if *fuel == 0 { return None; }
+                    *fuel -= 1;
+                    env.insert(var.clone(), item);
+                    match eval_stmts_flow(m, body, env, fuel)? {
+                        VerifyFlow::Next | VerifyFlow::Continue => {}
+                        VerifyFlow::Break => break,
+                        VerifyFlow::Return(v) => return Some(v),
+                    }
                 }
             }
             Stmt::Match { scrutinee, arms, .. } => {
@@ -378,6 +471,7 @@ fn eval_stmts_rt(m: &Module, stmts: &[Stmt], env: &mut HashMap<String, Val>, fue
                             MatchPattern::EnumVariant { enum_name, variant } => {
                                 enum_name == &se && variant == &svar
                             }
+                            _ => false,
                         };
                         if matched {
                             if let Some(v) = eval_stmts_rt(m, &arm.body, env, fuel) {

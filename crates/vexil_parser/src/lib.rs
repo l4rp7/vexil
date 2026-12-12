@@ -57,6 +57,24 @@ fn is_type_delimiter(k: &TokenKind) -> bool {
         || matches!(k, TokenKind::LBrace | TokenKind::Eq | TokenKind::Arrow)
 }
 
+fn stmt_span(st: &Stmt) -> Span {
+    match st {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Guard { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::ForRange { span, .. }
+        | Stmt::ForIn { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::Match { span, .. }
+        | Stmt::Return { span, .. }
+        | Stmt::Fail { span, .. }
+        | Stmt::ExprStmt { span, .. } => *span,
+    }
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -683,26 +701,47 @@ impl<'a> Parser<'a> {
                 let start_sp = self.bump().span;
                 let (var, _) = self.expect_ident("loop variable");
                 self.expect(&TokenKind::In, "expected `in` after loop variable");
-                let range_start = self.parse_expr(0);
-                let had_d1 = self.peek().kind == TokenKind::Dot;
-                let d1 = self.expect(&TokenKind::Dot, "expected `..` in `for` range");
-                let had_d2 = self.peek().kind == TokenKind::Dot;
-                let d2 = self.expect(&TokenKind::Dot, "expected `..` in `for` range");
-                if had_d1 && had_d2 && d1.end != d2.start {
+                let first_expr = self.parse_expr(0);
+                if self.eat(&TokenKind::DotDot) {
+                    let range_end = self.parse_expr(0);
+                    let (body, end_sp) = self.parse_block();
+                    Some(Stmt::ForRange {
+                        var,
+                        start: first_expr,
+                        end: range_end,
+                        body,
+                        span: start_sp.merge(end_sp),
+                    })
+                } else if self.peek().kind == TokenKind::LBrace {
+                    let (body, end_sp) = self.parse_block();
+                    Some(Stmt::ForIn {
+                        var,
+                        iter: first_expr,
+                        body,
+                        span: start_sp.merge(end_sp),
+                    })
+                } else {
+                    let sp = self.peek().span;
                     self.errors.push(ParseError {
-                        message: "expected contiguous `..` range operator without whitespace".into(),
-                        span: d1.merge(d2),
+                        message: format!(
+                            "expected `..` or `{{` in `for` loop, found `{:?}`",
+                            self.peek().kind
+                        ),
+                        span: sp,
                     });
+                    self.sync_stmt();
+                    None
                 }
-                let range_end = self.parse_expr(0);
-                let (body, end_sp) = self.parse_block();
-                Some(Stmt::ForRange {
-                    var,
-                    start: range_start,
-                    end: range_end,
-                    body,
-                    span: start_sp.merge(end_sp),
-                })
+            }
+            TokenKind::Break => {
+                let start = self.bump().span;
+                let end = self.expect(&TokenKind::Semi, "expected `;` after `break`");
+                Some(Stmt::Break { span: start.merge(end) })
+            }
+            TokenKind::Continue => {
+                let start = self.bump().span;
+                let end = self.expect(&TokenKind::Semi, "expected `;` after `continue`");
+                Some(Stmt::Continue { span: start.merge(end) })
             }
             TokenKind::Match => {
                 let start_sp = self.bump().span;
@@ -712,21 +751,65 @@ impl<'a> Parser<'a> {
                 while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                     let before = self.pos;
                     let pat_opt = match &self.peek().kind {
-                        TokenKind::Ident(s) if s == "_" => {
+                        TokenKind::Ident(s) if s == "_" && self.peek_next().kind != TokenKind::ColonColon => {
                             let sp = self.bump().span;
                             Some((MatchPattern::Wildcard, sp))
+                        }
+                        TokenKind::Ident(s) if s == "None" && self.peek_next().kind != TokenKind::ColonColon => {
+                            let sp = self.bump().span;
+                            Some((MatchPattern::OptionNone, sp))
+                        }
+                        TokenKind::Ident(s)
+                            if matches!(s.as_str(), "Some" | "Ok" | "Err")
+                                && self.peek_next().kind == TokenKind::LParen =>
+                        {
+                            let kw = s.clone();
+                            let ksp = self.bump().span;
+                            self.bump(); // `(`
+                            let (binding, _) = self.expect_ident("match pattern binding");
+                            let rp_sp = self.expect(&TokenKind::RParen, "expected `)` after match pattern binding");
+                            let pat = match kw.as_str() {
+                                "Some" => MatchPattern::OptionSome(binding),
+                                "Ok" => MatchPattern::ResultOk(binding),
+                                _ => MatchPattern::ResultErr(binding),
+                            };
+                            Some((pat, ksp.merge(rp_sp)))
                         }
                         TokenKind::Ident(_) if self.peek_next().kind == TokenKind::ColonColon => {
                             let (enum_name, esp) = self.expect_ident("enum name in match arm");
                             self.bump(); // `::`
                             let (variant, vsp) = self.expect_ident("variant name in match arm");
-                            Some((MatchPattern::EnumVariant { enum_name, variant }, esp.merge(vsp)))
+                            match (enum_name.as_str(), variant.as_str()) {
+                                ("Option", "None") => Some((MatchPattern::OptionNone, esp.merge(vsp))),
+                                ("Option", "Some") => {
+                                    self.expect(&TokenKind::LParen, "expected `(` after `Option::Some`");
+                                    let (binding, _) = self.expect_ident("match pattern binding");
+                                    let rp_sp = self.expect(&TokenKind::RParen, "expected `)` after match pattern binding");
+                                    Some((MatchPattern::OptionSome(binding), esp.merge(rp_sp)))
+                                }
+                                ("Result", "Ok") => {
+                                    self.expect(&TokenKind::LParen, "expected `(` after `Result::Ok`");
+                                    let (binding, _) = self.expect_ident("match pattern binding");
+                                    let rp_sp = self.expect(&TokenKind::RParen, "expected `)` after match pattern binding");
+                                    Some((MatchPattern::ResultOk(binding), esp.merge(rp_sp)))
+                                }
+                                ("Result", "Err") => {
+                                    self.expect(&TokenKind::LParen, "expected `(` after `Result::Err`");
+                                    let (binding, _) = self.expect_ident("match pattern binding");
+                                    let rp_sp = self.expect(&TokenKind::RParen, "expected `)` after match pattern binding");
+                                    Some((MatchPattern::ResultErr(binding), esp.merge(rp_sp)))
+                                }
+                                _ => Some((
+                                    MatchPattern::EnumVariant { enum_name, variant },
+                                    esp.merge(vsp),
+                                )),
+                            }
                         }
                         _ => {
                             let sp = self.peek().span;
                             self.errors.push(ParseError {
                                 message: format!(
-                                    "expected match pattern (`Enum::Variant` or `_`), found `{:?}`",
+                                    "expected match pattern (`Enum::Variant`, `Some(x)`, `None`, `Ok(x)`, `Err(x)`, or `_`), found `{:?}`",
                                     self.peek().kind
                                 ),
                                 span: sp,
@@ -744,10 +827,11 @@ impl<'a> Parser<'a> {
                                 } else {
                                     while !matches!(
                                         self.peek().kind,
-                                        TokenKind::Comma | TokenKind::RBrace | TokenKind::Eof
+                                        TokenKind::Semi | TokenKind::Comma | TokenKind::RBrace | TokenKind::Eof
                                     ) {
                                         self.bump();
                                     }
+                                    self.eat(&TokenKind::Semi);
                                 }
                                 self.eat(&TokenKind::Comma);
                             }
@@ -756,7 +840,17 @@ impl<'a> Parser<'a> {
                     };
                     if let Some((pattern, pat_sp)) = pat_opt {
                         self.expect(&TokenKind::FatArrow, "expected `=>` after match pattern");
-                        let (body, arm_end) = self.parse_block();
+                        let (body, arm_end) = if self.peek().kind == TokenKind::LBrace {
+                            self.parse_block()
+                        } else {
+                            let st_start = self.peek().span;
+                            if let Some(st) = self.parse_stmt() {
+                                let end = stmt_span(&st);
+                                (vec![st], end)
+                            } else {
+                                (Vec::new(), st_start)
+                            }
+                        };
                         self.eat(&TokenKind::Comma);
                         arms.push(MatchArm { pattern, body, span: pat_sp.merge(arm_end) });
                     }
@@ -939,6 +1033,7 @@ impl<'a> Parser<'a> {
                 let end = self.expect(&TokenKind::RBracket, "expected `]` to close list literal");
                 Expr { kind: ExprKind::ListLit(elems), span: tok.span.merge(end) }
             }
+            TokenKind::If => self.parse_if_expr(tok.span),
             TokenKind::New => {
                 // `new StructName { field: expr, ... }` — strictly LL(1), zero `if x { ... }` ambiguity!
                 let (ty_name, _) = self.expect_ident("struct type name after `new`");
@@ -996,6 +1091,37 @@ impl<'a> Parser<'a> {
         self.exit_depth();
         res
     }
+
+    fn parse_if_expr(&mut self, start: Span) -> Expr {
+        if !self.enter_depth() {
+            return Expr { kind: ExprKind::Int(0), span: start };
+        }
+        let cond = self.parse_expr(0);
+        self.expect(&TokenKind::LBrace, "expected `{` after `if` expression condition");
+        let then_expr = self.parse_expr(0);
+        self.expect(&TokenKind::RBrace, "expected `}` after `if` expression `then` branch");
+        self.expect(&TokenKind::Else, "expected `else` in `if` expression");
+        let (else_expr, end) = if self.peek().kind == TokenKind::If {
+            let if_sp = self.bump().span;
+            let nested = self.parse_if_expr(if_sp);
+            let nsp = nested.span;
+            (nested, nsp)
+        } else {
+            self.expect(&TokenKind::LBrace, "expected `{` or `if` after `else` in `if` expression");
+            let e = self.parse_expr(0);
+            let end_sp = self.expect(&TokenKind::RBrace, "expected `}` after `else` expression branch");
+            (e, end_sp)
+        };
+        self.exit_depth();
+        Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            },
+            span: start.merge(end),
+        }
+    }
 }
 
 // ============================================================================
@@ -1019,15 +1145,18 @@ test-decl   ::= "test" ws (str-lit | ident) ws block
 type-expr   ::= base-type (ws "!" ws base-type)?
 base-type   ::= "int" | "uint" | "float" | "bool" | "str" | "void" | ident ("[" ws type-expr (ws "," ws type-expr)* ws "]")?
 block       ::= "{" ws (stmt ws)* "}"
-stmt        ::= let-stmt | assign-stmt | guard-stmt | if-stmt | while-stmt | for-stmt | match-stmt | ret-stmt | fail-stmt | expr ";"
+stmt        ::= let-stmt | assign-stmt | guard-stmt | if-stmt | while-stmt | for-stmt | break-stmt | continue-stmt | match-stmt | ret-stmt | fail-stmt | expr ";"
 let-stmt    ::= ("let" | "mut" | "own") ws ("mut" ws)? ident (ws ":" ws type-expr)? ws "=" ws expr ";"
 assign-stmt ::= ident ws "=" ws expr ";"
 guard-stmt  ::= "guard" ws expr ws "else" ws (ret-stmt | fail-stmt)
 if-stmt     ::= "if" ws expr ws block (ws "else" ws (if-stmt | block))?
 while-stmt  ::= "while" ws expr ws block
-for-stmt    ::= "for" ws ident ws "in" ws expr ws ".." ws expr ws block
+for-stmt    ::= "for" ws ident ws "in" ws expr (ws ".." ws expr)? ws block
+break-stmt  ::= "break" ";"
+continue-stmt ::= "continue" ";"
 match-stmt  ::= "match" ws expr ws "{" ws (match-arm ws)* "}"
-match-arm   ::= (ident "::" ident | "_") ws "=>" ws block (ws ",")?
+match-arm   ::= match-pat ws "=>" ws (block | stmt) (ws ",")?
+match-pat   ::= ("Option::")? "Some" "(" ws ident ws ")" | ("Option::")? "None" | ("Result::")? "Ok" "(" ws ident ws ")" | ("Result::")? "Err" "(" ws ident ws ")" | ident "::" ident | "_"
 ret-stmt    ::= "return" (ws expr)? ";"
 fail-stmt   ::= "fail" ws expr ";"
 expr        ::= or-expr
@@ -1039,7 +1168,8 @@ add-expr    ::= mul-expr (ws ("+" | "-") ws mul-expr)*
 mul-expr    ::= unary (ws ("*" | "/" | "%") ws unary)*
 unary       ::= ("-" | "not" | "!") ws unary | postfix
 postfix     ::= primary ("?" | "." ident | "[" ws expr ws "]")*
-primary     ::= float-lit | int-lit | str-lit | "true" | "false" | "(" ws expr ws ")" | list-lit | struct-init | ident ("::" ident | "(" ws (expr (ws "," ws expr)*)? ws ")")?
+primary     ::= float-lit | int-lit | str-lit | "true" | "false" | "(" ws expr ws ")" | if-expr | list-lit | struct-init | ident ("::" ident | "(" ws (expr (ws "," ws expr)*)? ws ")")?
+if-expr     ::= "if" ws expr ws "{" ws expr ws "}" ws "else" ws ("{" ws expr ws "}" | if-expr)
 list-lit    ::= "[" ws (expr (ws "," ws expr)*)? ws "]"
 struct-init ::= "new" ws ident ws "{" ws (ident ws ":" ws expr (ws "," ws ident ws ":" ws expr)*)? ws "}"
 ident       ::= [a-zA-Z_][a-zA-Z0-9_]*
@@ -1065,15 +1195,18 @@ test_decl: "test" (STRING | IDENT) block
 type_expr: base_type ("!" base_type)?
 base_type: "int" | "uint" | "float" | "bool" | "str" | "void" | IDENT ("[" type_expr ("," type_expr)* "]")?
 block: "{" stmt* "}"
-stmt: let_stmt | assign_stmt | guard_stmt | if_stmt | while_stmt | for_stmt | match_stmt | ret_stmt | fail_stmt | expr ";"
+stmt: let_stmt | assign_stmt | guard_stmt | if_stmt | while_stmt | for_stmt | break_stmt | continue_stmt | match_stmt | ret_stmt | fail_stmt | expr ";"
 let_stmt: ("let" | "mut" | "own") "mut"? IDENT (":" type_expr)? "=" expr ";"
 assign_stmt: IDENT "=" expr ";"
 guard_stmt: "guard" expr "else" (ret_stmt | fail_stmt)
 if_stmt: "if" expr block ("else" (if_stmt | block))?
 while_stmt: "while" expr block
-for_stmt: "for" IDENT "in" expr ".." expr block
+for_stmt: "for" IDENT "in" expr (".." expr)? block
+break_stmt: "break" ";"
+continue_stmt: "continue" ";"
 match_stmt: "match" expr "{" match_arm* "}"
-match_arm: (IDENT "::" IDENT | "_") "=>" block ","?
+match_arm: match_pat "=>" (block | stmt) ","?
+match_pat: "Option::"? "Some" "(" IDENT ")" | "Option::"? "None" | "Result::"? "Ok" "(" IDENT ")" | "Result::"? "Err" "(" IDENT ")" | IDENT "::" IDENT | "_"
 ret_stmt: "return" expr? ";"
 fail_stmt: "fail" expr ";"
 expr: or_expr
@@ -1085,7 +1218,8 @@ add_expr: mul_expr (("+" | "-") mul_expr)*
 mul_expr: unary (("*" | "/" | "%") unary)*
 unary: ("-" | "not" | "!") unary | postfix
 postfix: primary ("?" | "." IDENT | "[" expr "]")*
-primary: FLOAT | INT | STRING | "true" | "false" | "(" expr ")" | list_lit | struct_init | IDENT ("::" IDENT | "(" [expr ("," expr)*] ")")?
+primary: FLOAT | INT | STRING | "true" | "false" | "(" expr ")" | if_expr | list_lit | struct_init | IDENT ("::" IDENT | "(" [expr ("," expr)*] ")")?
+if_expr: "if" expr "{" expr "}" "else" ("{" expr "}" | if_expr)
 list_lit: "[" [expr ("," expr)*] "]"
 struct_init: "new" IDENT "{" [IDENT ":" expr ("," IDENT ":" expr)*] "}"
 IDENT: /[a-zA-Z_][a-zA-Z0-9_]*/
@@ -1244,12 +1378,33 @@ fn fmt_stmt(st: &Stmt, depth: usize, wire: bool, out: &mut String) {
             for s in body { fmt_stmt(s, depth + 1, wire, out); }
             out.push_str(&format!("{}}}{}", ind, nl));
         }
+        Stmt::ForIn { var, iter, body, .. } => {
+            out.push_str(&format!(
+                "{}for {} in {} {{{}",
+                ind,
+                var,
+                fmt_expr(iter, wire),
+                nl
+            ));
+            for s in body { fmt_stmt(s, depth + 1, wire, out); }
+            out.push_str(&format!("{}}}{}", ind, nl));
+        }
+        Stmt::Break { .. } => {
+            out.push_str(&format!("{}break;{}", ind, nl));
+        }
+        Stmt::Continue { .. } => {
+            out.push_str(&format!("{}continue;{}", ind, nl));
+        }
         Stmt::Match { scrutinee, arms, .. } => {
             out.push_str(&format!("{}match {} {{{}", ind, fmt_expr(scrutinee, wire), nl));
             let arm_ind = if wire { String::new() } else { "\t".repeat(depth + 1) };
             for arm in arms {
                 let pat = match &arm.pattern {
                     MatchPattern::EnumVariant { enum_name, variant } => format!("{}::{}", enum_name, variant),
+                    MatchPattern::OptionSome(v) => format!("Some({})", v),
+                    MatchPattern::OptionNone => "None".into(),
+                    MatchPattern::ResultOk(v) => format!("Ok({})", v),
+                    MatchPattern::ResultErr(v) => format!("Err({})", v),
                     MatchPattern::Wildcard => "_".into(),
                 };
                 out.push_str(&format!("{}{} => {{{}", arm_ind, pat, nl));
@@ -1321,6 +1476,23 @@ pub fn fmt_expr(e: &Expr, wire: bool) -> String {
         }
         ExprKind::EnumVariant { enum_name, variant } => format!("{}::{}", enum_name, variant),
         ExprKind::Try(inner) => format!("{}?", fmt_expr(inner, wire)),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            let else_str = match &else_expr.kind {
+                ExprKind::IfExpr { .. } => fmt_expr(else_expr, wire),
+                _ => {
+                    if wire {
+                        format!("{{{}}}", fmt_expr(else_expr, wire))
+                    } else {
+                        format!("{{ {} }}", fmt_expr(else_expr, wire))
+                    }
+                }
+            };
+            if wire {
+                format!("if {}{{{}}}else {}", fmt_expr(cond, wire), fmt_expr(then_expr, wire), else_str)
+            } else {
+                format!("if {} {{ {} }} else {}", fmt_expr(cond, wire), fmt_expr(then_expr, wire), else_str)
+            }
+        }
     }
 }
 
@@ -1598,5 +1770,189 @@ mod tests {
         let l = export_lark();
         assert!(l.contains("FLOAT"));
         assert!(l.contains("import_decl"));
+    }
+
+    #[test]
+    fn parse_v10_break_continue_and_for_in_vs_for_range() {
+        let src = r#"
+            fn process(xs: List[int]) -> int {
+                mut sum = 0;
+                for item in xs {
+                    if item < 0 { continue; }
+                    if item == 99 { break; }
+                    sum = sum + item;
+                }
+                for i in 0..len(xs) {
+                    sum = sum + i;
+                }
+                return sum;
+            }
+        "#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lerrs: {:?}", lerrs);
+        let (m, perrs) = parse(&toks);
+        assert!(perrs.is_empty(), "perrs: {:?}", perrs);
+        assert!(matches!(m.functions[0].body[1], Stmt::ForIn { .. }));
+        assert!(matches!(m.functions[0].body[2], Stmt::ForRange { .. }));
+        if let Stmt::ForIn { body, .. } = &m.functions[0].body[1] {
+            if let Stmt::If { then_body, .. } = &body[0] {
+                assert!(matches!(then_body[0], Stmt::Continue { .. }));
+            } else {
+                panic!("expected Stmt::If");
+            }
+            if let Stmt::If { then_body, .. } = &body[1] {
+                assert!(matches!(then_body[0], Stmt::Break { .. }));
+            } else {
+                panic!("expected Stmt::If");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_v10_if_expr_and_else_if_chains() {
+        let src = r#"
+            fn classify(x: int) -> str {
+                let s = if x < 0 { "neg" } else if x == 0 { "zero" } else { "pos" };
+                if x == 42 {
+                    return "answer";
+                }
+                return s;
+            }
+        "#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lerrs: {:?}", lerrs);
+        let (m, perrs) = parse(&toks);
+        assert!(perrs.is_empty(), "perrs: {:?}", perrs);
+        match &m.functions[0].body[0] {
+            Stmt::Let { value, .. } => match &value.kind {
+                ExprKind::IfExpr { else_expr, .. } => {
+                    assert!(matches!(else_expr.kind, ExprKind::IfExpr { .. }));
+                }
+                other => panic!("expected IfExpr, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+        assert!(matches!(m.functions[0].body[1], Stmt::If { .. }));
+    }
+
+    #[test]
+    fn parse_v10_match_option_result_and_single_stmt_arms() {
+        let src = r#"
+            enum Priority { Low, High }
+            fn handle(p: Priority, o: Option[int], r: Result[int, str]) @[io] -> int {
+                match p {
+                    Priority::Low => println("low");
+                    Priority::High => { println("high"); }
+                }
+                match o {
+                    Option::Some(v) => return v;
+                    Option::None => println("none");
+                }
+                match o {
+                    Some(_) => println("any");
+                    None => println("empty");
+                }
+                match r {
+                    Result::Ok(x) => return x;
+                    Result::Err(e) => { println(e); return -1; }
+                }
+                match r {
+                    Ok(v) => return v;
+                    Err(_) => return 0;
+                }
+            }
+        "#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lerrs: {:?}", lerrs);
+        let (m, perrs) = parse(&toks);
+        assert!(perrs.is_empty(), "perrs: {:?}", perrs);
+        assert_eq!(m.functions[0].body.len(), 5);
+        if let Stmt::Match { arms, .. } = &m.functions[0].body[2] {
+            assert_eq!(arms[0].pattern, MatchPattern::OptionSome("_".into()));
+            assert_eq!(arms[0].body.len(), 1);
+            assert_eq!(arms[1].pattern, MatchPattern::OptionNone);
+        } else {
+            panic!("expected Match");
+        }
+        if let Stmt::Match { arms, .. } = &m.functions[0].body[4] {
+            assert_eq!(arms[0].pattern, MatchPattern::ResultOk("v".into()));
+            assert_eq!(arms[1].pattern, MatchPattern::ResultErr("_".into()));
+        } else {
+            panic!("expected Match");
+        }
+    }
+
+    #[test]
+    fn format_human_gbnf_lark_v10_roundtrip() {
+        let src = r#"
+            mod v10_demo;
+            fn run(xs: List[int], o: Option[int], r: Result[int, str]) -> int {
+                mut acc = if len(xs) == 0 { 0 } else if len(xs) == 1 { xs[0] } else { 10 };
+                for x in xs {
+                    if x == 0 { continue; }
+                    if x < 0 { break; }
+                    acc = acc + x;
+                }
+                match o {
+                    Some(v) => acc = acc + v;
+                    None => acc = acc;
+                }
+                match r {
+                    Ok(v) => return acc + v;
+                    Err(_) => return acc;
+                }
+            }
+        "#;
+        let canonical = format_source(src, false).expect("canonical format failed");
+        let canonical2 = format_source(&canonical, false).expect("canonical roundtrip failed");
+        assert_eq!(canonical, canonical2);
+
+        let wire = format_source(src, true).expect("wire format failed");
+        let (wtoks, wlerrs) = vexil_lexer::tokenize(&wire);
+        assert!(wlerrs.is_empty(), "wire lex errs: {:?}", wlerrs);
+        let (wm, wperrs) = parse(&wtoks);
+        assert!(wperrs.is_empty(), "wire parse errs: {:?}", wperrs);
+        let human = emit_human(&wm);
+        assert!(human.contains("v10_demo"));
+        assert!(human.contains("run("));
+
+        let g = export_gbnf();
+        assert!(g.contains("break-stmt"));
+        assert!(g.contains("continue-stmt"));
+        assert!(g.contains("if-expr"));
+        assert!(g.contains("match-pat"));
+        let l = export_lark();
+        assert!(l.contains("break_stmt"));
+        assert!(l.contains("continue_stmt"));
+        assert!(l.contains("if_expr"));
+        assert!(l.contains("match_pat"));
+    }
+
+    #[test]
+    fn parse_v10_deep_if_expr_chain_and_field_range_bounds() {
+        let chain = format!(
+            "fn f() -> int {{ return {}1{} else {{ 0 }}; }}",
+            "if true { ".repeat(200),
+            " } else { 0 }".repeat(199)
+        );
+        let (t1, _) = vexil_lexer::tokenize(&chain);
+        let (_m1, e1) = parse(&t1);
+        assert!(e1.iter().any(|e| e.message.contains("maximum nesting depth")), "e1={:?}", e1);
+
+        let src = r#"
+            type Bounds { lo: int; hi: int; items: List[int]; }
+            fn walk(b: Bounds) -> int {
+                mut s = 0;
+                for i in b.lo..b.hi { s = s + i; }
+                for x in b.items { s = s + x; }
+                return s;
+            }
+        "#;
+        let (t2, l2) = vexil_lexer::tokenize(src);
+        assert!(l2.is_empty(), "l2={:?}", l2);
+        let (m2, p2) = parse(&t2);
+        assert!(p2.is_empty(), "p2={:?}", p2);
+        assert!(matches!(m2.functions[0].body[1], Stmt::ForRange { .. }));
+        assert!(matches!(m2.functions[0].body[2], Stmt::ForIn { .. }));
     }
 }

@@ -1,0 +1,147 @@
+// Vexil v1.0.0 Real-World CLI Pipeline: CSV Aggregation -> JSON + Audit Log
+mod csv_pipeline;
+import "std/json.vxl";
+
+fn tier_label(total: float) -> str {
+	return if total >= 2000.0 {
+		"platinum"
+	} else if total >= 1000.0 {
+		"gold"
+	} else {
+		"silver"
+	};
+}
+
+fn process_csv(content: str) -> Map[str, float] {
+	let lines = str_split(content, "\n");
+	mut totals: Map[str, float] = map_new();
+	for raw_line in lines {
+		let line = str_trim(raw_line);
+		if str_len(line) == 0 or str_starts_with(line, "#") {
+			continue;
+		}
+		if str_starts_with(line, "region,") {
+			continue;
+		}
+		if str_starts_with(line, "END,") {
+			break;
+		}
+		let cols = str_split(line, ",");
+		if len(cols) < 3 {
+			continue;
+		}
+		let region = str_trim(cols[0]);
+		let amt_str = str_trim(cols[1]);
+		let status = str_trim(cols[2]);
+		if str_eq(status, "void") {
+			map_set(totals, region, 0.0);
+			continue;
+		}
+		match str_to_float(amt_str) {
+			Ok(amt) => {
+				let prev = unwrap_or(map_get(totals, region), 0.0);
+				map_set(totals, region, prev + amt);
+			}
+			Err(_) => continue;
+		}
+	}
+	let _removed = map_remove(totals, "cancelled-test");
+	return totals;
+}
+
+fn build_report(totals: Map[str, float], currency: str) -> str {
+	let regions = map_keys(totals);
+	mut amounts: List[float] = [];
+	mut rows: List[str] = [];
+	for reg in regions {
+		let val = unwrap_or(map_get(totals, reg), 0.0);
+		amounts = list_push(amounts, val);
+		let row = str_concat(str_concat(reg, "="), str_concat(float_to_str(val), str_concat(":", tier_label(val))));
+		rows = list_push(rows, row);
+	}
+	let grand = list_sum(amounts);
+	let joined = str_join(rows, " | ");
+	return str_concat(
+		"{",
+		str_concat(
+			json_kv_str("currency", currency),
+			str_concat(
+				",",
+				str_concat(
+					json_kv_int("regions", len(regions)),
+					str_concat(
+						",",
+						str_concat(
+							json_kv_str("grand_total", float_to_str(grand)),
+							str_concat(",", str_concat(json_kv_str("breakdown", joined), "}"))
+						)
+					)
+				)
+			)
+		)
+	);
+}
+
+fn main() @[io, fs] -> int {
+	let currency = unwrap_or(env_get("VEXIL_CURRENCY"), "USD");
+	let default_csv = "region,amount,status\n# Q4 ledger\nnorth, 1250.5, ok\nsouth, 2100.0, ok\nnorth, 750.25, ok\ncancelled-test, 99.0, void\nEND,0,ok\nnorth,99999.0,ok\n";
+	mut content = default_csv;
+	match arg_get(1) {
+		Some(in_path) => {
+			match fs_read(in_path) {
+				Ok(data) => {
+					content = data;
+				}
+				Err(e) => {
+					eprintln(str_concat("read error: ", e));
+					return 1;
+				}
+			}
+		}
+		None => {}
+	}
+	let totals = process_csv(content);
+	let json_out = build_report(totals, currency);
+	println(json_out);
+	match arg_get(2) {
+		Some(out_path) => {
+			match fs_write(out_path, json_out) {
+				Ok(_) => {}
+				Err(e) => {
+					eprintln(e);
+					return 2;
+				}
+			}
+		}
+		None => {}
+	}
+	match arg_get(3) {
+		Some(audit_path) => {
+			let line = str_concat(str_concat("currency=", currency), "\n");
+			match fs_append(audit_path, line) {
+				Ok(_) => {}
+				Err(e) => {
+					eprintln(e);
+					return 3;
+				}
+			}
+		}
+		None => {}
+	}
+	return 0;
+}
+
+test "csv_pipeline_v1" {
+	let sample = "region,amount,status\n  north , 100.5 , ok\nnorth, 49.5, ok\nwest, 2400.0, ok\ncancelled-test, 5.0, void\nEND,0,ok\nnorth,999,ok\n";
+	let m = process_csv(sample);
+	assert(not map_has(m, "cancelled-test"));
+	assert(unwrap_or(map_get(m, "north"), 0.0) == 150.0);
+	assert(unwrap_or(map_get(m, "west"), 0.0) == 2400.0);
+	assert(str_eq(tier_label(2400.0), "platinum"));
+	assert(str_eq(tier_label(1200.0), "gold"));
+	assert(str_eq(tier_label(150.0), "silver"));
+	let report = build_report(m, "EUR");
+	assert(json_validate(report));
+	assert(str_contains(report, "\"currency\":\"EUR\""));
+	assert(str_contains(report, "\"regions\":2"));
+}

@@ -1,8 +1,8 @@
 # Vexil Empirical Benchmark & Eval Report
 
-- **Generated (UTC)**: `2026-12-11T14:08:51Z`
+- **Generated (UTC)**: `2026-12-11T19:11:40Z`
 - **Platform**: `Linux 6.12.105+ (x86_64)` (`x86_64`)
-- **Compiler**: `Vexil v1.0.0-rc1 — The Systems Language Built for AI Coding Agents` | **Rust**: `rustc 1.63.0` | **Node.js**: `v18.20.4`
+- **Compiler**: `Vexil v1.0.0 — The Systems Language Built for AI Coding Agents` | **Rust**: `rustc 1.63.0` | **Node.js**: `v18.20.4`
 - **Tokenizer Backend**: `o200k_base` (`tiktoken (0.14.0)`), `cl100k_base` (`tiktoken (0.14.0)`)
 
 ## 1. Token Efficiency Across 5 Real Tasks
@@ -39,7 +39,7 @@
 
 | Target | Runs | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) | Mean (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `examples/demo.vxl` | 50 | 0.843 | **0.887** | **1.084** | 1.314 | 0.921 |
+| `examples/demo.vxl` | 50 | 1.066 | **1.128** | **1.165** | 1.179 | 1.126 |
 
 ## 3. Native C11 (`learned` vs. `deterministic`) vs. `rustc -O3`
 
@@ -47,20 +47,20 @@ Workload: `count_primes(150000)` (verified stdout across all 3 binaries: `13848`
 
 | Backend | Compile (ms) | Binary Size (KB) | p50 Runtime (ms) | p95 Runtime (ms) | Mean (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Vexil C11 (`--opt-policy learned`) | 94.32 | 15.8 | **8.527** | 8.612 | 8.52 |
-| Vexil C11 (`--opt-policy deterministic`) | 100.81 | 15.8 | **8.622** | 8.708 | 8.572 |
-| `rustc -C opt-level=3` | 131.34 | 326.4 | **8.68** | 8.849 | 8.671 |
+| Vexil C11 (`--opt-policy learned`) | 106.67 | 15.9 | **10.917** | 11.176 | 10.907 |
+| Vexil C11 (`--opt-policy deterministic`) | 113.08 | 15.9 | **11.173** | 13.419 | 11.568 |
+| `rustc -C opt-level=3` | 154.09 | 326.4 | **11.344** | 11.475 | 11.284 |
 
-- **Speed ratio (`learned` / `rustc -O3`)**: `0.982x` (values <= 1.0x mean Vexil is faster or equal).
+- **Speed ratio (`learned` / `rustc -O3`)**: `0.962x` (values <= 1.0x mean Vexil is faster or equal).
 - **Binary size advantage**: Vexil native binary is **20.6x smaller** than `rustc -O3`.
 
 ## 4. Direct WASM & WASI Preview 1 Binary Size & Node.js V8 Execution
 
 | WASM Module / Export | Compile (ms) | Binary Size (bytes) | V8 Instantiate (ms) | p50 Exec (ms) | p95 Exec (ms) | Verified Result |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `demo.wasm` (`fib(40)`) | 1.26 | **304** | 0.685 | 0.00018 | 0.00054 | `102334155` |
-| `prime_bench.wasm` (`count_primes(150000)`) | 1.01 | **170** | 0.192 | 12.951 | 12.973 | `13848` |
-| `v11_wasi.wasm` (`_start` + WASI `fd_write` strings) | 1.15 | **1357** | 1.759 | 0.0046 | 0.0084 | `Hello, Vexil #11` |
+| `demo.wasm` (`fib(40)`) | 1.68 | **304** | 0.718 | 0.00022 | 0.00069 | `102334155` |
+| `prime_bench.wasm` (`count_primes(150000)`) | 1.28 | **170** | 0.179 | 16.854 | 16.981 | `13848` |
+| `v11_wasi.wasm` (`_start` + WASI `fd_write` strings) | 1.44 | **1357** | 1.591 | 0.0063 | 0.0099 | `Hello, Vexil #11` |
 
 ## 5. JSON Self-Repair Oracle vs. Raw `rustc` Error Output
 
@@ -71,21 +71,21 @@ Workload: `count_primes(150000)` (verified stdout across all 3 binaries: `13848`
 
 - **Oracle vs. `rustc` note**: Vexil's JSON oracle reports all **3 multi-phase roots**, suppresses **8 cascading errors**, and embeds **3 machine-applicable `verified: true` byte-span patches** in a single pass (350 `o200k_base` / 341 `cl100k_base` tokens; delta vs. single-phase `rustc` abort: -76.8% `o200k_base`, -73.1% `cl100k_base`).
 
-## 6. Agent Skill Prompt-Caching Token Budget (`skill/SKILL.md` v0.11)
+## 6. Agent Skill Prompt-Caching Token Budget (`skill/SKILL.md` v1.0.0)
 
 | File | Bytes | Lines | `o200k_base` Tokens | `cl100k_base` Tokens | Target Window | Status |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
-| `skill/SKILL.md` | 3636 | 33 | **1324** | **1314** | 1,050–1,750 | PASS |
+| `skill/SKILL.md` | 4536 | 34 | **1638** | **1620** | 1,050–1,750 | PASS |
 
 ## 7. Machine-Readable JSON Payload
 
 ```json
 {
   "metadata": {
-    "timestamp_utc": "2026-12-11T14:08:51Z",
+    "timestamp_utc": "2026-12-11T19:11:40Z",
     "platform": "Linux 6.12.105+ (x86_64)",
     "cpu": "x86_64",
-    "vexil_version": "Vexil v1.0.0-rc1 \u2014 The Systems Language Built for AI Coding Agents",
+    "vexil_version": "Vexil v1.0.0 \u2014 The Systems Language Built for AI Coding Agents",
     "rustc_version": "rustc 1.63.0",
     "node_version": "v18.20.4",
     "tokenizers": {
@@ -226,65 +226,65 @@ Workload: `count_primes(150000)` (verified stdout across all 3 binaries: `13848`
   "check_latency": {
     "file": "examples/demo.vxl",
     "runs": 50,
-    "min_ms": 0.843,
-    "p50_ms": 0.887,
-    "p95_ms": 1.084,
-    "max_ms": 1.314,
-    "mean_ms": 0.921
+    "min_ms": 1.066,
+    "p50_ms": 1.128,
+    "p95_ms": 1.165,
+    "max_ms": 1.179,
+    "mean_ms": 1.126
   },
   "native_runtime": {
     "workload": "count_primes(150000)",
     "verified_output": 13848,
     "runs": 10,
     "vexil_deterministic": {
-      "compile_ms": 100.81,
-      "binary_bytes": 16208,
-      "p50_ms": 8.622,
-      "p95_ms": 8.708,
-      "mean_ms": 8.572
+      "compile_ms": 113.08,
+      "binary_bytes": 16248,
+      "p50_ms": 11.173,
+      "p95_ms": 13.419,
+      "mean_ms": 11.568
     },
     "vexil_learned": {
-      "compile_ms": 94.32,
-      "binary_bytes": 16216,
-      "p50_ms": 8.527,
-      "p95_ms": 8.612,
-      "mean_ms": 8.52
+      "compile_ms": 106.67,
+      "binary_bytes": 16248,
+      "p50_ms": 10.917,
+      "p95_ms": 11.176,
+      "mean_ms": 10.907
     },
     "rustc_o3": {
-      "compile_ms": 131.34,
+      "compile_ms": 154.09,
       "binary_bytes": 334216,
-      "p50_ms": 8.68,
-      "p95_ms": 8.849,
-      "mean_ms": 8.671
+      "p50_ms": 11.344,
+      "p95_ms": 11.475,
+      "mean_ms": 11.284
     },
-    "learned_vs_rustc_ratio": 0.982,
-    "learned_vs_det_ratio": 0.989
+    "learned_vs_rustc_ratio": 0.962,
+    "learned_vs_det_ratio": 0.977
   },
   "wasm_runtime": {
     "fib_40": {
       "bytes": 304,
-      "instantiate_ms": 0.685,
+      "instantiate_ms": 0.718,
       "result": "102334155",
       "iters": 200,
-      "p50_ms": 0.00018,
-      "p95_ms": 0.00054,
-      "compile_ms": 1.26
+      "p50_ms": 0.00022,
+      "p95_ms": 0.00069,
+      "compile_ms": 1.68
     },
     "count_primes": {
       "bytes": 170,
-      "instantiate_ms": 0.192,
+      "instantiate_ms": 0.179,
       "result": "13848",
       "iters": 10,
-      "p50_ms": 12.951,
-      "p95_ms": 12.973,
-      "compile_ms": 1.01
+      "p50_ms": 16.854,
+      "p95_ms": 16.981,
+      "compile_ms": 1.28
     },
     "wasi_strings": {
       "bytes": 1357,
-      "compile_ms": 1.15,
-      "instantiate_ms": 1.759,
-      "p50_ms": 0.0046,
-      "p95_ms": 0.0084,
+      "compile_ms": 1.44,
+      "instantiate_ms": 1.591,
+      "p50_ms": 0.0063,
+      "p95_ms": 0.0099,
       "result": "Hello, Vexil #11",
       "iters": 100
     }
@@ -310,10 +310,10 @@ Workload: `count_primes(150000)` (verified stdout across all 3 binaries: `13848`
   },
   "skill_budget": {
     "path": "skill/SKILL.md",
-    "bytes": 3636,
-    "lines": 33,
-    "o200k_base_tokens": 1324,
-    "cl100k_base_tokens": 1314,
+    "bytes": 4536,
+    "lines": 34,
+    "o200k_base_tokens": 1638,
+    "cl100k_base_tokens": 1620,
     "target_range": [
       1050,
       1750

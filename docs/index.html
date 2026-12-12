@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vexil (.vxl) — The Systems Language Built for AI Coding Agents</title>
+<title>Vexil (.vxl) v1.0.0 — The Systems Language Built for AI Coding Agents</title>
 <style>
   :root { --bg:#0b0e14; --panel:#131823; --border:#232c3d; --text:#e6edf3; --muted:#8b9bb4; --accent:#58a6ff; --green:#3fb950; --amber:#d29922; --red:#f85149; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   * { box-sizing:border-box; }
@@ -38,9 +38,9 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="badge">VEXIL v1.0.0-rc1 · ZERO-DEP RUST COMPILER · WASM f64/STRUCTS/WASI · RFC 8259 MCP & LSP 3.17</div>
+    <div class="badge">VEXIL v1.0.0 · ZERO-DEP RUST COMPILER · FULL WASM/WASI LISTS &amp; RESULT · RFC 8259 MCP &amp; LSP 3.17</div>
     <h1>The systems language built for AI coding agents.</h1>
-    <p class="lead">Vexil (<code>.vxl</code>) pairs a 13-crate zero-dependency Rust compiler with a <strong>sub-millisecond causal self-repair JSON oracle</strong>, explicit algebraic effects, native C11 + pure WebAssembly compilation, and a built-in <code>vexil mcp</code> server for Claude Code, Cursor, and Codex.</p>
+    <p class="lead">Vexil (<code>.vxl</code>) pairs a 13-crate zero-dependency Rust compiler with a <strong>100% Pass@1 causal self-repair JSON oracle</strong>, explicit algebraic effects, portable native C11 + full WebAssembly/WASI compilation, and a built-in <code>vexil mcp</code> server for Claude Code, Cursor, and Codex.</p>
     <div class="cta-row">
       <a class="btn primary" href="https://github.com/l4rp7/vexil">GitHub Repository</a>
       <a class="btn" href="https://github.com/l4rp7/vexil/releases/latest">Download Binaries</a>
@@ -53,14 +53,14 @@
   </header>
 
   <div class="grid">
-    <div class="card"><div class="metric">1.02 ms</div><div class="label">Median 60-case adversarial oracle latency (350 B / 121 tokens)</div></div>
-    <div class="card"><div class="metric">95.2%</div><div class="label">Pass@1 on 60-case adversarial eval (11,500 fuzz inputs: 0 panics)</div></div>
-    <div class="card"><div class="metric">246 B / 1.3 KB</div><div class="label">Pure <code>.wasm</code> &amp; WASI Preview 1 (<code>f64</code>, structs, strings, <code>fd_write</code>, <code>proc_exit</code>)</div></div>
-    <div class="card"><div class="metric">0 deps</div><div class="label">13 pure-Rust crates, built-in <code>vexil mcp</code> &amp; <code>vexild</code> LSP</div></div>
+    <div class="card"><div class="metric">100.0%</div><div class="label">60/60 JSON &amp; CLI oracle hit rate · 21/21 Pass@1 auto-repair (1.11 ms)</div></div>
+    <div class="card"><div class="metric">17,000</div><div class="label">Adversarial fuzz inputs (0 panics/hangs) · 159/159 Rust tests · 0 ASan/LSan leaks</div></div>
+    <div class="card"><div class="metric">4.3 KB</div><div class="label">Full v1.0.0 <code>.wasm</code> (<code>List[T]</code>, <code>Option</code>, <code>Result</code>, structs, WASI parity)</div></div>
+    <div class="card"><div class="metric">0 deps</div><div class="label">13 pure-Rust crates, <code>vexil mcp</code> (8 tools) &amp; <code>vexild</code> LSP 3.17</div></div>
   </div>
 
   <h2>Interactive Self-Repair Oracle Walkthrough</h2>
-  <p class="lead" style="font-size:15px;margin-bottom:14px;">Instead of dumping 60 lines of cascading compiler noise into an LLM's context window, Vexil suppresses cascades and emits exact byte-span verified patches in under a millisecond.</p>
+  <p class="lead" style="font-size:15px;margin-bottom:14px;">Instead of dumping 60 lines of cascading compiler noise into an LLM's context window, Vexil suppresses cascades and emits exact byte-span verified patches in ~1 millisecond.</p>
   <div class="tabs">
     <button class="tab active" onclick="selectCase(0, this)">1. Missing @[io] Effect</button>
     <button class="tab" onclick="selectCase(1, this)">2. Missing @[async] Effect</button>
@@ -95,7 +95,7 @@
 cd hello_ai
 vexil check
 vexil test
-vexil run
+vexil run -- Alice
 vexil run --target wasi</pre>
 
   <footer>
@@ -129,7 +129,7 @@ function render() {
     ? '{\n  "schema": "vexil.oracle.v1",\n  "ok": true,\n  "roots": 0,\n  "cascades_suppressed": 0,\n  "diagnostics": []\n}'
     : c.oracle;
   const st = document.getElementById('code-state');
-  st.textContent = patched ? 'OK (0.7 ms, 0 errors)' : '1 root error (verified patch ready)';
+  st.textContent = patched ? 'OK (1.1 ms, 0 errors)' : '1 root error (verified patch ready)';
   st.className = patched ? 'ok' : 'err';
   document.getElementById('patch-btn').textContent = patched ? 'Reset Broken Code' : 'Apply Verified Patch';
 }

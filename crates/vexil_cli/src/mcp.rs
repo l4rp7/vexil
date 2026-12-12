@@ -187,34 +187,36 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
             }
             Err(e) => (false, e),
         },
-        "vexil_fmt" => match load_source_from_args(args) {
-            Ok(src) => {
-                let (tokens, lex_errs) = vexil_lexer::tokenize(&src);
-                if !lex_errs.is_empty() {
-                    return (
-                        false,
-                        lex_errs
-                            .iter()
-                            .map(|e| format!("L{}:{}: {}", e.span.line, e.span.col, e.message))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
+        "vexil_fmt" => {
+            let raw_res = match args {
+                Some(a) => {
+                    if let Some(src) = a.get("source").and_then(|v| v.as_str()) {
+                        Ok(src.to_string())
+                    } else if let Some(path) = a.get("path").and_then(|v| v.as_str()) {
+                        fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {}", path, e))
+                    } else {
+                        Err("missing required parameter `source` or `path`".to_string())
+                    }
                 }
-                let (module, parse_errs) = vexil_parser::parse(&tokens);
-                if !parse_errs.is_empty() {
-                    return (
-                        false,
-                        parse_errs
-                            .iter()
-                            .map(|e| format!("L{}:{}: {}", e.span.line, e.span.col, e.message))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
+                None => Err("missing required parameter `source` or `path`".to_string()),
+            };
+            match raw_res {
+                Ok(src) => {
+                    let wire = args.and_then(|a| a.get("wire")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    match vexil_parser::format_source(&src, wire) {
+                        Ok(formatted) => (true, formatted),
+                        Err(errs) => (
+                            false,
+                            errs.iter()
+                                .map(|e| format!("L{}:{}: {}", e.span.line, e.span.col, e.message))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                    }
                 }
-                (true, vexil_parser::format_module(&module, false))
+                Err(e) => (false, e),
             }
-            Err(e) => (false, e),
-        },
+        }
         "vexil_build_wasm" => match load_source_from_args(args) {
             Ok(src) => {
                 let target_str = args

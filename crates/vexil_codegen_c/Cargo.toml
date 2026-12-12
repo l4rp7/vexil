@@ -1,6 +1,6 @@
 [package]
 name = "vexil_codegen_c"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Modular C23/C11 native codegen backend for Vexil (.vxl)"
 

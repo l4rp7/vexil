@@ -1,6 +1,6 @@
 [package]
 name = "vexil_typeck"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Type checker, Zero-'a Ownership & Algebraic Effect Checker, Causal Error Graph, and Speculative Patch Engine"
 

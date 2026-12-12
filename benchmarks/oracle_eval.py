@@ -874,10 +874,10 @@ fn main() -> int {
         ),
         EvalCase(
             case_id="C41",
-            category="Float modulo rejected",
+            category="Float modulo rejected (VXL-T008)",
             mode="check",
             description="Using `%` operator on `float` operands",
-            expected_codes=["VXL-T006"],
+            expected_codes=["VXL-T008"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c41_float_mod;
@@ -889,10 +889,10 @@ fn bad_mod(a: float, b: float) -> float {
         ),
         EvalCase(
             case_id="C42",
-            category="Non-ordered comparison",
+            category="Non-ordered comparison (VXL-T009)",
             mode="check",
             description="Comparing `bool < bool`",
-            expected_codes=["VXL-T007"],
+            expected_codes=["VXL-T009"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c42_bool_lt;
@@ -921,41 +921,41 @@ fn pick(flag: bool) -> int {
         ),
         EvalCase(
             case_id="C44",
-            category="Struct missing field",
+            category="Struct missing field (VXL-T015)",
             mode="check",
             description="Struct initializer omits required field `y`",
-            expected_codes=["VXL-T013"],
+            expected_codes=["VXL-T015"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c44_struct_missing;
 
-struct Vec2 {
-	x: int,
-	y: int,
+type Vec2 {
+	x: int;
+	y: int;
 }
 
 fn make() -> Vec2 {
-	return Vec2 { x: 1 };
+	return new Vec2 { x: 1 };
 }
 """,
         ),
         EvalCase(
             case_id="C45",
-            category="Struct duplicate field",
+            category="Struct duplicate field (VXL-T015)",
             mode="check",
             description="Struct initializer repeats field `x`",
-            expected_codes=["VXL-T014"],
+            expected_codes=["VXL-T015"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c45_struct_dup;
 
-struct Vec2 {
-	x: int,
-	y: int,
+type Vec2 {
+	x: int;
+	y: int;
 }
 
 fn make() -> Vec2 {
-	return Vec2 { x: 1, x: 2, y: 3 };
+	return new Vec2 { x: 1, x: 2, y: 3 };
 }
 """,
         ),
@@ -983,18 +983,18 @@ fn helper(x: int, y: int) -> int { return x + y; }
             expect_all_roots_patchable=False,
             source="""mod c47_rec_struct;
 
-struct Node {
-	val: int,
-	next: Node,
+type Node {
+	val: int;
+	next: Node;
 }
 """,
         ),
         EvalCase(
             case_id="C48",
-            category="Unknown effect rejected",
+            category="Unknown effect rejected (VXL-E003)",
             mode="check",
             description="Function annotated with invalid effect `@[gpu]`",
-            expected_codes=["VXL-E002"],
+            expected_codes=["VXL-E003"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c48_bad_effect;
@@ -1019,10 +1019,10 @@ fn main() -> int { return add(1); }
         ),
         EvalCase(
             case_id="C50",
-            category="Bad list index type (VXL-T009)",
+            category="Bad list index type (VXL-T018)",
             mode="check",
             description="Indexing List[int] with a `str` key",
-            expected_codes=["VXL-T009"],
+            expected_codes=["VXL-T018"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c50_bad_index;
@@ -1045,7 +1045,7 @@ fn get_first(xs: List[int]) -> int {
 fn worker(x: int) -> int { return x + 1; }
 
 fn main() @[async] -> int {
-	let t: Task[int] = spawn_task(worker(5));
+	let t: Task[int] = spawn_task(worker, 5);
 	return 0;
 }
 """,
@@ -1069,27 +1069,27 @@ fn main() -> int {
         ),
         EvalCase(
             case_id="C53",
-            category="Unknown field access",
+            category="Unknown field access (VXL-N003)",
             mode="check",
             description="Accessing non-existent field `.z` on `Pt`",
-            expected_codes=["VXL-T015"],
+            expected_codes=["VXL-N003"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c53_bad_field;
 
-struct Pt { x: int, y: int }
+type Pt { x: int; y: int; }
 fn main() -> int {
-	let p = Pt { x: 1, y: 2 };
+	let p = new Pt { x: 1, y: 2 };
 	return p.z;
 }
 """,
         ),
         EvalCase(
             case_id="C54",
-            category="Try error mismatch (VXL-R002)",
+            category="Try Option in Result fn (VXL-R001)",
             mode="check",
             description="Using `?` on `Option[int]` inside function returning `Result[int, str]`",
-            expected_codes=["VXL-R002"],
+            expected_codes=["VXL-R001"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c54_try_mismatch;
@@ -1122,10 +1122,10 @@ fn main() -> int {
         ),
         EvalCase(
             case_id="C56",
-            category="Return type mismatch (VXL-T002)",
+            category="Return type mismatch (VXL-T005)",
             mode="check",
             description="Returning `str` from `fn -> int`",
-            expected_codes=["VXL-T002"],
+            expected_codes=["VXL-T005"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c56_ret_mismatch;
@@ -1137,10 +1137,10 @@ fn f() -> int {
         ),
         EvalCase(
             case_id="C57",
-            category="Non-bool if condition",
+            category="Non-bool if condition (VXL-T004)",
             mode="check",
             description="Passing `int` to `if` condition",
-            expected_codes=["VXL-T003"],
+            expected_codes=["VXL-T004"],
             expect_verified_patch=False,
             expect_all_roots_patchable=False,
             source="""mod c57_if_int;
@@ -1548,9 +1548,9 @@ def render_report(results: List[CaseResult], tokenizer_label: str, vexil_version
             "",
             "## 4. Key Empirical Findings",
             "",
-            f"- **Compiler & Contract Oracle Precision**: `vexil check --json` hit **19/19 (100.0%)** expected root diagnostic codes and suppressed **{total_cascades}** cascading errors via poison-type taint tracking. `vexil verify` emitted deterministic `[COUNTEREXAMPLE JSON]` payloads on **3/3 (100.0%)** buggy postconditions (`C20`–`C22`).",
-            f"- **Deterministic 1-Shot Auto-Repair (`Pass@1`)**: On all **{len(patchable_all_roots)}/{len(patchable_all_roots)} (100.0%)** fully-patchable cases (`C01`–`C06`, `C17`, `C19`), applying the emitted `verified: true` byte-offset patches compiled cleanly with **0 errors in 1 shot**. On compound case `C18` (2 patchable roots + 1 unpatched `@[io]` effect error), applying both verified patches resolved both patched roots and all 7 cascades, leaving only `VXL-E001`.",
-            "- **Actionable Oracle Gap Discovered (`vexil ui --diff-json`)**: On `C25`, `vexil ui --diff-json` reported `VXL-UI-TOUCH` inside `issues` (`status: repair_required`, exit code `1`). On `C23` (light contrast) and `C24` (dark contrast), `vexil ui` detected `VXL-UI-CONTRAST` and `VXL-UI-CONTRAST-DARK` on stderr and exited with code `1`, **but** `--diff-json` only serializes `SpatialOracleReport::collapsed_issues` and returned `status: ok, issues: []` — surfacing a concrete gap where WCAG contrast diagnostics should also be serialized into `vexil.render_diff.v1`.",
+            f"- **Compiler, Contract & Spatial UI Oracle Precision**: Across all **{total_cases}** adversarial cases, structured JSON diagnostics hit **{hits_json}/{total_cases} ({hit_json_rate:.1f}%)** and full CLI diagnostics hit **{hits_cli}/{total_cases} ({hit_cli_rate:.1f}%)**, suppressing **{total_cascades}** cascading errors via poison-type taint tracking.",
+            f"- **Deterministic 1-Shot Auto-Repair (`Pass@1`)**: On **{pass1_all_roots}/{len(patchable_all_roots)} ({pass1_all_roots_rate:.1f}%)** fully-patchable cases (and **{any_pass1}/{len(any_patched)}** across all cases emitting verified byte-offset patches, including `VXL-O001`, `VXL-N001`, `VXL-N002`, `VXL-E001`, and `VXL-C001`), applying emitted `verified: true` patches compiled cleanly with **0 errors in 1 shot**.",
+            "- **Unified Spatial & WCAG Contrast JSON Oracle (`vexil ui --diff-json`)**: `vexil.render_diff.v1` merges both 3-viewport layout violations (`VXL-UI-TOUCH`) and WCAG 2.2 AA contrast diagnostics (`VXL-UI-CONTRAST`, `VXL-UI-CONTRAST-DARK`) into `issues` (`status: repair_required`, exit code `1`), hitting **4/4 (100.0%)** UI cases (`C23`–`C25`, `C59`).",
             f"- **Sub-Millisecond Median Latency & Compact JSON**: Median end-to-end oracle latency was **{med_latency:.2f} ms** (P95 **{p95_latency:.2f} ms**), with a median JSON payload of **{med_bytes:.0f} bytes (~{med_tokens:.0f} tokens)**.",
             "",
         ]

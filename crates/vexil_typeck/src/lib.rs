@@ -12,6 +12,10 @@ const VALID_EFFECTS: &[&str] = &["io", "alloc", "net", "dom", "ffi", "clock", "f
 const POLYMORPHIC_BUILTINS: &[&str] = &[
     "len",
     "list_push",
+    "list_pop",
+    "list_sum",
+    "list_min",
+    "list_max",
     "Some",
     "None",
     "Ok",
@@ -25,6 +29,8 @@ const POLYMORPHIC_BUILTINS: &[&str] = &[
     "map_set",
     "map_get",
     "map_has",
+    "map_keys",
+    "map_remove",
     "chan_new",
     "chan_send",
     "chan_recv",
@@ -194,7 +200,13 @@ fn split_type_err(msg: String) -> (&'static str, String) {
 }
 
 fn is_non_neg_int_lit(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::Int(n) if n >= 0)
+    match &e.kind {
+        ExprKind::Int(n) => *n >= 0,
+        ExprKind::IfExpr { then_expr, else_expr, .. } => {
+            is_non_neg_int_lit(then_expr) && is_non_neg_int_lit(else_expr)
+        }
+        _ => false,
+    }
 }
 
 fn matches_with_lit(val_ty: &Ty, expected: &Ty, expr: &Expr) -> bool {
@@ -357,6 +369,257 @@ fn detect_struct_cycles(
     }
 }
 
+fn builtin_fn_sigs() -> HashMap<String, FnSig> {
+    let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
+    // Built-in stdlib functions with explicit algebraic effects
+    fn_sigs.insert("print".into(), FnSig {
+        params: vec![("v".into(), Ownership::Let, Ty::Int)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Void,
+    });
+    fn_sigs.insert("println".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Void,
+    });
+    fn_sigs.insert("eprint".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Void,
+    });
+    fn_sigs.insert("eprintln".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Void,
+    });
+    // v1.0.0 @[io] CLI, env, and stdin builtins
+    fn_sigs.insert("arg_count".into(), FnSig {
+        params: vec![],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("arg_get".into(), FnSig {
+        params: vec![("idx".into(), Ownership::Let, Ty::Int)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Option(Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("env_get".into(), FnSig {
+        params: vec![("key".into(), Ownership::Let, Ty::Str)],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Option(Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("read_line".into(), FnSig {
+        params: vec![],
+        effects: ["io".to_string()].into_iter().collect(),
+        ret_ty: Ty::Option(Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("assert".into(), FnSig {
+        params: vec![("cond".into(), Ownership::Let, Ty::Bool)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Void,
+    });
+    // v0.5 & v1.0.0 String & conversion builtins
+    fn_sigs.insert("str_len".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("str_concat".into(), FnSig {
+        params: vec![
+            ("a".into(), Ownership::Let, Ty::Str),
+            ("b".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("str_eq".into(), FnSig {
+        params: vec![
+            ("a".into(), Ownership::Let, Ty::Str),
+            ("b".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Bool,
+    });
+    fn_sigs.insert("str_contains".into(), FnSig {
+        params: vec![
+            ("s".into(), Ownership::Let, Ty::Str),
+            ("sub".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Bool,
+    });
+    fn_sigs.insert("str_slice".into(), FnSig {
+        params: vec![
+            ("s".into(), Ownership::Let, Ty::Str),
+            ("start".into(), Ownership::Let, Ty::Int),
+            ("end".into(), Ownership::Let, Ty::Int),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("str_split".into(), FnSig {
+        params: vec![
+            ("s".into(), Ownership::Let, Ty::Str),
+            ("delim".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::List(Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("str_join".into(), FnSig {
+        params: vec![
+            ("parts".into(), Ownership::Let, Ty::List(Box::new(Ty::Str))),
+            ("sep".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("str_replace".into(), FnSig {
+        params: vec![
+            ("s".into(), Ownership::Let, Ty::Str),
+            ("from".into(), Ownership::Let, Ty::Str),
+            ("to".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("str_trim".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("str_starts_with".into(), FnSig {
+        params: vec![
+            ("s".into(), Ownership::Let, Ty::Str),
+            ("prefix".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Bool,
+    });
+    fn_sigs.insert("str_ends_with".into(), FnSig {
+        params: vec![
+            ("s".into(), Ownership::Let, Ty::Str),
+            ("suffix".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Bool,
+    });
+    fn_sigs.insert("str_to_int".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Result(Box::new(Ty::Int), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("str_to_float".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Result(Box::new(Ty::Float), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("int_to_str".into(), FnSig {
+        params: vec![("n".into(), Ownership::Let, Ty::Int)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    // v1.0 Float conversion builtins (SA2/SA3 parity)
+    fn_sigs.insert("int_to_float".into(), FnSig {
+        params: vec![("n".into(), Ownership::Let, Ty::Int)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Float,
+    });
+    fn_sigs.insert("float_to_int".into(), FnSig {
+        params: vec![("x".into(), Ownership::Let, Ty::Float)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("float_to_str".into(), FnSig {
+        params: vec![("x".into(), Ownership::Let, Ty::Float)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+
+    // v0.5 Effect-checked clock builtin
+    fn_sigs.insert("now_ms".into(), FnSig {
+        params: vec![],
+        effects: ["clock".to_string()].into_iter().collect(),
+        ret_ty: Ty::Int,
+    });
+    // v0.6 & v1.0.0 Effect-checked @[fs] File I/O builtins
+    fn_sigs.insert("fs_read".into(), FnSig {
+        params: vec![("path".into(), Ownership::Let, Ty::Str)],
+        effects: ["fs".to_string()].into_iter().collect(),
+        ret_ty: Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("fs_write".into(), FnSig {
+        params: vec![
+            ("path".into(), Ownership::Let, Ty::Str),
+            ("content".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: ["fs".to_string()].into_iter().collect(),
+        ret_ty: Ty::Result(Box::new(Ty::Int), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("fs_append".into(), FnSig {
+        params: vec![
+            ("path".into(), Ownership::Let, Ty::Str),
+            ("data".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: ["fs".to_string()].into_iter().collect(),
+        ret_ty: Ty::Result(Box::new(Ty::Int), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("fs_exists".into(), FnSig {
+        params: vec![("path".into(), Ownership::Let, Ty::Str)],
+        effects: ["fs".to_string()].into_iter().collect(),
+        ret_ty: Ty::Bool,
+    });
+    // v0.6 Pure JSON formatting builtins
+    fn_sigs.insert("json_escape".into(), FnSig {
+        params: vec![("s".into(), Ownership::Let, Ty::Str)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("json_kv_str".into(), FnSig {
+        params: vec![
+            ("k".into(), Ownership::Let, Ty::Str),
+            ("v".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    fn_sigs.insert("json_kv_int".into(), FnSig {
+        params: vec![
+            ("k".into(), Ownership::Let, Ty::Str),
+            ("v".into(), Ownership::Let, Ty::Int),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Str,
+    });
+    // v0.7 Effect-checked @[net] HTTP builtins + pure status inspector
+    fn_sigs.insert("http_get".into(), FnSig {
+        params: vec![("url".into(), Ownership::Let, Ty::Str)],
+        effects: ["net".to_string()].into_iter().collect(),
+        ret_ty: Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("http_post".into(), FnSig {
+        params: vec![
+            ("url".into(), Ownership::Let, Ty::Str),
+            ("body".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: ["net".to_string()].into_iter().collect(),
+        ret_ty: Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+    });
+    fn_sigs.insert("http_status".into(), FnSig {
+        params: vec![("resp".into(), Ownership::Let, Ty::Str)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("http_mock_register".into(), FnSig {
+        params: vec![
+            ("url".into(), Ownership::Let, Ty::Str),
+            ("body".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: ["net".to_string()].into_iter().collect(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs
+}
+
 pub fn check_module(m: &Module) -> CheckResult {
     let mut structs_set = HashSet::new();
     let mut enums_set = HashSet::new();
@@ -450,183 +713,7 @@ pub fn check_module(m: &Module) -> CheckResult {
 
     detect_struct_cycles(m, &struct_fields, &mut diagnostics);
 
-    let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
-    // Built-in stdlib functions with explicit algebraic effects
-    fn_sigs.insert("print".into(), FnSig {
-        params: vec![("v".into(), Ownership::Let, Ty::Int)],
-        effects: ["io".to_string()].into_iter().collect(),
-        ret_ty: Ty::Void,
-    });
-    fn_sigs.insert("println".into(), FnSig {
-        params: vec![("s".into(), Ownership::Let, Ty::Str)],
-        effects: ["io".to_string()].into_iter().collect(),
-        ret_ty: Ty::Void,
-    });
-    fn_sigs.insert("eprint".into(), FnSig {
-        params: vec![("s".into(), Ownership::Let, Ty::Str)],
-        effects: ["io".to_string()].into_iter().collect(),
-        ret_ty: Ty::Void,
-    });
-    fn_sigs.insert("eprintln".into(), FnSig {
-        params: vec![("s".into(), Ownership::Let, Ty::Str)],
-        effects: ["io".to_string()].into_iter().collect(),
-        ret_ty: Ty::Void,
-    });
-    fn_sigs.insert("assert".into(), FnSig {
-        params: vec![("cond".into(), Ownership::Let, Ty::Bool)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Void,
-    });
-    // v0.5 String & conversion builtins
-    fn_sigs.insert("str_len".into(), FnSig {
-        params: vec![("s".into(), Ownership::Let, Ty::Str)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Int,
-    });
-    fn_sigs.insert("str_concat".into(), FnSig {
-        params: vec![
-            ("a".into(), Ownership::Let, Ty::Str),
-            ("b".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    fn_sigs.insert("str_eq".into(), FnSig {
-        params: vec![
-            ("a".into(), Ownership::Let, Ty::Str),
-            ("b".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: HashSet::new(),
-        ret_ty: Ty::Bool,
-    });
-    fn_sigs.insert("str_contains".into(), FnSig {
-        params: vec![
-            ("s".into(), Ownership::Let, Ty::Str),
-            ("sub".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: HashSet::new(),
-        ret_ty: Ty::Bool,
-    });
-    fn_sigs.insert("str_slice".into(), FnSig {
-        params: vec![
-            ("s".into(), Ownership::Let, Ty::Str),
-            ("start".into(), Ownership::Let, Ty::Int),
-            ("end".into(), Ownership::Let, Ty::Int),
-        ],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    fn_sigs.insert("int_to_str".into(), FnSig {
-        params: vec![("n".into(), Ownership::Let, Ty::Int)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    // v1.0 Float conversion builtins (SA2/SA3 parity)
-    fn_sigs.insert("int_to_float".into(), FnSig {
-        params: vec![("n".into(), Ownership::Let, Ty::Int)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Float,
-    });
-    fn_sigs.insert("float_to_int".into(), FnSig {
-        params: vec![("x".into(), Ownership::Let, Ty::Float)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Int,
-    });
-    fn_sigs.insert("float_to_str".into(), FnSig {
-        params: vec![("x".into(), Ownership::Let, Ty::Float)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    // v0.5 List[int] builtins
-    fn_sigs.insert("list_sum".into(), FnSig {
-        params: vec![("xs".into(), Ownership::Let, Ty::List(Box::new(Ty::Int)))],
-        effects: HashSet::new(),
-        ret_ty: Ty::Int,
-    });
-    fn_sigs.insert("list_min".into(), FnSig {
-        params: vec![("xs".into(), Ownership::Let, Ty::List(Box::new(Ty::Int)))],
-        effects: HashSet::new(),
-        ret_ty: Ty::Option(Box::new(Ty::Int)),
-    });
-    fn_sigs.insert("list_max".into(), FnSig {
-        params: vec![("xs".into(), Ownership::Let, Ty::List(Box::new(Ty::Int)))],
-        effects: HashSet::new(),
-        ret_ty: Ty::Option(Box::new(Ty::Int)),
-    });
-    // v0.5 Effect-checked clock builtin
-    fn_sigs.insert("now_ms".into(), FnSig {
-        params: vec![],
-        effects: ["clock".to_string()].into_iter().collect(),
-        ret_ty: Ty::Int,
-    });
-    // v0.6 Effect-checked @[fs] File I/O builtins
-    fn_sigs.insert("fs_read".into(), FnSig {
-        params: vec![("path".into(), Ownership::Let, Ty::Str)],
-        effects: ["fs".to_string()].into_iter().collect(),
-        ret_ty: Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
-    });
-    fn_sigs.insert("fs_write".into(), FnSig {
-        params: vec![
-            ("path".into(), Ownership::Let, Ty::Str),
-            ("content".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: ["fs".to_string()].into_iter().collect(),
-        ret_ty: Ty::Result(Box::new(Ty::Int), Box::new(Ty::Str)),
-    });
-    fn_sigs.insert("fs_exists".into(), FnSig {
-        params: vec![("path".into(), Ownership::Let, Ty::Str)],
-        effects: ["fs".to_string()].into_iter().collect(),
-        ret_ty: Ty::Bool,
-    });
-    // v0.6 Pure JSON formatting builtins
-    fn_sigs.insert("json_escape".into(), FnSig {
-        params: vec![("s".into(), Ownership::Let, Ty::Str)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    fn_sigs.insert("json_kv_str".into(), FnSig {
-        params: vec![
-            ("k".into(), Ownership::Let, Ty::Str),
-            ("v".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    fn_sigs.insert("json_kv_int".into(), FnSig {
-        params: vec![
-            ("k".into(), Ownership::Let, Ty::Str),
-            ("v".into(), Ownership::Let, Ty::Int),
-        ],
-        effects: HashSet::new(),
-        ret_ty: Ty::Str,
-    });
-    // v0.7 Effect-checked @[net] HTTP builtins + pure status inspector
-    fn_sigs.insert("http_get".into(), FnSig {
-        params: vec![("url".into(), Ownership::Let, Ty::Str)],
-        effects: ["net".to_string()].into_iter().collect(),
-        ret_ty: Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
-    });
-    fn_sigs.insert("http_post".into(), FnSig {
-        params: vec![
-            ("url".into(), Ownership::Let, Ty::Str),
-            ("body".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: ["net".to_string()].into_iter().collect(),
-        ret_ty: Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
-    });
-    fn_sigs.insert("http_status".into(), FnSig {
-        params: vec![("resp".into(), Ownership::Let, Ty::Str)],
-        effects: HashSet::new(),
-        ret_ty: Ty::Int,
-    });
-    fn_sigs.insert("http_mock_register".into(), FnSig {
-        params: vec![
-            ("url".into(), Ownership::Let, Ty::Str),
-            ("body".into(), Ownership::Let, Ty::Str),
-        ],
-        effects: ["net".to_string()].into_iter().collect(),
-        ret_ty: Ty::Int,
-    });
+    let mut fn_sigs: HashMap<String, FnSig> = builtin_fn_sigs();
 
     let builtin_names: HashSet<String> = fn_sigs
         .keys()
@@ -729,6 +816,7 @@ pub fn check_module(m: &Module) -> CheckResult {
         total_cascades: 0,
         dedup_bindings: HashSet::new(),
         in_contract: false,
+        loop_depth: 0,
         depth: 0,
     };
 
@@ -741,6 +829,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     for t in &m.tests {
         checker.dedup_bindings.clear();
         checker.in_contract = false;
+        checker.loop_depth = 0;
         let mut env = HashMap::new();
         let all_effs: HashSet<String> = VALID_EFFECTS.iter().map(|s| s.to_string()).collect();
         checker.check_stmts(&t.body, &mut env, &Ty::Void, &all_effs);
@@ -761,6 +850,7 @@ struct Checker {
     total_cascades: usize,
     dedup_bindings: HashSet<(String, String, usize)>,
     in_contract: bool,
+    loop_depth: usize,
     depth: usize,
 }
 
@@ -807,6 +897,7 @@ impl Checker {
 
     fn check_fn(&mut self, f: &FnDecl, sig: &FnSig) {
         self.dedup_bindings.clear();
+        self.loop_depth = 0;
         let mut env: HashMap<String, VarInfo> = HashMap::new();
         for (idx, (pname, own, ty)) in sig.params.iter().enumerate() {
             let decl_span = f.params.get(idx).map(|p| p.span).unwrap_or(f.span);
@@ -879,9 +970,17 @@ impl Checker {
         }
         let mut covered = HashSet::new();
         let mut inferred_enum: Option<&str> = None;
+        let mut has_some = false;
+        let mut has_none = false;
+        let mut has_ok = false;
+        let mut has_err = false;
         for arm in arms {
             match &arm.pattern {
                 MatchPattern::Wildcard => return true,
+                MatchPattern::OptionSome(_) => has_some = true,
+                MatchPattern::OptionNone => has_none = true,
+                MatchPattern::ResultOk(_) => has_ok = true,
+                MatchPattern::ResultErr(_) => has_err = true,
                 MatchPattern::EnumVariant { enum_name, variant } => {
                     if inferred_enum.is_none() {
                         inferred_enum = Some(enum_name.as_str());
@@ -891,6 +990,9 @@ impl Checker {
                     }
                 }
             }
+        }
+        if (has_some && has_none) || (has_ok && has_err) {
+            return true;
         }
         if let Some(ename) = inferred_enum {
             if let Some(all) = self.enum_variants.get(ename) {
@@ -904,6 +1006,7 @@ impl Checker {
         for st in stmts {
             match st {
                 Stmt::Return { .. } | Stmt::Fail { .. } => return true,
+                Stmt::Break { .. } | Stmt::Continue { .. } => return false,
                 Stmt::If { then_body, else_body, .. } => {
                     if !else_body.is_empty()
                         && self.stmts_definitely_return(then_body)
@@ -1149,7 +1252,9 @@ impl Checker {
                     }
                     let outer_keys: HashSet<String> = env.keys().cloned().collect();
                     let mut env_b = env.clone();
+                    self.loop_depth += 1;
                     self.check_stmts(body, &mut env_b, ret_ty, allowed_effects);
+                    self.loop_depth -= 1;
                     self.check_inner_unjoined_tasks(&outer_keys, &env_b);
                     for k in &outer_keys {
                         let moved_in_loop = env_b.get(k).map(|v| v.moved).unwrap_or(false)
@@ -1197,7 +1302,9 @@ impl Checker {
                         moved: false, closed: false, joined: false,
                         decl_span: *span,
                     });
+                    self.loop_depth += 1;
                     self.check_stmts(body, &mut env_b, ret_ty, allowed_effects);
+                    self.loop_depth -= 1;
                     self.check_inner_unjoined_tasks(&outer_keys, &env_b);
                     for k in &outer_keys {
                         if k == var {
@@ -1223,6 +1330,81 @@ impl Checker {
                         }
                     }
                 }
+                Stmt::ForIn { var, iter, body, span } => {
+                    let iter_ty = self.check_expr(iter, env, ret_ty, allowed_effects);
+                    let elem_ty = match iter_ty {
+                        Ty::List(elem) => *elem,
+                        Ty::Poison(r) => {
+                            self.suppress_cascade(r);
+                            Ty::Poison(r)
+                        }
+                        other => {
+                            let id = self.emit(
+                                "VXL-T020",
+                                format!("`for` loop iterable must be `List[T]`, found `{}`", other.display_str()),
+                                iter.span,
+                            );
+                            Ty::Poison(id)
+                        }
+                    };
+                    let outer_keys: HashSet<String> = env.keys().cloned().collect();
+                    let mut env_b = env.clone();
+                    if var != "<error>" {
+                        env_b.insert(var.clone(), VarInfo {
+                            ty: elem_ty,
+                            ownership: Ownership::Let,
+                            moved: false,
+                            closed: false,
+                            joined: false,
+                            decl_span: *span,
+                        });
+                    }
+                    self.loop_depth += 1;
+                    self.check_stmts(body, &mut env_b, ret_ty, allowed_effects);
+                    self.loop_depth -= 1;
+                    self.check_inner_unjoined_tasks(&outer_keys, &env_b);
+                    for k in &outer_keys {
+                        if k == var {
+                            continue;
+                        }
+                        let moved_in_loop = env_b.get(k).map(|v| v.moved).unwrap_or(false)
+                            && !env.get(k).map(|v| v.moved).unwrap_or(false);
+                        let closed_in_loop = env_b.get(k).map(|v| v.closed).unwrap_or(false);
+                        if moved_in_loop {
+                            self.emit(
+                                "VXL-O002",
+                                format!("use of moved `own` value `{}` across loop iterations", k),
+                                *span,
+                            );
+                            if let Some(cur) = env.get_mut(k) {
+                                cur.moved = true;
+                            }
+                        }
+                        if closed_in_loop {
+                            if let Some(cur) = env.get_mut(k) {
+                                cur.closed = true;
+                            }
+                        }
+                    }
+                }
+                Stmt::Break { span } => {
+                    if self.loop_depth == 0 {
+                        self.emit(
+                            "VXL-T023",
+                            "`break` statement cannot be used outside of a loop".into(),
+                            *span,
+                        );
+                    }
+                }
+                Stmt::Continue { span } => {
+                    if self.loop_depth == 0 {
+                        self.emit(
+                            "VXL-T023",
+                            "`continue` statement cannot be used outside of a loop".into(),
+                            *span,
+                        );
+                    }
+                }
                 Stmt::Match { scrutinee, arms, span } => {
                     let st = self.check_expr(scrutinee, env, ret_ty, allowed_effects);
                     let outer_keys: HashSet<String> = env.keys().cloned().collect();
@@ -1235,38 +1417,246 @@ impl Checker {
                         }
                         continue;
                     }
-                    let ename = match st {
-                        Ty::Enum(name) => name,
-                        Ty::Option(_) => {
-                            self.emit(
-                                "VXL-M002",
-                                "`match` scrutinee must be an enum, found `Option[...]` (use `is_some`/`is_none`/`unwrap_or`/`?`)".into(),
-                                scrutinee.span,
-                            );
+                    let mut arm_envs: Vec<(HashMap<String, VarInfo>, bool, Option<&str>)> = Vec::new();
+                    let is_exhaustive = match st {
+                        Ty::Option(inner_ty) => {
+                            let mut has_some = false;
+                            let mut has_none = false;
+                            let mut has_wildcard = false;
                             for arm in arms {
+                                let mut bound_var: Option<&str> = None;
                                 let mut env_arm = env.clone();
+                                match &arm.pattern {
+                                    MatchPattern::Wildcard => {
+                                        if has_wildcard {
+                                            self.emit("VXL-M004", "duplicate wildcard `_` match arm".into(), arm.span);
+                                        } else if has_some && has_none {
+                                            self.emit("VXL-M005", "unreachable wildcard `_` arm: all variants of `Option` are already covered".into(), arm.span);
+                                        }
+                                        has_wildcard = true;
+                                    }
+                                    MatchPattern::OptionSome(var) => {
+                                        if has_wildcard {
+                                            self.emit("VXL-M005", "unreachable match arm `Some(...)` after wildcard `_`".into(), arm.span);
+                                        } else if has_some {
+                                            self.emit("VXL-M004", "duplicate match arm for `Option::Some`".into(), arm.span);
+                                        }
+                                        has_some = true;
+                                        if var != "_" && var != "<error>" {
+                                            bound_var = Some(var.as_str());
+                                            env_arm.insert(var.clone(), VarInfo {
+                                                ty: (*inner_ty).clone(),
+                                                ownership: Ownership::Let,
+                                                moved: false,
+                                                closed: false,
+                                                joined: false,
+                                                decl_span: arm.span,
+                                            });
+                                        }
+                                    }
+                                    MatchPattern::OptionNone => {
+                                        if has_wildcard {
+                                            self.emit("VXL-M005", "unreachable match arm `None` after wildcard `_`".into(), arm.span);
+                                        } else if has_none {
+                                            self.emit("VXL-M004", "duplicate match arm for `Option::None`".into(), arm.span);
+                                        }
+                                        has_none = true;
+                                    }
+                                    _ => {
+                                        self.emit(
+                                            "VXL-M003",
+                                            format!("match arm pattern does not match scrutinee type `Option[{}]`", inner_ty.display_str()),
+                                            arm.span,
+                                        );
+                                    }
+                                }
                                 self.check_stmts(&arm.body, &mut env_arm, ret_ty, allowed_effects);
                                 self.check_inner_unjoined_tasks(&outer_keys, &env_arm);
+                                let arm_div = self.stmts_definitely_return(&arm.body);
+                                arm_envs.push((env_arm, arm_div, bound_var));
                             }
-                            continue;
+                            let exh = has_wildcard || (has_some && has_none);
+                            if !exh {
+                                let mut missing = Vec::new();
+                                if !has_some { missing.push("Some(_)"); }
+                                if !has_none { missing.push("None"); }
+                                self.emit(
+                                    "VXL-M001",
+                                    format!("non-exhaustive match on `Option`: missing {}", missing.join(", ")),
+                                    *span,
+                                );
+                            }
+                            exh
                         }
-                        Ty::Result(_, _) => {
-                            self.emit(
-                                "VXL-M002",
-                                "`match` scrutinee must be an enum, found `Result[...]` (use `is_ok`/`is_err`/`unwrap_or`/`?`)".into(),
-                                scrutinee.span,
-                            );
+                        Ty::Result(ok_ty, err_ty) => {
+                            let mut has_ok = false;
+                            let mut has_err = false;
+                            let mut has_wildcard = false;
                             for arm in arms {
+                                let mut bound_var: Option<&str> = None;
+                                let mut env_arm = env.clone();
+                                match &arm.pattern {
+                                    MatchPattern::Wildcard => {
+                                        if has_wildcard {
+                                            self.emit("VXL-M004", "duplicate wildcard `_` match arm".into(), arm.span);
+                                        } else if has_ok && has_err {
+                                            self.emit("VXL-M005", "unreachable wildcard `_` arm: all variants of `Result` are already covered".into(), arm.span);
+                                        }
+                                        has_wildcard = true;
+                                    }
+                                    MatchPattern::ResultOk(var) => {
+                                        if has_wildcard {
+                                            self.emit("VXL-M005", "unreachable match arm `Ok(...)` after wildcard `_`".into(), arm.span);
+                                        } else if has_ok {
+                                            self.emit("VXL-M004", "duplicate match arm for `Result::Ok`".into(), arm.span);
+                                        }
+                                        has_ok = true;
+                                        if var != "_" && var != "<error>" {
+                                            bound_var = Some(var.as_str());
+                                            env_arm.insert(var.clone(), VarInfo {
+                                                ty: (*ok_ty).clone(),
+                                                ownership: Ownership::Let,
+                                                moved: false,
+                                                closed: false,
+                                                joined: false,
+                                                decl_span: arm.span,
+                                            });
+                                        }
+                                    }
+                                    MatchPattern::ResultErr(var) => {
+                                        if has_wildcard {
+                                            self.emit("VXL-M005", "unreachable match arm `Err(...)` after wildcard `_`".into(), arm.span);
+                                        } else if has_err {
+                                            self.emit("VXL-M004", "duplicate match arm for `Result::Err`".into(), arm.span);
+                                        }
+                                        has_err = true;
+                                        if var != "_" && var != "<error>" {
+                                            bound_var = Some(var.as_str());
+                                            env_arm.insert(var.clone(), VarInfo {
+                                                ty: (*err_ty).clone(),
+                                                ownership: Ownership::Let,
+                                                moved: false,
+                                                closed: false,
+                                                joined: false,
+                                                decl_span: arm.span,
+                                            });
+                                        }
+                                    }
+                                    _ => {
+                                        self.emit(
+                                            "VXL-M003",
+                                            format!(
+                                                "match arm pattern does not match scrutinee type `Result[{}, {}]`",
+                                                ok_ty.display_str(),
+                                                err_ty.display_str()
+                                            ),
+                                            arm.span,
+                                        );
+                                    }
+                                }
+                                self.check_stmts(&arm.body, &mut env_arm, ret_ty, allowed_effects);
+                                self.check_inner_unjoined_tasks(&outer_keys, &env_arm);
+                                let arm_div = self.stmts_definitely_return(&arm.body);
+                                arm_envs.push((env_arm, arm_div, bound_var));
+                            }
+                            let exh = has_wildcard || (has_ok && has_err);
+                            if !exh {
+                                let mut missing = Vec::new();
+                                if !has_ok { missing.push("Ok(_)"); }
+                                if !has_err { missing.push("Err(_)"); }
+                                self.emit(
+                                    "VXL-M001",
+                                    format!("non-exhaustive match on `Result`: missing {}", missing.join(", ")),
+                                    *span,
+                                );
+                            }
+                            exh
+                        }
+                        Ty::Enum(ename) => {
+                            let all_variants = self.enum_variants.get(&ename).cloned().unwrap_or_default();
+                            let mut covered: HashSet<String> = HashSet::new();
+                            let mut has_wildcard = false;
+                            for arm in arms {
+                                match &arm.pattern {
+                                    MatchPattern::Wildcard => {
+                                        if has_wildcard {
+                                            self.emit(
+                                                "VXL-M004",
+                                                "duplicate wildcard `_` match arm".into(),
+                                                arm.span,
+                                            );
+                                        } else if !all_variants.is_empty() && covered.len() == all_variants.len() {
+                                            self.emit(
+                                                "VXL-M005",
+                                                format!("unreachable wildcard `_` arm: all variants of `{}` are already covered", ename),
+                                                arm.span,
+                                            );
+                                        }
+                                        has_wildcard = true;
+                                    }
+                                    MatchPattern::EnumVariant { enum_name, variant } => {
+                                        if has_wildcard {
+                                            self.emit(
+                                                "VXL-M005",
+                                                format!("unreachable match arm `{}::{}` after wildcard `_`", enum_name, variant),
+                                                arm.span,
+                                            );
+                                        } else if enum_name != &ename {
+                                            self.emit(
+                                                "VXL-M003",
+                                                format!("match arm enum `{}` does not match scrutinee enum `{}`", enum_name, ename),
+                                                arm.span,
+                                            );
+                                        } else if !all_variants.iter().any(|v| v == variant) {
+                                            self.emit(
+                                                "VXL-N004",
+                                                format!("enum `{}` has no variant `{}`", ename, variant),
+                                                arm.span,
+                                            );
+                                        } else if !covered.insert(variant.clone()) {
+                                            self.emit(
+                                                "VXL-M004",
+                                                format!("duplicate match arm for `{}::{}`", ename, variant),
+                                                arm.span,
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        self.emit(
+                                            "VXL-M003",
+                                            format!("match arm pattern does not match scrutinee enum `{}`", ename),
+                                            arm.span,
+                                        );
+                                    }
+                                }
                                 let mut env_arm = env.clone();
                                 self.check_stmts(&arm.body, &mut env_arm, ret_ty, allowed_effects);
                                 self.check_inner_unjoined_tasks(&outer_keys, &env_arm);
+                                let arm_div = self.stmts_definitely_return(&arm.body);
+                                arm_envs.push((env_arm, arm_div, None));
                             }
-                            continue;
+                            let exh = has_wildcard
+                                || all_variants.iter().all(|v| covered.contains(v));
+                            if !exh {
+                                let missing: Vec<String> = all_variants
+                                    .iter()
+                                    .filter(|v| !covered.contains(*v))
+                                    .map(|v| format!("{}::{}", ename, v))
+                                    .collect();
+                                if !missing.is_empty() {
+                                    self.emit(
+                                        "VXL-M001",
+                                        format!("non-exhaustive match on enum `{}`: missing variants {}", ename, missing.join(", ")),
+                                        *span,
+                                    );
+                                }
+                            }
+                            exh
                         }
                         other => {
                             self.emit(
                                 "VXL-M002",
-                                format!("`match` scrutinee must be an enum, found `{}`", other.display_str()),
+                                format!("`match` scrutinee must be an enum, `Option[T]`, or `Result[T, E]`, found `{}`", other.display_str()),
                                 scrutinee.span,
                             );
                             for arm in arms {
@@ -1277,92 +1667,24 @@ impl Checker {
                             continue;
                         }
                     };
-                    let all_variants = self.enum_variants.get(&ename).cloned().unwrap_or_default();
-                    let mut covered: HashSet<String> = HashSet::new();
-                    let mut has_wildcard = false;
-                    let mut arm_envs: Vec<(HashMap<String, VarInfo>, bool)> = Vec::new();
-
-                    for arm in arms {
-                        match &arm.pattern {
-                            MatchPattern::Wildcard => {
-                                if has_wildcard {
-                                    self.emit(
-                                        "VXL-M004",
-                                        "duplicate wildcard `_` match arm".into(),
-                                        arm.span,
-                                    );
-                                } else if !all_variants.is_empty() && covered.len() == all_variants.len() {
-                                    self.emit(
-                                        "VXL-M005",
-                                        format!("unreachable wildcard `_` arm: all variants of `{}` are already covered", ename),
-                                        arm.span,
-                                    );
-                                }
-                                has_wildcard = true;
-                            }
-                            MatchPattern::EnumVariant { enum_name, variant } => {
-                                if has_wildcard {
-                                    self.emit(
-                                        "VXL-M005",
-                                        format!("unreachable match arm `{}::{}` after wildcard `_`", enum_name, variant),
-                                        arm.span,
-                                    );
-                                } else if enum_name != &ename {
-                                    self.emit(
-                                        "VXL-M003",
-                                        format!("match arm enum `{}` does not match scrutinee enum `{}`", enum_name, ename),
-                                        arm.span,
-                                    );
-                                } else if !all_variants.iter().any(|v| v == variant) {
-                                    self.emit(
-                                        "VXL-N004",
-                                        format!("enum `{}` has no variant `{}`", ename, variant),
-                                        arm.span,
-                                    );
-                                } else if !covered.insert(variant.clone()) {
-                                    self.emit(
-                                        "VXL-M004",
-                                        format!("duplicate match arm for `{}::{}`", ename, variant),
-                                        arm.span,
-                                    );
-                                }
-                            }
-                        }
-                        let mut env_arm = env.clone();
-                        self.check_stmts(&arm.body, &mut env_arm, ret_ty, allowed_effects);
-                        self.check_inner_unjoined_tasks(&outer_keys, &env_arm);
-                        let arm_div = self.stmts_definitely_return(&arm.body);
-                        arm_envs.push((env_arm, arm_div));
-                    }
-
-                    let is_exhaustive = has_wildcard
-                        || all_variants.iter().all(|v| covered.contains(v));
-                    if !is_exhaustive {
-                        let missing: Vec<String> = all_variants
-                            .iter()
-                            .filter(|v| !covered.contains(*v))
-                            .map(|v| format!("{}::{}", ename, v))
-                            .collect();
-                        if !missing.is_empty() {
-                            self.emit(
-                                "VXL-M001",
-                                format!("non-exhaustive match on enum `{}`: missing variants {}", ename, missing.join(", ")),
-                                *span,
-                            );
-                        }
-                    }
 
                     for k in &outer_keys {
                         if let Some(cur) = env.get_mut(k) {
-                            if arm_envs.iter().any(|(ae, div)| !div && ae.get(k).map(|v| v.moved).unwrap_or(false)) {
+                            if arm_envs.iter().any(|(ae, div, b)| {
+                                !div && *b != Some(k.as_str()) && ae.get(k).map(|v| v.moved).unwrap_or(false)
+                            }) {
                                 cur.moved = true;
                             }
-                            if arm_envs.iter().any(|(ae, div)| !div && ae.get(k).map(|v| v.closed).unwrap_or(false)) {
+                            if arm_envs.iter().any(|(ae, div, b)| {
+                                !div && *b != Some(k.as_str()) && ae.get(k).map(|v| v.closed).unwrap_or(false)
+                            }) {
                                 cur.closed = true;
                             }
                             if is_exhaustive
                                 && !arm_envs.is_empty()
-                                && arm_envs.iter().all(|(ae, _)| ae.get(k).map(|v| v.joined).unwrap_or(false))
+                                && arm_envs.iter().all(|(ae, _, b)| {
+                                    *b != Some(k.as_str()) && ae.get(k).map(|v| v.joined).unwrap_or(false)
+                                })
                             {
                                 cur.joined = true;
                             }
@@ -1687,6 +2009,64 @@ impl Checker {
                         }
                     }
                 }
+                if callee == "list_pop" {
+                    if args.len() != 1 {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        let id = self.emit("VXL-T011", format!("`list_pop` expects 1 args, found {}", args.len()), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let lt = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = lt { self.suppress_cascade(r); return Ty::Poison(r); }
+                    match lt {
+                        Ty::List(elem) => return Ty::Option(elem),
+                        other => {
+                            let id = self.emit(
+                                "VXL-T012",
+                                format!("arg 1 to `list_pop`: expected `List[T]`, found `{}`", other.display_str()),
+                                args[0].span,
+                            );
+                            return Ty::Poison(id);
+                        }
+                    }
+                }
+                if callee == "list_sum" || callee == "list_min" || callee == "list_max" {
+                    if args.len() != 1 {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        let id = self.emit("VXL-T011", format!("`{}` expects 1 args, found {}", callee, args.len()), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let lt = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = lt { self.suppress_cascade(r); return Ty::Poison(r); }
+                    match lt {
+                        Ty::List(elem) => match *elem {
+                            Ty::Int => {
+                                return if callee == "list_sum" { Ty::Int } else { Ty::Option(Box::new(Ty::Int)) };
+                            }
+                            Ty::Float => {
+                                return if callee == "list_sum" { Ty::Float } else { Ty::Option(Box::new(Ty::Float)) };
+                            }
+                            Ty::Any => {
+                                return if callee == "list_sum" { Ty::Int } else { Ty::Option(Box::new(Ty::Int)) };
+                            }
+                            other => {
+                                let id = self.emit(
+                                    "VXL-T012",
+                                    format!("arg `xs` to `{}`: expected `List[int]` or `List[float]`, found `List[{}]`", callee, other.display_str()),
+                                    args[0].span,
+                                );
+                                return Ty::Poison(id);
+                            }
+                        },
+                        other => {
+                            let id = self.emit(
+                                "VXL-T012",
+                                format!("arg `xs` to `{}`: expected `List[int]` or `List[float]`, found `{}`", callee, other.display_str()),
+                                args[0].span,
+                            );
+                            return Ty::Poison(id);
+                        }
+                    }
+                }
                 if callee == "Some" {
                     if args.len() != 1 {
                         self.check_unused_args(args, env, ret_ty, allowed_effects);
@@ -1871,6 +2251,57 @@ impl Checker {
                         }
                         other => {
                             let id = self.emit("VXL-T012", format!("arg 1 to `map_has`: expected `Map[K, V]`, found `{}`", other.display_str()), args[0].span);
+                            return Ty::Poison(id);
+                        }
+                    }
+                }
+                if callee == "map_keys" {
+                    if args.len() != 1 {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        let id = self.emit("VXL-T011", format!("`map_keys` expects 1 args, found {}", args.len()), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let mt = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = mt { self.suppress_cascade(r); return Ty::Poison(r); }
+                    match mt {
+                        Ty::Map(mk, _) => return Ty::List(mk),
+                        other => {
+                            let id = self.emit(
+                                "VXL-T012",
+                                format!("arg 1 to `map_keys`: expected `Map[K, V]`, found `{}`", other.display_str()),
+                                args[0].span,
+                            );
+                            return Ty::Poison(id);
+                        }
+                    }
+                }
+                if callee == "map_remove" {
+                    if args.len() != 2 {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        let id = self.emit("VXL-T011", format!("`map_remove` expects 2 args, found {}", args.len()), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let mt = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    let kt = self.check_expr(&args[1], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = mt { self.suppress_cascade(r); return Ty::Poison(r); }
+                    if let Ty::Poison(r) = kt { self.suppress_cascade(r); return Ty::Poison(r); }
+                    match mt {
+                        Ty::Map(mk, _) => {
+                            if !matches_with_lit(&kt, &mk, &args[1]) {
+                                self.emit(
+                                    "VXL-T012",
+                                    format!("key arg to `map_remove`: expected `{}`, found `{}`", mk.display_str(), kt.display_str()),
+                                    args[1].span,
+                                );
+                            }
+                            return Ty::Bool;
+                        }
+                        other => {
+                            let id = self.emit(
+                                "VXL-T012",
+                                format!("arg 1 to `map_remove`: expected `Map[K, V]`, found `{}`", other.display_str()),
+                                args[0].span,
+                            );
                             return Ty::Poison(id);
                         }
                     }
@@ -2310,6 +2741,70 @@ impl Checker {
                     }
                 }
             }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                let ct = self.check_expr(cond, env, ret_ty, allowed_effects);
+                if let Ty::Poison(r) = ct {
+                    self.suppress_cascade(r);
+                } else if ct != Ty::Bool {
+                    self.emit(
+                        "VXL-T004",
+                        format!("`if` condition must be `bool`, found `{}`", ct.display_str()),
+                        cond.span,
+                    );
+                }
+                let outer_keys: HashSet<String> = env.keys().cloned().collect();
+                let mut env_t = env.clone();
+                let mut env_e = env.clone();
+                let tt = self.check_expr(then_expr, &mut env_t, ret_ty, allowed_effects);
+                let et = self.check_expr(else_expr, &mut env_e, ret_ty, allowed_effects);
+                for k in &outer_keys {
+                    if let Some(cur) = env.get_mut(k) {
+                        let t_info = env_t.get(k);
+                        let e_info = env_e.get(k);
+                        let t_moved = t_info.map(|v| v.moved).unwrap_or(false);
+                        let e_moved = e_info.map(|v| v.moved).unwrap_or(false);
+                        let t_closed = t_info.map(|v| v.closed).unwrap_or(false);
+                        let e_closed = e_info.map(|v| v.closed).unwrap_or(false);
+                        let t_joined = t_info.map(|v| v.joined).unwrap_or(false);
+                        let e_joined = e_info.map(|v| v.joined).unwrap_or(false);
+                        if t_moved || e_moved {
+                            cur.moved = true;
+                        }
+                        if t_closed || e_closed {
+                            cur.closed = true;
+                        }
+                        if t_joined && e_joined {
+                            cur.joined = true;
+                        }
+                    }
+                }
+                if let Ty::Poison(r) = tt {
+                    self.suppress_cascade(r);
+                    return Ty::Poison(r);
+                }
+                if let Ty::Poison(r) = et {
+                    self.suppress_cascade(r);
+                    return Ty::Poison(r);
+                }
+                if let Some(unified) = tt.unify(&et) {
+                    unified
+                } else if tt == Ty::Uint && is_non_neg_int_lit(else_expr) {
+                    Ty::Uint
+                } else if et == Ty::Uint && is_non_neg_int_lit(then_expr) {
+                    Ty::Uint
+                } else {
+                    let id = self.emit(
+                        "VXL-T002",
+                        format!(
+                            "`if` expression branches have incompatible types: `{}` vs `{}`",
+                            tt.display_str(),
+                            et.display_str()
+                        ),
+                        expr.span,
+                    );
+                    Ty::Poison(id)
+                }
+            }
         }
     }
 }
@@ -2401,29 +2896,76 @@ pub fn check_with_speculative_patches(src: &str) -> (Module, CheckResult, Vec<St
         return (module, res, pre_errors);
     }
 
-    // Collect known variable/function names for Levenshtein typo speculation
-    let mut known_names: Vec<String> = module.functions.iter().map(|f| f.name.clone()).collect();
-    for f in &module.functions {
-        for p in &f.params { known_names.push(p.name.clone()); }
-        for st in &f.body {
-            if let Stmt::Let { name, .. } = st { known_names.push(name.clone()); }
+    // Collect known variable names & callable (user fn + builtin) names for Levenshtein typo speculation
+    fn collect_stmt_bindings(stmts: &[Stmt], out: &mut Vec<String>) {
+        for st in stmts {
+            match st {
+                Stmt::Let { name, .. } => out.push(name.clone()),
+                Stmt::ForRange { var, body, .. } | Stmt::ForIn { var, body, .. } => {
+                    out.push(var.clone());
+                    collect_stmt_bindings(body, out);
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    collect_stmt_bindings(then_body, out);
+                    collect_stmt_bindings(else_body, out);
+                }
+                Stmt::While { body, .. } => collect_stmt_bindings(body, out),
+                Stmt::Guard { else_stmt, .. } => {
+                    collect_stmt_bindings(std::slice::from_ref(else_stmt.as_ref()), out);
+                }
+                Stmt::Match { arms, .. } => {
+                    for arm in arms {
+                        match &arm.pattern {
+                            MatchPattern::OptionSome(v)
+                            | MatchPattern::ResultOk(v)
+                            | MatchPattern::ResultErr(v)
+                                if v != "_" =>
+                            {
+                                out.push(v.clone());
+                            }
+                            _ => {}
+                        }
+                        collect_stmt_bindings(&arm.body, out);
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    known_names.sort();
-    known_names.dedup();
+
+    let mut known_var_names: Vec<String> = Vec::new();
+    for f in &module.functions {
+        for p in &f.params { known_var_names.push(p.name.clone()); }
+        collect_stmt_bindings(&f.body, &mut known_var_names);
+    }
+    for t in &module.tests {
+        collect_stmt_bindings(&t.body, &mut known_var_names);
+    }
+    known_var_names.sort();
+    known_var_names.dedup();
+
+    let mut known_fn_names: Vec<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+    for b in builtin_fn_sigs().into_keys() {
+        known_fn_names.push(b);
+    }
+    for b in POLYMORPHIC_BUILTINS {
+        known_fn_names.push((*b).to_string());
+    }
+    known_fn_names.sort();
+    known_fn_names.dedup();
 
     let orig_count = res.diagnostics.len();
     let mut emitted_effect_patches: HashSet<(usize, usize, String)> = HashSet::new();
     for d in &mut res.diagnostics {
-        // 1. Typo speculation (VXL-N001 / VXL-N002)
-        if d.code == "VXL-N001" || d.code == "VXL-N002" {
+        // 1a. Variable typo speculation (VXL-N001)
+        if d.code == "VXL-N001" {
             if let Some(bad) = safe_slice(src, d.span.start, d.span.end.min(src.len())) {
-                let mut cands: Vec<(usize, &String)> = known_names.iter()
+                let mut cands: Vec<(usize, &String)> = known_var_names.iter()
                     .map(|k| (levenshtein(bad, k), k))
                     .filter(|(dist, _)| *dist > 0 && *dist <= 2)
                     .collect();
-                cands.sort_by_key(|(dist, _)| *dist);
-                for (_, cand) in cands.into_iter().take(3) {
+                cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                for (_, cand) in cands.into_iter().take(5) {
                     if try_speculative_patch(src, d.span.start, d.span.end, cand, orig_count) {
                         d.patches.push(VerifiedPatch {
                             description: format!("replace `{}` with `{}`", bad, cand),
@@ -2433,6 +2975,32 @@ pub fn check_with_speculative_patches(src: &str) -> (Module, CheckResult, Vec<St
                             verified_resolves_error: true,
                         });
                         break;
+                    }
+                }
+            }
+        }
+        // 1b. Callee typo speculation (VXL-N002): replace ONLY the callee identifier span
+        if d.code == "VXL-N002" {
+            if let Some(bad) = d.message.split('`').nth(1) {
+                let callee_start = d.span.start;
+                let callee_end = callee_start.saturating_add(bad.len());
+                if safe_slice(src, callee_start, callee_end) == Some(bad) {
+                    let mut cands: Vec<(usize, &String)> = known_fn_names.iter()
+                        .map(|k| (levenshtein(bad, k), k))
+                        .filter(|(dist, _)| *dist > 0 && *dist <= 2)
+                        .collect();
+                    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                    for (_, cand) in cands.into_iter().take(5) {
+                        if try_speculative_patch(src, callee_start, callee_end, cand, orig_count) {
+                            d.patches.push(VerifiedPatch {
+                                description: format!("replace `{}` with `{}`", bad, cand),
+                                start: callee_start,
+                                end: callee_end,
+                                replacement: cand.clone(),
+                                verified_resolves_error: true,
+                            });
+                            break;
+                        }
                     }
                 }
             }
@@ -3227,5 +3795,278 @@ mod tests {
         let e001 = res.diagnostics.iter().find(|d| d.code == "VXL-E001").expect("expected VXL-E001");
         assert!(!e001.patches.is_empty(), "expected verified patch replacing @[pure], got: {:?}", e001);
         assert_eq!(e001.patches[0].replacement, "io");
+    }
+
+    #[test]
+    fn v10_break_continue_loop_depth_and_return_analysis() {
+        let ok = r#"
+            fn find_positive(xs: List[int]) -> int {
+                mut found = -1;
+                for x in xs {
+                    if x < 0 { continue; }
+                    if x > 10 {
+                        found = x;
+                        break;
+                    }
+                }
+                while found < 0 {
+                    break;
+                }
+                for i in 0..5 {
+                    if i == 2 { continue; }
+                    if i == 4 { break; }
+                }
+                return found;
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(ok);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+
+        let bad = r#"
+            fn outside() -> void {
+                break;
+                continue;
+            }
+            fn break_no_return(b: bool) -> int {
+                if b {
+                    break;
+                } else {
+                    return 1;
+                }
+            }
+        "#;
+        let (_m2, res2, pre2) = check_with_speculative_patches(bad);
+        assert!(pre2.is_empty(), "pre2: {:?}", pre2);
+        let t023 = res2.diagnostics.iter().filter(|d| d.code == "VXL-T023").count();
+        assert_eq!(t023, 3, "expected 3 VXL-T023 errors, got: {:?}", res2.diagnostics);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-T021"), "break must not satisfy return-path analysis: {:?}", res2.diagnostics);
+    }
+
+    #[test]
+    fn v10_for_in_list_typeck_immutability_and_error() {
+        let ok = r#"
+            fn sum_lens(words: List[str]) -> int {
+                mut total = 0;
+                for w in words {
+                    total = total + str_len(w);
+                }
+                return total;
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(ok);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+
+        let bad = r#"
+            fn bad_for(n: int, xs: List[int]) -> void {
+                for x in n {
+                    let _y = x;
+                }
+                for item in xs {
+                    item = 99;
+                }
+            }
+        "#;
+        let (_m2, res2, pre2) = check_with_speculative_patches(bad);
+        assert!(pre2.is_empty(), "pre2: {:?}", pre2);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-T020"), "diags: {:?}", res2.diagnostics);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-O001"), "diags: {:?}", res2.diagnostics);
+    }
+
+    #[test]
+    fn v10_if_expr_unification_polymorphic_and_errors() {
+        let ok = r#"
+            fn demo(b: bool, c: bool) -> Result[int, str] {
+                let xs: List[int] = if b { [] } else { [1, 2, 3] };
+                let ys = if b { [4] } else { [] };
+                let opt = if b { None } else { Some(10) };
+                let opt2: Option[str] = if b { None } else { None };
+                let res = if b { Ok(len(xs) + len(ys)) } else if c { Err("mid") } else { Ok(unwrap_or(opt, 0)) };
+                let _unused = unwrap_or(opt2, "x");
+                return res;
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(ok);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+
+        let bad = r#"
+            fn bad(x: int) -> int {
+                let a = if x { 1 } else { 2 };
+                let b = if x > 0 { 1 } else { "two" };
+                return a;
+            }
+        "#;
+        let (_m2, res2, pre2) = check_with_speculative_patches(bad);
+        assert!(pre2.is_empty(), "pre2: {:?}", pre2);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-T004"), "diags: {:?}", res2.diagnostics);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-T002"), "diags: {:?}", res2.diagnostics);
+    }
+
+    #[test]
+    fn v10_match_option_result_exhaustiveness_bindings_and_return_analysis() {
+        let ok = r#"
+            fn unwrap_opt(o: Option[int]) -> int {
+                match o {
+                    Some(v) => return v * 2;
+                    None => return 0;
+                }
+            }
+            fn unwrap_res(r: Result[int, str]) -> int {
+                match r {
+                    Result::Ok(v) => return v;
+                    Result::Err(msg) => return -str_len(msg);
+                }
+            }
+            fn wildcard_ok(o: Option[str]) -> int {
+                match o {
+                    Option::Some(s) => return str_len(s);
+                    _ => return 0;
+                }
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(ok);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+
+        let bad = r#"
+            fn missing_none(o: Option[int]) -> int {
+                match o {
+                    Some(v) => return v;
+                }
+            }
+            fn missing_err(r: Result[int, str]) -> int {
+                match r {
+                    Ok(v) => return v;
+                }
+                return 0;
+            }
+            fn wrong_pat(o: Option[int]) -> int {
+                match o {
+                    Ok(v) => return v;
+                    _ => return 0;
+                }
+            }
+        "#;
+        let (_m2, res2, pre2) = check_with_speculative_patches(bad);
+        assert!(pre2.is_empty(), "pre2: {:?}", pre2);
+        let m001 = res2.diagnostics.iter().filter(|d| d.code == "VXL-M001").count();
+        assert_eq!(m001, 2, "expected 2 VXL-M001 diagnostics, got: {:?}", res2.diagnostics);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-T021"), "diags: {:?}", res2.diagnostics);
+        assert!(res2.diagnostics.iter().any(|d| d.code == "VXL-M003"), "diags: {:?}", res2.diagnostics);
+    }
+
+    #[test]
+    fn v10_new_builtins_and_effects() {
+        let ok = r#"
+            fn cli_tool(path: str) @[io, fs] -> Result[int, str] {
+                let argc: int = arg_count();
+                let arg0: Option[str] = arg_get(0);
+                let home: Option[str] = env_get("HOME");
+                let line: Option[str] = read_line();
+                let _a = unwrap_or(arg0, "");
+                let _h = unwrap_or(home, "");
+                let raw = str_trim(unwrap_or(line, " 1,2,3 "));
+                let parts: List[str] = str_split(raw, ",");
+                let joined: str = str_join(parts, ";");
+                let replaced: str = str_replace(joined, ";", "-");
+                let _sw: bool = str_starts_with(replaced, "1");
+                let _ew: bool = str_ends_with(replaced, "3");
+                let n: int = str_to_int("42")?;
+                let f: float = str_to_float("3.14")?;
+                let _fi: int = float_to_int(f);
+
+                let xs: List[int] = [1, 2, 3];
+                let popped: Option[int] = list_pop(xs);
+                let m: Map[str, int] = map_new();
+                map_set(m, "k", n);
+                let ks: List[str] = map_keys(m);
+                let removed: bool = map_remove(m, "k");
+                assert(removed and len(ks) >= 0);
+
+                let appended: int = fs_append(path, replaced)?;
+                return Ok(argc + appended + unwrap_or(popped, 0));
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(ok);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+
+        let bad_eff = r#"
+            fn pure_bad(p: str) -> void {
+                let _c = arg_count();
+                let _a = arg_get(0);
+                let _e = env_get("X");
+                let _r = read_line();
+                let _f = fs_append(p, "x");
+            }
+        "#;
+        let (_m2, res2, pre2) = check_with_speculative_patches(bad_eff);
+        assert!(pre2.is_empty(), "pre2: {:?}", pre2);
+        let io_cnt = res2.diagnostics.iter().filter(|d| d.code == "VXL-E001" && d.message.contains("@[io]")).count();
+        let fs_cnt = res2.diagnostics.iter().filter(|d| d.code == "VXL-E001" && d.message.contains("@[fs]")).count();
+        assert_eq!(io_cnt, 4, "diags: {:?}", res2.diagnostics);
+        assert_eq!(fs_cnt, 1, "diags: {:?}", res2.diagnostics);
+    }
+
+    #[test]
+    fn v10_callee_typo_speculative_verified_patch() {
+        let src = r#"
+            fn compute_sum(a: int, b: int) -> int {
+                return a + b;
+            }
+            fn demo(s: str) @[io] -> int {
+                prntln(str_trm(s));
+                return compute_sm(10, 20);
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(src);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        let n002s: Vec<&Diagnostic> = res.diagnostics.iter().filter(|d| d.code == "VXL-N002").collect();
+        assert_eq!(n002s.len(), 3, "expected 3 VXL-N002 diagnostics, got: {:?}", res.diagnostics);
+
+        for (bad_name, expected_fix) in &[("prntln", "println"), ("str_trm", "str_trim"), ("compute_sm", "compute_sum")] {
+            let diag = n002s.iter().find(|d| d.message.contains(bad_name)).expect("missing diag");
+            assert!(!diag.patches.is_empty(), "expected verified patch for `{}`: {:?}", bad_name, diag);
+            let p = &diag.patches[0];
+            assert!(p.verified_resolves_error);
+            assert_eq!(p.replacement, *expected_fix);
+            assert_eq!(&src[p.start..p.end], *bad_name, "patch span must cover only callee identifier");
+        }
+    }
+
+    #[test]
+    fn v10_match_option_result_duplicate_unreachable_and_polymorphic_builtin_errors() {
+        let src = r#"
+            fn dup_opt(o: Option[int]) -> int {
+                match o {
+                    Some(x) => return x;
+                    Some(y) => return y;
+                    None => return 0;
+                    _ => return -1;
+                }
+            }
+            fn bad_poly(n: int, m: Map[str, int]) -> bool {
+                let _a = list_pop(n);
+                let _b = map_keys(n);
+                return map_remove(m, 123);
+            }
+            fn worker(x: int) -> int { return x; }
+            fn spawn_typo(n: int) @[async] -> int {
+                let t: Task[int] = spawn_task(workr, n);
+                return join_task(t);
+            }
+        "#;
+        let (_m, res, pre) = check_with_speculative_patches(src);
+        assert!(pre.is_empty(), "pre: {:?}", pre);
+        assert!(res.diagnostics.iter().any(|d| d.code == "VXL-M004"), "diags: {:?}", res.diagnostics);
+        assert!(res.diagnostics.iter().any(|d| d.code == "VXL-M005"), "diags: {:?}", res.diagnostics);
+        let t012 = res.diagnostics.iter().filter(|d| d.code == "VXL-T012").count();
+        assert_eq!(t012, 3, "expected 3 VXL-T012 errors for bad list_pop/map_keys/map_remove, got: {:?}", res.diagnostics);
+        let n002 = res.diagnostics.iter().find(|d| d.code == "VXL-N002").expect("expected VXL-N002 on workr");
+        assert!(!n002.patches.is_empty(), "expected verified patch for spawn_task worker typo: {:?}", n002);
+        assert_eq!(n002.patches[0].replacement, "worker");
+        assert_eq!(&src[n002.patches[0].start..n002.patches[0].end], "workr");
     }
 }

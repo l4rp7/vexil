@@ -107,6 +107,10 @@ pub enum MatchPattern {
         enum_name: String,
         variant: String,
     },
+    OptionSome(String),
+    OptionNone,
+    ResultOk(String),
+    ResultErr(String),
     Wildcard,
 }
 
@@ -152,6 +156,18 @@ pub enum Stmt {
         start: Expr,
         end: Expr,
         body: Vec<Stmt>,
+        span: Span,
+    },
+    ForIn {
+        var: String,
+        iter: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
         span: Span,
     },
     Match {
@@ -260,6 +276,11 @@ pub enum ExprKind {
         variant: String,
     },
     Try(Box<Expr>), // expr?
+    IfExpr {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
 }
 
 // ============================================================================
@@ -376,6 +397,15 @@ fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String], depth: usize) -> u64
             fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant)
         }
         ExprKind::Try(inner) => hash_expr_alpha(fnv1a_mix(h, b"?"), inner, env, depth + 1),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            h = fnv1a_mix(h, b"IFE(");
+            h = hash_expr_alpha(h, cond, env, depth + 1);
+            h = fnv1a_mix(h, b"?");
+            h = hash_expr_alpha(h, then_expr, env, depth + 1);
+            h = fnv1a_mix(h, b":");
+            h = hash_expr_alpha(h, else_expr, env, depth + 1);
+            fnv1a_mix(h, b")")
+        }
     }
 }
 
@@ -447,21 +477,52 @@ fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>, depth: us
                 env.truncate(mark);
                 h = fnv1a_mix(h, b"ENDFOR");
             }
+            Stmt::ForIn { var, iter, body, .. } => {
+                h = fnv1a_mix(h, b"FORIN");
+                h = hash_expr_alpha(h, iter, env, depth + 1);
+                let mark = env.len();
+                env.push(var.clone());
+                h = fnv1a_mix(h, b"BODY");
+                h = hash_stmts_alpha(h, body, env, depth + 1);
+                env.truncate(mark);
+                h = fnv1a_mix(h, b"ENDFORIN");
+            }
+            Stmt::Break { .. } => {
+                h = fnv1a_mix(h, b"BRK");
+            }
+            Stmt::Continue { .. } => {
+                h = fnv1a_mix(h, b"CNT");
+            }
             Stmt::Match { scrutinee, arms, .. } => {
                 h = fnv1a_mix(h, b"MCH");
                 h = hash_expr_alpha(h, scrutinee, env, depth + 1);
                 h = fnv1a_mix(h, &(arms.len() as u64).to_le_bytes());
                 for arm in arms {
+                    let mark = env.len();
                     match &arm.pattern {
                         MatchPattern::EnumVariant { enum_name, variant } => {
                             h = fnv1a_mix_len_str(fnv1a_mix(h, b"ARM:"), enum_name);
                             h = fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant);
                         }
+                        MatchPattern::OptionSome(binding) => {
+                            h = fnv1a_mix(h, b"ARM:SOME");
+                            env.push(binding.clone());
+                        }
+                        MatchPattern::OptionNone => {
+                            h = fnv1a_mix(h, b"ARM:NONE");
+                        }
+                        MatchPattern::ResultOk(binding) => {
+                            h = fnv1a_mix(h, b"ARM:OK");
+                            env.push(binding.clone());
+                        }
+                        MatchPattern::ResultErr(binding) => {
+                            h = fnv1a_mix(h, b"ARM:ERR");
+                            env.push(binding.clone());
+                        }
                         MatchPattern::Wildcard => {
                             h = fnv1a_mix(h, b"ARM:_");
                         }
                     }
-                    let mark = env.len();
                     h = hash_stmts_alpha(h, &arm.body, env, depth + 1);
                     env.truncate(mark);
                     h = fnv1a_mix(h, b"ENDARM");
@@ -769,5 +830,155 @@ mod tests {
             span: sp,
         };
         let _h = split_hash_fn(&f);
+    }
+
+    #[test]
+    fn split_hash_v10_for_in_break_continue_if_expr_and_option_result_match() {
+        let sp = dummy_span();
+        // 1. Alpha-invariance for ForIn + Break vs Continue distinction
+        let make_for_in = |var_name: &str, use_break: bool| FnDecl {
+            name: "scan".into(),
+            params: vec![Param {
+                name: "xs".into(),
+                ownership: Ownership::Let,
+                ty: TypeExpr::Named("List".into(), vec![TypeExpr::Int]),
+                span: sp,
+            }],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![
+                Stmt::ForIn {
+                    var: var_name.into(),
+                    iter: Expr { kind: ExprKind::Var("xs".into()), span: sp },
+                    body: vec![Stmt::If {
+                        cond: Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Eq,
+                                lhs: Box::new(Expr { kind: ExprKind::Var(var_name.into()), span: sp }),
+                                rhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                            },
+                            span: sp,
+                        },
+                        then_body: vec![if use_break {
+                            Stmt::Break { span: sp }
+                        } else {
+                            Stmt::Continue { span: sp }
+                        }],
+                        else_body: vec![],
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+                Stmt::Return {
+                    value: Some(Expr {
+                        kind: ExprKind::IfExpr {
+                            cond: Box::new(Expr { kind: ExprKind::Bool(true), span: sp }),
+                            then_expr: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                            else_expr: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+                        },
+                        span: sp,
+                    }),
+                    span: sp,
+                },
+            ],
+            span: sp,
+        };
+        let h_a = split_hash_fn(&make_for_in("item", true));
+        let h_b = split_hash_fn(&make_for_in("elem", true));
+        let h_c = split_hash_fn(&make_for_in("item", false));
+        assert_eq!(h_a.sig_hash, h_b.sig_hash);
+        assert_eq!(h_a.body_hash, h_b.body_hash);
+        assert_ne!(h_a.body_hash, h_c.body_hash);
+
+        // 2. Alpha-invariance for Option/Result match patterns
+        let make_match = |ok_var: &str, err_var: &str| FnDecl {
+            name: "unwrap_res".into(),
+            params: vec![Param {
+                name: "r".into(),
+                ownership: Ownership::Let,
+                ty: TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]),
+                span: sp,
+            }],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Match {
+                scrutinee: Expr { kind: ExprKind::Var("r".into()), span: sp },
+                arms: vec![
+                    MatchArm {
+                        pattern: MatchPattern::ResultOk(ok_var.into()),
+                        body: vec![Stmt::Return {
+                            value: Some(Expr { kind: ExprKind::Var(ok_var.into()), span: sp }),
+                            span: sp,
+                        }],
+                        span: sp,
+                    },
+                    MatchArm {
+                        pattern: MatchPattern::ResultErr(err_var.into()),
+                        body: vec![Stmt::Return {
+                            value: Some(Expr {
+                                kind: ExprKind::Call {
+                                    callee: "str_len".into(),
+                                    args: vec![Expr { kind: ExprKind::Var(err_var.into()), span: sp }],
+                                },
+                                span: sp,
+                            }),
+                            span: sp,
+                        }],
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            }],
+            span: sp,
+        };
+        let hm1 = split_hash_fn(&make_match("v", "e"));
+        let hm2 = split_hash_fn(&make_match("val", "msg"));
+        assert_eq!(hm1.sig_hash, hm2.sig_hash);
+        assert_eq!(hm1.body_hash, hm2.body_hash);
+
+        // 3. OptionSome vs OptionNone distinct hashes
+        let make_opt_match = |some_var: &str| FnDecl {
+            name: "opt_val".into(),
+            params: vec![Param {
+                name: "o".into(),
+                ownership: Ownership::Let,
+                ty: TypeExpr::Named("Option".into(), vec![TypeExpr::Int]),
+                span: sp,
+            }],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Match {
+                scrutinee: Expr { kind: ExprKind::Var("o".into()), span: sp },
+                arms: vec![
+                    MatchArm {
+                        pattern: MatchPattern::OptionSome(some_var.into()),
+                        body: vec![Stmt::Return {
+                            value: Some(Expr { kind: ExprKind::Var(some_var.into()), span: sp }),
+                            span: sp,
+                        }],
+                        span: sp,
+                    },
+                    MatchArm {
+                        pattern: MatchPattern::OptionNone,
+                        body: vec![Stmt::Return {
+                            value: Some(Expr { kind: ExprKind::Int(0), span: sp }),
+                            span: sp,
+                        }],
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            }],
+            span: sp,
+        };
+        let ho1 = split_hash_fn(&make_opt_match("x"));
+        let ho2 = split_hash_fn(&make_opt_match("y"));
+        assert_eq!(ho1.body_hash, ho2.body_hash);
     }
 }

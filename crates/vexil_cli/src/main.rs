@@ -24,8 +24,8 @@ fn usage() {
 USAGE:
   vexil new     <project_name>
   vexil check   [file.vxl] [--json] [--no-color]
-  vexil build   [file.vxl] [--target native|wasm|wasi] [--native] [--opt-policy deterministic|learned] [-o <out>]
-  vexil run     [file.vxl] [--native] [--opt-policy deterministic|learned]
+  vexil build   [file.vxl] [--target native|c|wasm|wasi] [--native] [--opt-policy deterministic|learned] [-o <out>]
+  vexil run     [file.vxl] [--target native|wasi] [--native] [--opt-policy deterministic|learned] [-- <args...>]
   vexil test    [file.vxl] [--native] [--opt-policy deterministic|learned]
   vexil verify  [file.vxl]
   vexil mcp                                 (Start zero-dep MCP stdio server)
@@ -42,9 +42,24 @@ USAGE:
     );
 }
 
+fn cli_args_before_dash<'a>(args: &'a [String]) -> &'a [String] {
+    match args.iter().position(|a| a == "--") {
+        Some(idx) => &args[..idx],
+        None => args,
+    }
+}
+
+fn passthrough_args<'a>(args: &'a [String]) -> &'a [String] {
+    match args.iter().position(|a| a == "--") {
+        Some(idx) if idx + 1 < args.len() => &args[idx + 1..],
+        _ => &[],
+    }
+}
+
 fn find_positional_file(args: &[String]) -> Option<String> {
+    let cli = cli_args_before_dash(args);
     let mut skip_next = false;
-    for arg in args.iter().skip(2) {
+    for arg in cli.iter().skip(2) {
         if skip_next {
             skip_next = false;
             continue;
@@ -62,9 +77,10 @@ fn find_positional_file(args: &[String]) -> Option<String> {
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
+    let cli = cli_args_before_dash(args);
+    cli.iter()
         .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1))
+        .and_then(|i| cli.get(i + 1))
         .map(|s| s.as_str())
 }
 
@@ -534,18 +550,17 @@ fn main() {
             };
             let wire = args.iter().any(|a| a == "--wire");
             let check_only = args.iter().any(|a| a == "--check");
-            let src = load_vxl_source(&path);
-            let (toks, lerrs) = vexil_lexer::tokenize(&src);
-            if !lerrs.is_empty() {
-                for e in lerrs { eprintln!("lex error L{}:{}: {}", e.span.line, e.span.col, e.message); }
-                process::exit(1);
-            }
-            let (module, perrs) = vexil_parser::parse(&toks);
-            if !perrs.is_empty() {
-                for e in perrs { eprintln!("parse error L{}:{}: {}", e.span.line, e.span.col, e.message); }
-                process::exit(1);
-            }
-            let formatted = vexil_parser::format_module(&module, wire);
+            let src = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {}", path, e); process::exit(1); }
+            };
+            let formatted = match vexil_parser::format_source(&src, wire) {
+                Ok(f) => f,
+                Err(errs) => {
+                    for e in errs { eprintln!("parse error L{}:{}: {}", e.span.line, e.span.col, e.message); }
+                    process::exit(1);
+                }
+            };
             if check_only {
                 if formatted != src {
                     eprintln!("fmt check: `{}` is not formatted", path);
@@ -651,16 +666,18 @@ fn main() {
                         eprintln!("error: failed to write temp WASI binary: {}", e);
                         process::exit(1);
                     }
-                    let status = if let Ok(st) = Command::new("wasmtime").arg(&tmp_wasm).status() {
+                    let app_args = passthrough_args(&args);
+                    let status = if let Ok(st) = Command::new("wasmtime").arg(&tmp_wasm).args(app_args).status() {
                         st
                     } else {
-                        let runner = "import { WASI } from 'node:wasi'; import fs from 'node:fs'; const wasi = new WASI({ version: 'preview1', returnOnExit: true }); const wasm = await WebAssembly.compile(fs.readFileSync(process.argv[1])); const inst = await WebAssembly.instantiate(wasm, (typeof wasi.getImportObject === 'function' ? wasi.getImportObject() : { wasi_snapshot_preview1: wasi.wasiImport })); const code = wasi.start(inst); process.exit(typeof code === 'number' ? code : 0);";
+                        let runner = "import { WASI } from 'node:wasi'; import fs from 'node:fs'; const wasi = new WASI({ version: 'preview1', args: process.argv.slice(1), returnOnExit: true }); const wasm = await WebAssembly.compile(fs.readFileSync(process.argv[1])); const inst = await WebAssembly.instantiate(wasm, (typeof wasi.getImportObject === 'function' ? wasi.getImportObject() : { wasi_snapshot_preview1: wasi.wasiImport })); const code = wasi.start(inst); process.exit(typeof code === 'number' ? code : 0);";
                         Command::new("node")
                             .arg("--no-warnings")
                             .arg("--input-type=module")
                             .arg("-e")
                             .arg(runner)
                             .arg(&tmp_wasm)
+                            .args(app_args)
                             .status()
                             .expect("failed to execute WASI runtime (wasmtime or node)")
                     };
@@ -692,6 +709,17 @@ fn main() {
             }
 
             let c_code = vexil_codegen_c::emit_c(&module, &decisions, false);
+            if target == "c" {
+                let out_c = flag_value(&args, "-o")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{}.c", path));
+                if let Err(e) = fs::write(&out_c, &c_code) {
+                    eprintln!("error: failed to write `{}`: {}", out_c, e);
+                    process::exit(1);
+                }
+                println!("Emitted C11 source: {} ({} bytes)", out_c, c_code.len());
+                return;
+            }
             let out_bin = flag_value(&args, "-o")
                 .map(|s| s.to_string())
                 .unwrap_or_else(default_out_bin_path);
@@ -708,7 +736,8 @@ fn main() {
                         d.fn_name, d.policy_used, d.inline_hint, d.unroll_hint, d.const_folds, d.algebraic_rewrites, d.latent_hash);
                 }
             } else {
-                let status = Command::new(&out_bin).status().expect("failed to execute binary");
+                let app_args = passthrough_args(&args);
+                let status = Command::new(&out_bin).args(app_args).status().expect("failed to execute binary");
                 let _ = fs::remove_file(&out_bin);
                 if !status.success() {
                     process::exit(status.code().unwrap_or(1));

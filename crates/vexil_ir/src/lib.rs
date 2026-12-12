@@ -75,6 +75,12 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
                 walk_expr(target, fname, feat);
                 walk_expr(index, fname, feat);
             }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                feat.branch_count = feat.branch_count.saturating_add(1);
+                walk_expr(cond, fname, feat);
+                walk_expr(then_expr, fname, feat);
+                walk_expr(else_expr, fname, feat);
+            }
             _ => {}
         }
     }
@@ -106,6 +112,14 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
                     walk_expr(start, fname, feat);
                     walk_expr(end, fname, feat);
                     walk_stmts(body, fname, feat);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    feat.loop_count = feat.loop_count.saturating_add(1);
+                    walk_expr(iter, fname, feat);
+                    walk_stmts(body, fname, feat);
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {
+                    feat.branch_count = feat.branch_count.saturating_add(1);
                 }
                 Stmt::Match { scrutinee, arms, .. } => {
                     feat.branch_count = feat.branch_count.saturating_add(arms.len() as i32);
@@ -210,6 +224,9 @@ fn is_pure_expr(e: &Expr) -> bool {
         }
         ExprKind::StructInit { fields, .. } => fields.iter().all(|(_, v)| is_pure_expr(v)),
         ExprKind::ListLit(elems) => elems.iter().all(is_pure_expr),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            is_pure_expr(cond) && is_pure_expr(then_expr) && is_pure_expr(else_expr)
+        }
         ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Try(_) => false,
     }
 }
@@ -219,9 +236,16 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
     match &mut e.kind {
         ExprKind::Unary { op, expr } => {
             opt_expr(expr, folds, rewrites);
-            if let (UnOp::Neg, ExprKind::Int(v)) = (*op, &expr.kind) {
-                e.kind = ExprKind::Int(v.wrapping_neg());
-                *folds += 1;
+            match (*op, &expr.kind) {
+                (UnOp::Neg, ExprKind::Int(v)) => {
+                    e.kind = ExprKind::Int(v.wrapping_neg());
+                    *folds += 1;
+                }
+                (UnOp::Not, ExprKind::Bool(b)) => {
+                    e.kind = ExprKind::Bool(!*b);
+                    *folds += 1;
+                }
+                _ => {}
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
@@ -281,6 +305,11 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
             opt_expr(target, folds, rewrites);
             opt_expr(index, folds, rewrites);
         }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            opt_expr(cond, folds, rewrites);
+            opt_expr(then_expr, folds, rewrites);
+            opt_expr(else_expr, folds, rewrites);
+        }
         _ => {}
     }
 }
@@ -308,6 +337,11 @@ fn opt_stmt(s: &mut Stmt, folds: &mut usize, rewrites: &mut usize) {
             opt_expr(end, folds, rewrites);
             opt_stmts(body, folds, rewrites);
         }
+        Stmt::ForIn { iter, body, .. } => {
+            opt_expr(iter, folds, rewrites);
+            opt_stmts(body, folds, rewrites);
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
         Stmt::Match { scrutinee, arms, .. } => {
             opt_expr(scrutinee, folds, rewrites);
             for arm in arms.iter_mut() {
@@ -747,5 +781,208 @@ mod tests {
         } else {
             panic!("expected Return");
         }
+    }
+
+    #[test]
+    fn optimize_v1_for_in_break_continue_if_expr_and_option_result_match() {
+        let sp = Span { start: 0, end: 0, line: 1, col: 1 };
+        let opt_int = TypeExpr::Named("Option".into(), vec![TypeExpr::Int]);
+        let res_int = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
+        let mut m = Module {
+            name: None,
+            structs: vec![],
+            enums: vec![],
+            tests: vec![],
+            functions: vec![FnDecl {
+                name: "v1_ir_features".into(),
+                params: vec![
+                    Param {
+                        name: "xs".into(),
+                        ownership: Ownership::Let,
+                        ty: TypeExpr::Named("List".into(), vec![TypeExpr::Int]),
+                        span: sp,
+                    },
+                    Param {
+                        name: "opt".into(),
+                        ownership: Ownership::Let,
+                        ty: opt_int,
+                        span: sp,
+                    },
+                    Param {
+                        name: "res".into(),
+                        ownership: Ownership::Let,
+                        ty: res_int,
+                        span: sp,
+                    },
+                ],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "acc".into(),
+                        ownership: Ownership::Mut,
+                        ty: Some(TypeExpr::Int),
+                        value: Expr {
+                            kind: ExprKind::IfExpr {
+                                cond: Box::new(Expr {
+                                    kind: ExprKind::Unary {
+                                        op: UnOp::Not,
+                                        expr: Box::new(Expr { kind: ExprKind::Bool(false), span: sp }),
+                                    },
+                                    span: sp,
+                                }),
+                                then_expr: Box::new(Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                                        rhs: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+                                    },
+                                    span: sp,
+                                }),
+                                else_expr: Box::new(Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr { kind: ExprKind::Var("acc".into()), span: sp }),
+                                        rhs: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                                    },
+                                    span: sp,
+                                }),
+                            },
+                            span: sp,
+                        },
+                        span: sp,
+                    },
+                    Stmt::ForIn {
+                        var: "item".into(),
+                        iter: Expr {
+                            kind: ExprKind::ListLit(vec![Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr { kind: ExprKind::Int(10), span: sp }),
+                                    rhs: Box::new(Expr { kind: ExprKind::Int(5), span: sp }),
+                                },
+                                span: sp,
+                            }]),
+                            span: sp,
+                        },
+                        body: vec![
+                            Stmt::If {
+                                cond: Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Lt,
+                                        lhs: Box::new(Expr { kind: ExprKind::Var("item".into()), span: sp }),
+                                        rhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                                    },
+                                    span: sp,
+                                },
+                                then_body: vec![Stmt::Continue { span: sp }],
+                                else_body: vec![Stmt::Break { span: sp }],
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    },
+                    Stmt::Match {
+                        scrutinee: Expr { kind: ExprKind::Var("opt".into()), span: sp },
+                        arms: vec![
+                            MatchArm {
+                                pattern: MatchPattern::OptionSome("v".into()),
+                                body: vec![Stmt::Assign {
+                                    name: "acc".into(),
+                                    value: Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Add,
+                                            lhs: Box::new(Expr { kind: ExprKind::Var("v".into()), span: sp }),
+                                            rhs: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                                        },
+                                        span: sp,
+                                    },
+                                    span: sp,
+                                }],
+                                span: sp,
+                            },
+                            MatchArm {
+                                pattern: MatchPattern::OptionNone,
+                                body: vec![],
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    },
+                    Stmt::Match {
+                        scrutinee: Expr { kind: ExprKind::Var("res".into()), span: sp },
+                        arms: vec![
+                            MatchArm {
+                                pattern: MatchPattern::ResultOk("okv".into()),
+                                body: vec![Stmt::Return {
+                                    value: Some(Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Add,
+                                            lhs: Box::new(Expr { kind: ExprKind::Var("okv".into()), span: sp }),
+                                            rhs: Box::new(Expr {
+                                                kind: ExprKind::Binary {
+                                                    op: BinOp::Mul,
+                                                    lhs: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+                                                    rhs: Box::new(Expr { kind: ExprKind::Int(3), span: sp }),
+                                                },
+                                                span: sp,
+                                            }),
+                                        },
+                                        span: sp,
+                                    }),
+                                    span: sp,
+                                }],
+                                span: sp,
+                            },
+                            MatchArm {
+                                pattern: MatchPattern::ResultErr("_".into()),
+                                body: vec![Stmt::Return {
+                                    value: Some(Expr { kind: ExprKind::Var("acc".into()), span: sp }),
+                                    span: sp,
+                                }],
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            }],
+        };
+
+        let feat = extract_features(&m.functions[0]);
+        assert_eq!(feat.loop_count, 1);
+        assert!(feat.branch_count >= 6);
+
+        let decs = optimize_module(&mut m, OptPolicyMode::Deterministic);
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].const_folds, 4); // !false, 1+2, 10+5, 2*3
+        assert_eq!(decs[0].algebraic_rewrites, 2); // acc*1, v+0
+        assert!(!decs[0].inline_hint); // has ForIn loop
+
+        // Verify pure vs impure IfExpr with mul-by-zero
+        let pure_ife = Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(Expr { kind: ExprKind::Bool(true), span: sp }),
+                then_expr: Box::new(Expr { kind: ExprKind::Int(1), span: sp }),
+                else_expr: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+            },
+            span: sp,
+        };
+        assert!(is_pure_expr(&pure_ife));
+        let impure_ife = Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(Expr { kind: ExprKind::Bool(true), span: sp }),
+                then_expr: Box::new(Expr {
+                    kind: ExprKind::Call { callee: "side_fx".into(), args: vec![] },
+                    span: sp,
+                }),
+                else_expr: Box::new(Expr { kind: ExprKind::Int(2), span: sp }),
+            },
+            span: sp,
+        };
+        assert!(!is_pure_expr(&impure_ife));
     }
 }

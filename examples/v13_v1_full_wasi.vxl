@@ -1,0 +1,235 @@
+mod v13_v1_full_wasi;
+
+type Reading {
+	sensor: str;
+	value: float;
+	valid: bool;
+}
+
+// 1. If-expression + else-if chain returning str / int / float / Option
+fn classify_temp(c: float) -> str {
+	return if c < 0.0 {
+		"freezing"
+	} else if c < 20.0 {
+		"cool"
+	} else if c < 30.0 {
+		"warm"
+	} else {
+		"hot"
+	};
+}
+
+fn clamp_i64(x: int, lo: int, hi: int) -> int {
+	return if x < lo { lo } else if x > hi { hi } else { x };
+}
+
+fn safe_div_res(a: int, b: int) -> Result[int, str] {
+	return if b == 0 { Err("div0") } else { Ok(a / b) };
+}
+
+fn chained_parse_div(a_str: str, b_str: str) -> Result[int, str] {
+	let a: int = str_to_int(a_str)?;
+	let b: int = str_to_int(b_str)?;
+	let q: int = safe_div_res(a, b)?;
+	return Ok(q * 10);
+}
+
+// 2. Break & continue inside `for .. in ..`, `for i in a..b`, and `while`
+fn sum_range_skip_and_stop(limit: int, skip: int, stop: int) -> int {
+	mut acc = 0;
+	for i in 0..limit {
+		if i == skip {
+			continue;
+		}
+		if i == stop {
+			break;
+		}
+		acc = acc + i;
+	}
+	return acc;
+}
+
+fn while_skip_even_stop(limit: int) -> int {
+	mut i = 0;
+	mut total = 0;
+	while i < limit {
+		i = i + 1;
+		if i % 2 == 0 {
+			continue;
+		}
+		if i > 9 {
+			break;
+		}
+		total = total + i;
+	}
+	return total;
+}
+
+// 3. List[int] with push (triggering capacity growth), pop, indexing, sum/min/max, for-in
+fn int_list_pipeline() -> int {
+	mut xs: List[int] = [];
+	for i in 1..10 {
+		xs = list_push(xs, i * 10);
+	}
+	// xs = [10, 20, 30, 40, 50, 60, 70, 80, 90] (grew past initial cap 4 -> 8 -> 16)
+	let last_opt = list_pop(xs);
+	let last_val = unwrap_or(last_opt, -1); // 90; xs now has len 8 (10..80)
+	let s = list_sum(xs); // 360
+	let lo = unwrap_or(list_min(xs), -1); // 10
+	let hi = unwrap_or(list_max(xs), -1); // 80
+	return last_val + s + lo + hi + xs[2] + len(xs); // 90 + 360 + 10 + 80 + 30 + 8 = 578
+}
+
+// 4. Bounds-checked indexing helper (for OOB trap verification in standalone WASM)
+fn index_int_list(idx: int) -> int {
+	let xs: List[int] = [100, 200, 300];
+	return xs[idx];
+}
+
+// 5. List[float] with push, pop, indexing, for-in with continue/break
+fn float_list_weighted_sum() -> float {
+	mut vals: List[float] = [1.5, -2.0, 4.25];
+	vals = list_push(vals, 8.75);
+	vals = list_push(vals, 99.0);
+	let popped = list_pop(vals);
+	let tail_bonus = if is_some(popped) { 0.5 } else { 0.0 };
+	mut total = 0.0;
+	for v in vals {
+		if v < 0.0 {
+			continue;
+		}
+		total = total + v;
+	}
+	// 1.5 + 4.25 + 8.75 + 0.5 = 15.0
+	return total + tail_bonus;
+}
+
+// 6. List[Struct] with for-in + break/continue + list_push + list_pop
+fn struct_list_valid_sum() -> float {
+	mut items: List[Reading] = [
+		new Reading { sensor: "alpha", value: 10.5, valid: true },
+		new Reading { sensor: "bad", value: 999.0, valid: false },
+		new Reading { sensor: "beta", value: 4.25, valid: true },
+	];
+	items = list_push(items, new Reading { sensor: "gamma", value: 5.25, valid: true });
+	items = list_push(items, new Reading { sensor: "stop", value: 100.0, valid: true });
+
+	mut sum = 0.0;
+	for r in items {
+		if not r.valid {
+			continue;
+		}
+		if str_eq(r.sensor, "stop") {
+			break;
+		}
+		sum = sum + r.value;
+	}
+	// 10.5 + 4.25 + 5.25 = 20.0
+	return sum;
+}
+
+// 7. Option[T] & Result[T, E] match + predicates + unwrap_or
+fn describe_opt(o: Option[int]) -> str {
+	mut out = "none";
+	match o {
+		Some(v) => {
+			out = str_concat("some:", int_to_str(v));
+		}
+		None => {
+			out = "none";
+		}
+	}
+	return out;
+}
+
+fn describe_res(r: Result[int, str]) -> str {
+	mut out = "";
+	match r {
+		Ok(v) => {
+			out = str_concat("ok:", int_to_str(v));
+		}
+		Err(e) => {
+			out = str_concat("err:", e);
+		}
+	}
+	return out;
+}
+
+// 8. Pure string builtins: str_trim, str_starts_with, str_ends_with, str_contains, str_slice
+fn normalize_tag(raw: str) -> str {
+	let cleaned = str_trim(raw);
+	return if str_starts_with(cleaned, "vxl:") and str_ends_with(cleaned, ".wasm") {
+		str_slice(cleaned, 4, str_len(cleaned) - 5)
+	} else {
+		"invalid"
+	};
+}
+
+fn main() @[io] -> void {
+	// If-expr & else-if
+	println(str_concat("temp:", classify_temp(24.5)));
+	println(str_concat("clamp:", int_to_str(clamp_i64(150, 0, 100))));
+
+	// Break & continue in for-range & while
+	println(str_concat("range_bc:", int_to_str(sum_range_skip_and_stop(20, 3, 7))));
+	println(str_concat("while_bc:", int_to_str(while_skip_even_stop(20))));
+
+	// List[int], List[float], List[Struct]
+	println(str_concat("int_pipe:", int_to_str(int_list_pipeline())));
+	println(str_concat("flt_sum:", float_to_str(float_list_weighted_sum())));
+	println(str_concat("struct_sum:", float_to_str(struct_list_valid_sum())));
+
+	// Empty list min/max/pop -> None
+	let empty_nums: List[int] = [];
+	assert(is_none(list_min(empty_nums)));
+	assert(is_none(list_max(empty_nums)));
+	assert(is_none(list_pop(empty_nums)));
+	assert(list_sum(empty_nums) == 0);
+
+	// Option & Result match + `?` propagation
+	let o1: Option[int] = Some(42);
+	let o2: Option[int] = None;
+	assert(is_some(o1) and is_none(o2));
+	println(str_concat("opt1:", describe_opt(o1)));
+	println(str_concat("opt2:", describe_opt(o2)));
+
+	let r1 = chained_parse_div("  84 ", "7");
+	let r2 = chained_parse_div("10", "0");
+	let r3 = chained_parse_div("abc", "2");
+	assert(is_ok(r1) and is_err(r2) and is_err(r3));
+	println(str_concat("res1:", describe_res(r1)));
+	println(str_concat("res2:", describe_res(r2)));
+	println(str_concat("res3:", describe_res(r3)));
+
+	// String builtins: trim, starts_with, ends_with, contains, slice
+	let tag = normalize_tag("  \t vxl:runtime-v1.wasm \n ");
+	assert(str_contains(tag, "runtime"));
+	println(str_concat("tag:", tag));
+	println(str_concat("bad_tag:", normalize_tag("other.txt")));
+
+	// List[Struct] pop + match
+	mut stack: List[Reading] = [
+		new Reading { sensor: "s1", value: 3.14, valid: true },
+		new Reading { sensor: "s2", value: 2.5, valid: false },
+	];
+	match list_pop(stack) {
+		Some(top) => {
+			println(str_concat("popped:", str_concat(top.sensor, str_concat("=", float_to_str(top.value)))));
+		}
+		None => {
+			println("popped:none");
+		}
+	}
+	println(str_concat("rem_len:", int_to_str(len(stack))));
+}
+
+test "v1_full_wasi_core" {
+	assert(str_eq(classify_temp(24.5), "warm"));
+	assert(clamp_i64(150, 0, 100) == 100);
+	assert(sum_range_skip_and_stop(20, 3, 7) == 18);
+	assert(while_skip_even_stop(20) == 25);
+	assert(int_list_pipeline() == 578);
+	assert(str_eq(normalize_tag("  vxl:runtime-v1.wasm  "), "runtime-v1"));
+	assert(is_ok(chained_parse_div("  84 ", "7")));
+	assert(is_err(chained_parse_div("10", "0")));
+}

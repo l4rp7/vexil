@@ -1,4 +1,4 @@
-//! Direct pure-Rust WebAssembly binary emitter for Vexil (`.vxl`) — v1.0.0-rc1.
+//! Direct pure-Rust WebAssembly binary emitter for Vexil (`.vxl`) — v1.0.0.
 //!
 //! Supports:
 //! - `int` (`i64`), `float` (`f64`), `bool` (`i32`), `str` (linear-memory fat pointer
@@ -31,25 +31,64 @@ pub enum WasmTarget {
     Wasi,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum WasmVal {
     I64,
+    U64,
     F64,
     I32,
-    Str,         // Lowered to WASM i64 fat pointer: low 32 bits = ptr, high 32 bits = len
-    Struct(u32), // Lowered to WASM i32 pointer to 8-byte-aligned linear-memory record
-    Enum(u32),   // Lowered to WASM i32 discriminant (0..N-1)
+    Str,                                     // i64 fat pointer: low 32 bits = ptr, high 32 bits = len
+    Struct(u32),                             // i32 pointer to 8-byte-aligned linear-memory record
+    Enum(u32),                               // i32 discriminant (0..N-1)
+    List(Box<WasmVal>),                      // i32 pointer to 12-byte header { data_ptr: i32, len: i32, cap: i32 }
+    Option(Box<WasmVal>),                    // i32 pointer to 16-byte heap { tag: i32 (0=None,1=Some), val @ 8 }
+    Result(Box<WasmVal>, Box<WasmVal>),      // i32 pointer to 16-byte heap { tag: i32 (0=Err,1=Ok), val @ 8 }
+    Any,                                     // polymorphic placeholder for `[]`, `None`, `Ok`, `Err`
     Void,
 }
 
 impl WasmVal {
-    fn byte(self) -> u8 {
+    fn byte(&self) -> u8 {
         match self {
-            WasmVal::I64 | WasmVal::Str => 0x7e,                      // i64
-            WasmVal::F64 => 0x7c,                                     // f64
-            WasmVal::I32 | WasmVal::Struct(_) | WasmVal::Enum(_) => 0x7f, // i32
-            WasmVal::Void => 0x40,                                    // empty block type
+            WasmVal::I64 | WasmVal::U64 | WasmVal::Str | WasmVal::Any => 0x7e, // i64
+            WasmVal::F64 => 0x7c,                                              // f64
+            WasmVal::I32
+            | WasmVal::Struct(_)
+            | WasmVal::Enum(_)
+            | WasmVal::List(_)
+            | WasmVal::Option(_)
+            | WasmVal::Result(_, _) => 0x7f, // i32
+            WasmVal::Void => 0x40,           // empty block type
         }
+    }
+
+    fn unify(&self, other: &WasmVal) -> Option<WasmVal> {
+        match (self, other) {
+            (WasmVal::Any, x) | (x, WasmVal::Any) => Some(x.clone()),
+            (WasmVal::I64, WasmVal::U64) | (WasmVal::U64, WasmVal::I64) => Some(WasmVal::U64),
+            (WasmVal::List(a), WasmVal::List(b)) => {
+                a.unify(b).map(|u| WasmVal::List(Box::new(u)))
+            }
+            (WasmVal::Option(a), WasmVal::Option(b)) => {
+                a.unify(b).map(|u| WasmVal::Option(Box::new(u)))
+            }
+            (WasmVal::Result(o1, e1), WasmVal::Result(o2, e2)) => Some(WasmVal::Result(
+                Box::new(o1.unify(o2)?),
+                Box::new(e1.unify(e2)?),
+            )),
+            (a, b) if a == b => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    fn uses_heap(&self) -> bool {
+        matches!(
+            self,
+            WasmVal::Struct(_)
+                | WasmVal::List(_)
+                | WasmVal::Option(_)
+                | WasmVal::Result(_, _)
+        )
     }
 }
 
@@ -113,12 +152,8 @@ impl TypeTables {
                 if !candidate_names.contains(&sd.name) {
                     continue;
                 }
-                let ok = sd.fields.iter().all(|f| match &f.ty {
-                    TypeExpr::Int | TypeExpr::Float | TypeExpr::Bool | TypeExpr::Str => true,
-                    TypeExpr::Named(n, args) if args.is_empty() => {
-                        candidate_names.contains(n) || tables.enum_by_name.contains_key(n)
-                    }
-                    _ => false,
+                let ok = sd.fields.iter().all(|f| {
+                    struct_field_ty_ok(&f.ty, &candidate_names, &tables.enum_by_name)
                 });
                 if ok {
                     next_names.insert(sd.name.clone());
@@ -174,12 +209,58 @@ impl TypeTables {
     }
 }
 
+fn struct_field_ty_ok(
+    ty: &TypeExpr,
+    candidate_names: &HashSet<String>,
+    enums: &HashMap<String, u32>,
+) -> bool {
+    match ty {
+        TypeExpr::Int | TypeExpr::Uint | TypeExpr::Float | TypeExpr::Bool | TypeExpr::Str => true,
+        TypeExpr::Named(n, args) if n == "List" && args.len() == 1 => {
+            struct_field_ty_ok(&args[0], candidate_names, enums)
+        }
+        TypeExpr::Named(n, args) if n == "Option" && args.len() == 1 => {
+            struct_field_ty_ok(&args[0], candidate_names, enums)
+        }
+        TypeExpr::Named(n, args) if n == "Result" && args.len() == 2 => {
+            struct_field_ty_ok(&args[0], candidate_names, enums)
+                && struct_field_ty_ok(&args[1], candidate_names, enums)
+        }
+        TypeExpr::Result(ok, err) => {
+            (matches!(ok.as_ref(), TypeExpr::Void)
+                || struct_field_ty_ok(ok, candidate_names, enums))
+                && struct_field_ty_ok(err, candidate_names, enums)
+        }
+        TypeExpr::Named(n, args) if args.is_empty() => {
+            candidate_names.contains(n) || enums.contains_key(n)
+        }
+        _ => false,
+    }
+}
+
 fn wasm_param_ty(ty: &TypeExpr, tables: &TypeTables) -> Option<WasmVal> {
     match ty {
         TypeExpr::Int => Some(WasmVal::I64),
+        TypeExpr::Uint => Some(WasmVal::U64),
         TypeExpr::Float => Some(WasmVal::F64),
         TypeExpr::Bool => Some(WasmVal::I32),
         TypeExpr::Str => Some(WasmVal::Str),
+        TypeExpr::Named(name, args) if name == "List" && args.len() == 1 => {
+            Some(WasmVal::List(Box::new(wasm_param_ty(&args[0], tables)?)))
+        }
+        TypeExpr::Named(name, args) if name == "Option" && args.len() == 1 => {
+            Some(WasmVal::Option(Box::new(wasm_param_ty(&args[0], tables)?)))
+        }
+        TypeExpr::Named(name, args) if name == "Result" && args.len() == 2 => {
+            Some(WasmVal::Result(
+                Box::new(wasm_ret_ty(&args[0], tables)?),
+                Box::new(wasm_param_ty(&args[1], tables)?),
+            ))
+        }
+        TypeExpr::Result(ok, err) => Some(WasmVal::Result(
+            Box::new(wasm_ret_ty(ok, tables)?),
+            Box::new(wasm_param_ty(err, tables)?),
+        )),
         TypeExpr::Named(name, args) if args.is_empty() => {
             if let Some(sid) = tables.struct_id(name) {
                 Some(WasmVal::Struct(sid))
@@ -288,18 +369,23 @@ fn emit_memarg(align: u32, offset: u32, out: &mut Vec<u8>) {
     encode_u32_leb(offset, out);
 }
 
-fn emit_default_val(v: WasmVal, out: &mut Vec<u8>) {
+fn emit_default_val(v: &WasmVal, out: &mut Vec<u8>) {
     match v {
-        WasmVal::I64 | WasmVal::Str => emit_i64_const(0, out),
+        WasmVal::I64 | WasmVal::U64 | WasmVal::Str | WasmVal::Any => emit_i64_const(0, out),
         WasmVal::F64 => emit_f64_const(0.0, out),
-        WasmVal::I32 | WasmVal::Struct(_) | WasmVal::Enum(_) => emit_i32_const(0, out),
+        WasmVal::I32
+        | WasmVal::Struct(_)
+        | WasmVal::Enum(_)
+        | WasmVal::List(_)
+        | WasmVal::Option(_)
+        | WasmVal::Result(_, _) => emit_i32_const(0, out),
         WasmVal::Void => {}
     }
 }
 
-fn emit_field_load(v: WasmVal, offset: u32, out: &mut Vec<u8>) {
+fn emit_field_load(v: &WasmVal, offset: u32, out: &mut Vec<u8>) {
     match v {
-        WasmVal::I64 | WasmVal::Str => {
+        WasmVal::I64 | WasmVal::U64 | WasmVal::Str | WasmVal::Any => {
             out.push(0x29); // i64.load
             emit_memarg(3, offset, out);
         }
@@ -307,7 +393,12 @@ fn emit_field_load(v: WasmVal, offset: u32, out: &mut Vec<u8>) {
             out.push(0x2b); // f64.load
             emit_memarg(3, offset, out);
         }
-        WasmVal::I32 | WasmVal::Struct(_) | WasmVal::Enum(_) => {
+        WasmVal::I32
+        | WasmVal::Struct(_)
+        | WasmVal::Enum(_)
+        | WasmVal::List(_)
+        | WasmVal::Option(_)
+        | WasmVal::Result(_, _) => {
             out.push(0x28); // i32.load (align=2, never 3!)
             emit_memarg(2, offset, out);
         }
@@ -315,9 +406,9 @@ fn emit_field_load(v: WasmVal, offset: u32, out: &mut Vec<u8>) {
     }
 }
 
-fn emit_field_store(v: WasmVal, offset: u32, out: &mut Vec<u8>) {
+fn emit_field_store(v: &WasmVal, offset: u32, out: &mut Vec<u8>) {
     match v {
-        WasmVal::I64 | WasmVal::Str => {
+        WasmVal::I64 | WasmVal::U64 | WasmVal::Str | WasmVal::Any => {
             out.push(0x37); // i64.store
             emit_memarg(3, offset, out);
         }
@@ -325,7 +416,12 @@ fn emit_field_store(v: WasmVal, offset: u32, out: &mut Vec<u8>) {
             out.push(0x39); // f64.store
             emit_memarg(3, offset, out);
         }
-        WasmVal::I32 | WasmVal::Struct(_) | WasmVal::Enum(_) => {
+        WasmVal::I32
+        | WasmVal::Struct(_)
+        | WasmVal::Enum(_)
+        | WasmVal::List(_)
+        | WasmVal::Option(_)
+        | WasmVal::Result(_, _) => {
             out.push(0x36); // i32.store (align=2, never 3!)
             emit_memarg(2, offset, out);
         }
@@ -427,6 +523,7 @@ impl StringPool {
 struct HelperNeeds {
     uses_strings: bool,
     uses_structs: bool,
+    uses_heap: bool,
     needs_memory: bool,
     needs_fd_write: bool,
     needs_proc_exit: bool,
@@ -435,8 +532,21 @@ struct HelperNeeds {
     need_str_eq: bool,
     need_str_contains: bool,
     need_str_slice: bool,
+    need_str_trim: bool,
+    need_str_starts_with: bool,
+    need_str_ends_with: bool,
+    need_str_to_int: bool,
     need_int_to_str: bool,
     need_float_to_str: bool,
+    need_list_new: bool,
+    need_list_push_slot: bool,
+    need_list_pop: bool,
+    need_list_sum_i64: bool,
+    need_list_min_i64: bool,
+    need_list_max_i64: bool,
+    need_list_sum_f64: bool,
+    need_list_min_f64: bool,
+    need_list_max_f64: bool,
     need_write_fd: bool,
     need_print_int: bool,
     need_assert_fail: bool,
@@ -467,14 +577,39 @@ impl HelperNeeds {
             self.need_alloc = true;
             self.needs_memory = true;
         }
-        if self.need_int_to_str || self.need_str_concat {
+        if self.need_str_to_int {
+            pool.intern("str_to_int: empty string");
+            pool.intern("str_to_int: invalid integer");
+            pool.intern("str_to_int: integer out of range");
+            pool.intern("str_to_int: trailing characters");
             self.need_alloc = true;
             self.needs_memory = true;
         }
-        if self.need_str_eq || self.need_str_contains || self.need_str_slice {
+        if self.need_int_to_str
+            || self.need_str_concat
+            || self.need_list_new
+            || self.need_list_push_slot
+            || self.need_list_pop
+            || self.need_list_min_i64
+            || self.need_list_max_i64
+            || self.need_list_min_f64
+            || self.need_list_max_f64
+        {
+            self.need_alloc = true;
             self.needs_memory = true;
         }
-        if self.uses_strings || self.uses_structs {
+        if self.need_str_eq
+            || self.need_str_contains
+            || self.need_str_slice
+            || self.need_str_trim
+            || self.need_str_starts_with
+            || self.need_str_ends_with
+            || self.need_list_sum_i64
+            || self.need_list_sum_f64
+        {
+            self.needs_memory = true;
+        }
+        if self.uses_strings || self.uses_structs || self.uses_heap {
             self.needs_memory = true;
             self.need_alloc = true;
         }
@@ -493,8 +628,21 @@ struct HelperIndices {
     str_eq: Option<u32>,
     str_contains: Option<u32>,
     str_slice: Option<u32>,
+    str_trim: Option<u32>,
+    str_starts_with: Option<u32>,
+    str_ends_with: Option<u32>,
+    str_to_int: Option<u32>,
     int_to_str: Option<u32>,
     float_to_str: Option<u32>,
+    list_new: Option<u32>,
+    list_push_slot: Option<u32>,
+    list_pop: Option<u32>,
+    list_sum_i64: Option<u32>,
+    list_min_i64: Option<u32>,
+    list_max_i64: Option<u32>,
+    list_sum_f64: Option<u32>,
+    list_min_f64: Option<u32>,
+    list_max_f64: Option<u32>,
     write_fd: Option<u32>,
     print_int: Option<u32>,
     assert_fail: Option<u32>,
@@ -533,8 +681,8 @@ impl ScopeTypes {
 
     fn get(&self, name: &str) -> Option<WasmVal> {
         for scope in self.scopes.iter().rev() {
-            if let Some(&ty) = scope.get(name) {
-                return Some(ty);
+            if let Some(ty) = scope.get(name) {
+                return Some(ty.clone());
             }
         }
         None
@@ -545,8 +693,21 @@ fn builtin_ret_ty(callee: &str) -> Option<WasmVal> {
     match callee {
         "str_len" | "len" | "float_to_int" => Some(WasmVal::I64),
         "int_to_float" => Some(WasmVal::F64),
-        "str_concat" | "str_slice" | "int_to_str" | "float_to_str" => Some(WasmVal::Str),
-        "str_eq" | "str_contains" => Some(WasmVal::I32),
+        "str_concat" | "str_slice" | "str_trim" | "int_to_str" | "float_to_str" => {
+            Some(WasmVal::Str)
+        }
+        "str_eq"
+        | "str_contains"
+        | "str_starts_with"
+        | "str_ends_with"
+        | "is_some"
+        | "is_none"
+        | "is_ok"
+        | "is_err" => Some(WasmVal::I32),
+        "str_to_int" => Some(WasmVal::Result(
+            Box::new(WasmVal::I64),
+            Box::new(WasmVal::Str),
+        )),
         "println" | "print" | "eprintln" | "eprint" | "assert" | "exit" => Some(WasmVal::Void),
         _ => None,
     }
@@ -563,21 +724,61 @@ fn infer_expr_val(
         ExprKind::Float(_) => Some(WasmVal::F64),
         ExprKind::Bool(_) => Some(WasmVal::I32),
         ExprKind::Str(_) => Some(WasmVal::Str),
-        ExprKind::Var(n) => scopes.get(n),
+        ExprKind::Var(n) => {
+            if let Some(t) = scopes.get(n) {
+                Some(t)
+            } else if n == "None" {
+                Some(WasmVal::Option(Box::new(WasmVal::Any)))
+            } else {
+                None
+            }
+        }
         ExprKind::EnumVariant { enum_name, variant } => {
-            tables.lookup_enum_variant(enum_name, variant).map(|(eid, _)| WasmVal::Enum(eid))
+            tables
+                .lookup_enum_variant(enum_name, variant)
+                .map(|(eid, _)| WasmVal::Enum(eid))
         }
         ExprKind::StructInit { ty_name, .. } => tables.struct_id(ty_name).map(WasmVal::Struct),
         ExprKind::Field { target, field } => {
             let tval = infer_expr_val(target, scopes, fn_ret_tys, tables)?;
             match tval {
-                WasmVal::Struct(sid) => tables.structs[sid as usize].field(field).map(|f| f.val),
+                WasmVal::Struct(sid) => {
+                    tables.structs[sid as usize].field(field).map(|f| f.val.clone())
+                }
                 _ => None,
             }
         }
+        ExprKind::ListLit(elems) => {
+            let mut acc = WasmVal::Any;
+            for el in elems {
+                let et = infer_expr_val(el, scopes, fn_ret_tys, tables)?;
+                acc = acc.unify(&et)?;
+            }
+            Some(WasmVal::List(Box::new(acc)))
+        }
+        ExprKind::Index { target, .. } => {
+            match infer_expr_val(target, scopes, fn_ret_tys, tables)? {
+                WasmVal::List(elem) => Some(*elem),
+                _ => None,
+            }
+        }
+        ExprKind::Try(inner) => match infer_expr_val(inner, scopes, fn_ret_tys, tables)? {
+            WasmVal::Option(inner_ty) => Some(*inner_ty),
+            WasmVal::Result(ok_ty, _) => Some(*ok_ty),
+            _ => None,
+        },
+        ExprKind::IfExpr {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            let tt = infer_expr_val(then_expr, scopes, fn_ret_tys, tables)?;
+            let et = infer_expr_val(else_expr, scopes, fn_ret_tys, tables)?;
+            tt.unify(&et)
+        }
         ExprKind::Unary { op: UnOp::Not, .. } => Some(WasmVal::I32),
         ExprKind::Unary { op: UnOp::Neg, expr } => infer_expr_val(expr, scopes, fn_ret_tys, tables),
-        ExprKind::Binary { op, lhs, .. } => match op {
+        ExprKind::Binary { op, lhs, rhs } => match op {
             BinOp::Eq
             | BinOp::Ne
             | BinOp::Lt
@@ -587,31 +788,96 @@ fn infer_expr_val(
             | BinOp::And
             | BinOp::Or => Some(WasmVal::I32),
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                infer_expr_val(lhs, scopes, fn_ret_tys, tables)
+                let lt = infer_expr_val(lhs, scopes, fn_ret_tys, tables)?;
+                let rt = infer_expr_val(rhs, scopes, fn_ret_tys, tables)?;
+                lt.unify(&rt)
             }
         },
-        ExprKind::Call { callee, .. } => {
-            if let Some(b) = builtin_ret_ty(callee) {
-                Some(b)
-            } else {
-                fn_ret_tys.get(callee.as_str()).copied()
+        ExprKind::Call { callee, args } => match callee.as_str() {
+            "Some" if args.len() == 1 => {
+                let inner = infer_expr_val(&args[0], scopes, fn_ret_tys, tables)?;
+                Some(WasmVal::Option(Box::new(inner)))
             }
-        }
-        _ => None,
+            "None" if args.is_empty() => Some(WasmVal::Option(Box::new(WasmVal::Any))),
+            "Ok" if args.len() == 1 => {
+                let ok = infer_expr_val(&args[0], scopes, fn_ret_tys, tables)?;
+                Some(WasmVal::Result(Box::new(ok), Box::new(WasmVal::Any)))
+            }
+            "Err" if args.len() == 1 => {
+                let err = infer_expr_val(&args[0], scopes, fn_ret_tys, tables)?;
+                Some(WasmVal::Result(Box::new(WasmVal::Any), Box::new(err)))
+            }
+            "unwrap_or" if args.len() == 2 => {
+                let container = infer_expr_val(&args[0], scopes, fn_ret_tys, tables)?;
+                let def = infer_expr_val(&args[1], scopes, fn_ret_tys, tables)?;
+                let inner = match container {
+                    WasmVal::Option(t) => *t,
+                    WasmVal::Result(t, _) => *t,
+                    _ => return None,
+                };
+                inner.unify(&def)
+            }
+            "list_push" if args.len() == 2 => {
+                let lt = infer_expr_val(&args[0], scopes, fn_ret_tys, tables)?;
+                let vt = infer_expr_val(&args[1], scopes, fn_ret_tys, tables)?;
+                match lt {
+                    WasmVal::List(elem) => Some(WasmVal::List(Box::new(elem.unify(&vt)?))),
+                    _ => None,
+                }
+            }
+            "list_pop" if args.len() == 1 => {
+                match infer_expr_val(&args[0], scopes, fn_ret_tys, tables)? {
+                    WasmVal::List(elem) => Some(WasmVal::Option(elem)),
+                    _ => None,
+                }
+            }
+            "list_sum" if args.len() == 1 => {
+                match infer_expr_val(&args[0], scopes, fn_ret_tys, tables)? {
+                    WasmVal::List(elem) => match *elem {
+                        WasmVal::F64 => Some(WasmVal::F64),
+                        WasmVal::U64 => Some(WasmVal::U64),
+                        WasmVal::I64 | WasmVal::Any => Some(WasmVal::I64),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            "list_min" | "list_max" if args.len() == 1 => {
+                match infer_expr_val(&args[0], scopes, fn_ret_tys, tables)? {
+                    WasmVal::List(elem) => match *elem {
+                        WasmVal::F64 => Some(WasmVal::Option(Box::new(WasmVal::F64))),
+                        WasmVal::I64 | WasmVal::Any => {
+                            Some(WasmVal::Option(Box::new(WasmVal::I64)))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            other => {
+                if let Some(b) = builtin_ret_ty(other) {
+                    Some(b)
+                } else {
+                    fn_ret_tys.get(other).cloned()
+                }
+            }
+        },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expr_supported(
     e: &Expr,
     scopes: &ScopeTypes,
     allowed_fns: &HashSet<&str>,
     fn_ret_tys: &HashMap<&str, WasmVal>,
     tables: &TypeTables,
+    ret_val: &WasmVal,
     allow_io: bool,
 ) -> bool {
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
-        ExprKind::Var(n) => scopes.get(n).is_some(),
+        ExprKind::Var(n) => scopes.get(n).is_some() || n == "None",
         ExprKind::EnumVariant { enum_name, variant } => {
             tables.lookup_enum_variant(enum_name, variant).is_some()
         }
@@ -623,11 +889,27 @@ fn expr_supported(
             let layout = &tables.structs[sid as usize];
             fields.iter().all(|(fname, fexpr)| {
                 layout.field(fname).is_some()
-                    && expr_supported(fexpr, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
+                    && expr_supported(
+                        fexpr,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                    )
             })
         }
         ExprKind::Field { target, field } => {
-            if !expr_supported(target, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+            if !expr_supported(
+                target,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) {
                 return false;
             }
             match infer_expr_val(target, scopes, fn_ret_tys, tables) {
@@ -635,8 +917,132 @@ fn expr_supported(
                 _ => false,
             }
         }
+        ExprKind::ListLit(elems) => {
+            let mut acc = WasmVal::Any;
+            for el in elems {
+                if !expr_supported(
+                    el,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
+                    return false;
+                }
+                let et = match infer_expr_val(el, scopes, fn_ret_tys, tables) {
+                    Some(v) if v != WasmVal::Void => v,
+                    _ => return false,
+                };
+                acc = match acc.unify(&et) {
+                    Some(u) => u,
+                    None => return false,
+                };
+            }
+            true
+        }
+        ExprKind::Index { target, index } => {
+            if !expr_supported(
+                target,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) || !expr_supported(
+                index,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) {
+                return false;
+            }
+            let target_ok = matches!(
+                infer_expr_val(target, scopes, fn_ret_tys, tables),
+                Some(WasmVal::List(_))
+            );
+            let idx_ok = matches!(
+                infer_expr_val(index, scopes, fn_ret_tys, tables),
+                Some(WasmVal::I64 | WasmVal::U64)
+            );
+            target_ok && idx_ok
+        }
+        ExprKind::Try(inner) => {
+            if !expr_supported(
+                inner,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) {
+                return false;
+            }
+            match (infer_expr_val(inner, scopes, fn_ret_tys, tables), ret_val) {
+                (Some(WasmVal::Option(_)), WasmVal::Option(_)) => true,
+                (Some(WasmVal::Result(_, e1)), WasmVal::Result(_, e2)) => e1.unify(e2).is_some(),
+                _ => false,
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            if !expr_supported(
+                cond,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) || !expr_supported(
+                then_expr,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) || !expr_supported(
+                else_expr,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) {
+                return false;
+            }
+            if infer_expr_val(cond, scopes, fn_ret_tys, tables) != Some(WasmVal::I32) {
+                return false;
+            }
+            match (
+                infer_expr_val(then_expr, scopes, fn_ret_tys, tables),
+                infer_expr_val(else_expr, scopes, fn_ret_tys, tables),
+            ) {
+                (Some(t), Some(e)) => t.unify(&e).is_some(),
+                _ => false,
+            }
+        }
         ExprKind::Unary { op, expr } => {
-            if !expr_supported(expr, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+            if !expr_supported(
+                expr,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) {
                 return false;
             }
             match (op, infer_expr_val(expr, scopes, fn_ret_tys, tables)) {
@@ -646,9 +1052,23 @@ fn expr_supported(
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            if !expr_supported(lhs, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
-                || !expr_supported(rhs, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
-            {
+            if !expr_supported(
+                lhs,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) || !expr_supported(
+                rhs,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ) {
                 return false;
             }
             let lt = match infer_expr_val(lhs, scopes, fn_ret_tys, tables) {
@@ -659,17 +1079,18 @@ fn expr_supported(
                 Some(v) => v,
                 None => return false,
             };
-            if lt != rt {
-                return false;
-            }
-            match (op, lt) {
+            let unified = match lt.unify(&rt) {
+                Some(u) => u,
+                None => return false,
+            };
+            match (op, unified) {
                 (
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
-                    WasmVal::I64,
+                    WasmVal::I64 | WasmVal::U64,
                 ) => true,
                 (
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge,
-                    WasmVal::I64 | WasmVal::F64,
+                    WasmVal::I64 | WasmVal::U64 | WasmVal::F64,
                 ) => true,
                 (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, WasmVal::F64) => true,
                 (BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or, WasmVal::I32) => true,
@@ -678,22 +1099,86 @@ fn expr_supported(
             }
         }
         ExprKind::Call { callee, args } => {
-            if !args
-                .iter()
-                .all(|a| expr_supported(a, scopes, allowed_fns, fn_ret_tys, tables, allow_io))
-            {
+            if !args.iter().all(|a| {
+                expr_supported(
+                    a,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                )
+            }) {
                 return false;
             }
             match callee.as_str() {
-                "str_len" | "len" => {
+                "str_len" => {
                     args.len() == 1
                         && infer_expr_val(&args[0], scopes, fn_ret_tys, tables)
                             == Some(WasmVal::Str)
                 }
-                "str_concat" | "str_eq" | "str_contains" => args.len() == 2,
+                "len" => {
+                    args.len() == 1
+                        && matches!(
+                            infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                            Some(WasmVal::Str | WasmVal::List(_))
+                        )
+                }
+                "str_concat" | "str_eq" | "str_contains" | "str_starts_with" | "str_ends_with" => {
+                    args.len() == 2
+                        && infer_expr_val(&args[0], scopes, fn_ret_tys, tables)
+                            == Some(WasmVal::Str)
+                        && infer_expr_val(&args[1], scopes, fn_ret_tys, tables)
+                            == Some(WasmVal::Str)
+                }
+                "str_trim" | "str_to_int" => {
+                    args.len() == 1
+                        && infer_expr_val(&args[0], scopes, fn_ret_tys, tables)
+                            == Some(WasmVal::Str)
+                }
                 "str_slice" => args.len() == 3,
                 "int_to_str" | "int_to_float" | "float_to_int" | "float_to_str" | "assert" => {
                     args.len() == 1
+                }
+                "Some" | "Ok" | "Err" => args.len() == 1,
+                "None" => args.is_empty(),
+                "is_some" | "is_none" => {
+                    args.len() == 1
+                        && matches!(
+                            infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                            Some(WasmVal::Option(_))
+                        )
+                }
+                "is_ok" | "is_err" => {
+                    args.len() == 1
+                        && matches!(
+                            infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                            Some(WasmVal::Result(_, _))
+                        )
+                }
+                "unwrap_or" => {
+                    args.len() == 2
+                        && infer_expr_val(e, scopes, fn_ret_tys, tables).is_some()
+                }
+                "list_push" => {
+                    args.len() == 2
+                        && infer_expr_val(e, scopes, fn_ret_tys, tables).is_some()
+                }
+                "list_pop" => {
+                    args.len() == 1
+                        && matches!(
+                            infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                            Some(WasmVal::List(_))
+                        )
+                }
+                "list_sum" => {
+                    args.len() == 1
+                        && infer_expr_val(e, scopes, fn_ret_tys, tables).is_some()
+                }
+                "list_min" | "list_max" => {
+                    args.len() == 1
+                        && infer_expr_val(e, scopes, fn_ret_tys, tables).is_some()
                 }
                 "println" | "eprintln" => allow_io && args.len() == 1,
                 "print" | "eprint" => {
@@ -701,31 +1186,41 @@ fn expr_supported(
                         && args.len() == 1
                         && matches!(
                             infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
-                            Some(WasmVal::Str | WasmVal::I64 | WasmVal::F64)
+                            Some(WasmVal::Str | WasmVal::I64 | WasmVal::U64 | WasmVal::F64)
                         )
                 }
                 "exit" => allow_io && args.len() == 1,
                 other => allowed_fns.contains(other),
             }
         }
-        _ => false,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stmts_supported(
     stmts: &[Stmt],
     scopes: &mut ScopeTypes,
     allowed_fns: &HashSet<&str>,
     fn_ret_tys: &HashMap<&str, WasmVal>,
     tables: &TypeTables,
+    ret_val: &WasmVal,
     allow_io: bool,
+    in_loop: bool,
 ) -> bool {
     for st in stmts {
         let ok = match st {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                if !expr_supported(value, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+                if !expr_supported(
+                    value,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
                     false
                 } else {
                     let vty = match ty {
@@ -743,12 +1238,28 @@ fn stmts_supported(
             }
             Stmt::Assign { name, value, .. } => {
                 scopes.get(name).is_some()
-                    && expr_supported(value, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
+                    && expr_supported(
+                        value,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                    )
             }
             Stmt::Guard {
                 cond, else_stmt, ..
             } => {
-                if !expr_supported(cond, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+                if !expr_supported(
+                    cond,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
                     false
                 } else {
                     scopes.push();
@@ -758,7 +1269,9 @@ fn stmts_supported(
                         allowed_fns,
                         fn_ret_tys,
                         tables,
+                        ret_val,
                         allow_io,
+                        in_loop,
                     );
                     scopes.pop();
                     r
@@ -770,27 +1283,67 @@ fn stmts_supported(
                 else_body,
                 ..
             } => {
-                if !expr_supported(cond, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+                if !expr_supported(
+                    cond,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
                     false
                 } else {
                     scopes.push();
-                    let t_ok =
-                        stmts_supported(then_body, scopes, allowed_fns, fn_ret_tys, tables, allow_io);
+                    let t_ok = stmts_supported(
+                        then_body,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                        in_loop,
+                    );
                     scopes.pop();
                     scopes.push();
-                    let e_ok =
-                        stmts_supported(else_body, scopes, allowed_fns, fn_ret_tys, tables, allow_io);
+                    let e_ok = stmts_supported(
+                        else_body,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                        in_loop,
+                    );
                     scopes.pop();
                     t_ok && e_ok
                 }
             }
             Stmt::While { cond, body, .. } => {
-                if !expr_supported(cond, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+                if !expr_supported(
+                    cond,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
                     false
                 } else {
                     scopes.push();
-                    let b_ok =
-                        stmts_supported(body, scopes, allowed_fns, fn_ret_tys, tables, allow_io);
+                    let b_ok = stmts_supported(
+                        body,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                        true,
+                    );
                     scopes.pop();
                     b_ok
                 }
@@ -802,68 +1355,223 @@ fn stmts_supported(
                 body,
                 ..
             } => {
-                if !expr_supported(start, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
-                    || !expr_supported(end, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
-                {
+                if !expr_supported(
+                    start,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) || !expr_supported(
+                    end,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
                     false
                 } else {
                     scopes.push();
                     scopes.bind(var.clone(), WasmVal::I64);
-                    let b_ok =
-                        stmts_supported(body, scopes, allowed_fns, fn_ret_tys, tables, allow_io);
+                    let b_ok = stmts_supported(
+                        body,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                        true,
+                    );
                     scopes.pop();
                     b_ok
                 }
             }
-            Stmt::Match {
-                scrutinee, arms, ..
+            Stmt::ForIn {
+                var, iter, body, ..
             } => {
-                if !expr_supported(scrutinee, scopes, allowed_fns, fn_ret_tys, tables, allow_io) {
+                if !expr_supported(
+                    iter,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
                     false
-                } else if let Some(WasmVal::Enum(eid)) =
-                    infer_expr_val(scrutinee, scopes, fn_ret_tys, tables)
+                } else if let Some(WasmVal::List(elem_ty)) =
+                    infer_expr_val(iter, scopes, fn_ret_tys, tables)
                 {
-                    let mut all_ok = true;
-                    for arm in arms {
-                        let pat_ok = match &arm.pattern {
-                            MatchPattern::Wildcard => true,
-                            MatchPattern::EnumVariant { enum_name, variant } => {
-                                matches!(
-                                    tables.lookup_enum_variant(enum_name, variant),
-                                    Some((peid, _)) if peid == eid
-                                )
-                            }
-                        };
-                        if !pat_ok {
-                            all_ok = false;
-                            break;
-                        }
-                        scopes.push();
-                        let b_ok = stmts_supported(
-                            &arm.body,
-                            scopes,
-                            allowed_fns,
-                            fn_ret_tys,
-                            tables,
-                            allow_io,
-                        );
-                        scopes.pop();
-                        if !b_ok {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    all_ok
+                    scopes.push();
+                    scopes.bind(var.clone(), *elem_ty);
+                    let b_ok = stmts_supported(
+                        body,
+                        scopes,
+                        allowed_fns,
+                        fn_ret_tys,
+                        tables,
+                        ret_val,
+                        allow_io,
+                        true,
+                    );
+                    scopes.pop();
+                    b_ok
                 } else {
                     false
                 }
             }
-            Stmt::Return { value, .. } => value.as_ref().map_or(true, |v| {
-                expr_supported(v, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
-            }),
-            Stmt::ExprStmt { expr, .. } => {
-                expr_supported(expr, scopes, allowed_fns, fn_ret_tys, tables, allow_io)
+            Stmt::Break { .. } | Stmt::Continue { .. } => in_loop,
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                if !expr_supported(
+                    scrutinee,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                ) {
+                    false
+                } else {
+                    match infer_expr_val(scrutinee, scopes, fn_ret_tys, tables) {
+                        Some(WasmVal::Enum(eid)) => {
+                            let mut all_ok = true;
+                            for arm in arms {
+                                let pat_ok = match &arm.pattern {
+                                    MatchPattern::Wildcard => true,
+                                    MatchPattern::EnumVariant { enum_name, variant } => {
+                                        matches!(
+                                            tables.lookup_enum_variant(enum_name, variant),
+                                            Some((peid, _)) if peid == eid
+                                        )
+                                    }
+                                    _ => false,
+                                };
+                                if !pat_ok {
+                                    all_ok = false;
+                                    break;
+                                }
+                                scopes.push();
+                                let b_ok = stmts_supported(
+                                    &arm.body,
+                                    scopes,
+                                    allowed_fns,
+                                    fn_ret_tys,
+                                    tables,
+                                    ret_val,
+                                    allow_io,
+                                    in_loop,
+                                );
+                                scopes.pop();
+                                if !b_ok {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            all_ok
+                        }
+                        Some(WasmVal::Option(inner_ty)) => {
+                            let mut all_ok = true;
+                            for arm in arms {
+                                scopes.push();
+                                let pat_ok = match &arm.pattern {
+                                    MatchPattern::Wildcard | MatchPattern::OptionNone => true,
+                                    MatchPattern::OptionSome(binding) => {
+                                        if binding != "_" {
+                                            scopes.bind(binding.clone(), (*inner_ty).clone());
+                                        }
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                let b_ok = pat_ok
+                                    && stmts_supported(
+                                        &arm.body,
+                                        scopes,
+                                        allowed_fns,
+                                        fn_ret_tys,
+                                        tables,
+                                        ret_val,
+                                        allow_io,
+                                        in_loop,
+                                    );
+                                scopes.pop();
+                                if !b_ok {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            all_ok
+                        }
+                        Some(WasmVal::Result(ok_ty, err_ty)) => {
+                            let mut all_ok = true;
+                            for arm in arms {
+                                scopes.push();
+                                let pat_ok = match &arm.pattern {
+                                    MatchPattern::Wildcard => true,
+                                    MatchPattern::ResultOk(binding) => {
+                                        if binding != "_" {
+                                            scopes.bind(binding.clone(), (*ok_ty).clone());
+                                        }
+                                        true
+                                    }
+                                    MatchPattern::ResultErr(binding) => {
+                                        if binding != "_" {
+                                            scopes.bind(binding.clone(), (*err_ty).clone());
+                                        }
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                let b_ok = pat_ok
+                                    && stmts_supported(
+                                        &arm.body,
+                                        scopes,
+                                        allowed_fns,
+                                        fn_ret_tys,
+                                        tables,
+                                        ret_val,
+                                        allow_io,
+                                        in_loop,
+                                    );
+                                scopes.pop();
+                                if !b_ok {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            all_ok
+                        }
+                        _ => false,
+                    }
+                }
             }
+            Stmt::Return { value, .. } => value.as_ref().map_or(true, |v| {
+                expr_supported(
+                    v,
+                    scopes,
+                    allowed_fns,
+                    fn_ret_tys,
+                    tables,
+                    ret_val,
+                    allow_io,
+                )
+            }),
+            Stmt::ExprStmt { expr, .. } => expr_supported(
+                expr,
+                scopes,
+                allowed_fns,
+                fn_ret_tys,
+                tables,
+                ret_val,
+                allow_io,
+            ),
             Stmt::Fail { .. } => false,
         };
         if !ok {
@@ -908,7 +1616,17 @@ fn select_functions<'a>(
                 for p in &f.params {
                     scopes.bind(p.name.clone(), wasm_param_ty(&p.ty, tables).unwrap());
                 }
-                stmts_supported(&f.body, &mut scopes, &allowed, &fn_ret_tys, tables, allow_io)
+                let rty = wasm_ret_ty(&f.ret_ty, tables).unwrap();
+                stmts_supported(
+                    &f.body,
+                    &mut scopes,
+                    &allowed,
+                    &fn_ret_tys,
+                    tables,
+                    &rty,
+                    allow_io,
+                    false,
+                )
             })
             .collect();
         if next.len() == candidates.len() {
@@ -937,6 +1655,11 @@ fn scan_expr_needs(
             needs.uses_strings = true;
             pool.intern(s);
         }
+        ExprKind::Var(n) => {
+            if scopes.get(n).is_none() && n == "None" {
+                needs.uses_heap = true;
+            }
+        }
         ExprKind::StructInit { fields, .. } => {
             needs.uses_structs = true;
             for (_, fexpr) in fields {
@@ -955,6 +1678,71 @@ fn scan_expr_needs(
             needs.uses_structs = true;
             scan_expr_needs(
                 target,
+                scopes,
+                fn_ret_tys,
+                tables,
+                effective_target,
+                pool,
+                needs,
+            );
+        }
+        ExprKind::ListLit(elems) => {
+            needs.uses_heap = true;
+            needs.need_list_new = true;
+            for el in elems {
+                scan_expr_needs(el, scopes, fn_ret_tys, tables, effective_target, pool, needs);
+            }
+        }
+        ExprKind::Index { target, index } => {
+            needs.uses_heap = true;
+            scan_expr_needs(
+                target,
+                scopes,
+                fn_ret_tys,
+                tables,
+                effective_target,
+                pool,
+                needs,
+            );
+            scan_expr_needs(
+                index,
+                scopes,
+                fn_ret_tys,
+                tables,
+                effective_target,
+                pool,
+                needs,
+            );
+        }
+        ExprKind::Try(inner) => {
+            needs.uses_heap = true;
+            scan_expr_needs(
+                inner,
+                scopes,
+                fn_ret_tys,
+                tables,
+                effective_target,
+                pool,
+                needs,
+            );
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            scan_expr_needs(cond, scopes, fn_ret_tys, tables, effective_target, pool, needs);
+            scan_expr_needs(
+                then_expr,
+                scopes,
+                fn_ret_tys,
+                tables,
+                effective_target,
+                pool,
+                needs,
+            );
+            scan_expr_needs(
+                else_expr,
                 scopes,
                 fn_ret_tys,
                 tables,
@@ -989,9 +1777,13 @@ fn scan_expr_needs(
                 scan_expr_needs(a, scopes, fn_ret_tys, tables, effective_target, pool, needs);
             }
             match callee.as_str() {
-                "str_len" | "len" => {
+                "str_len" => {
                     needs.uses_strings = true;
                 }
+                "len" => match infer_expr_val(&args[0], scopes, fn_ret_tys, tables) {
+                    Some(WasmVal::List(_)) => needs.uses_heap = true,
+                    _ => needs.uses_strings = true,
+                },
                 "str_concat" => {
                     needs.uses_strings = true;
                     needs.need_str_concat = true;
@@ -1008,6 +1800,23 @@ fn scan_expr_needs(
                     needs.uses_strings = true;
                     needs.need_str_slice = true;
                 }
+                "str_trim" => {
+                    needs.uses_strings = true;
+                    needs.need_str_trim = true;
+                }
+                "str_starts_with" => {
+                    needs.uses_strings = true;
+                    needs.need_str_starts_with = true;
+                }
+                "str_ends_with" => {
+                    needs.uses_strings = true;
+                    needs.need_str_ends_with = true;
+                }
+                "str_to_int" => {
+                    needs.uses_strings = true;
+                    needs.uses_heap = true;
+                    needs.need_str_to_int = true;
+                }
                 "int_to_str" => {
                     needs.uses_strings = true;
                     needs.need_int_to_str = true;
@@ -1016,6 +1825,51 @@ fn scan_expr_needs(
                     needs.uses_strings = true;
                     needs.need_float_to_str = true;
                 }
+                "Some" | "None" | "Ok" | "Err" | "is_some" | "is_none" | "is_ok" | "is_err"
+                | "unwrap_or" => {
+                    needs.uses_heap = true;
+                }
+                "list_push" => {
+                    needs.uses_heap = true;
+                    needs.need_list_push_slot = true;
+                }
+                "list_pop" => {
+                    needs.uses_heap = true;
+                    needs.need_list_pop = true;
+                }
+                "list_sum" => {
+                    needs.uses_heap = true;
+                    if matches!(
+                        infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                        Some(WasmVal::List(ref el)) if **el == WasmVal::F64
+                    ) {
+                        needs.need_list_sum_f64 = true;
+                    } else {
+                        needs.need_list_sum_i64 = true;
+                    }
+                }
+                "list_min" => {
+                    needs.uses_heap = true;
+                    if matches!(
+                        infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                        Some(WasmVal::List(ref el)) if **el == WasmVal::F64
+                    ) {
+                        needs.need_list_min_f64 = true;
+                    } else {
+                        needs.need_list_min_i64 = true;
+                    }
+                }
+                "list_max" => {
+                    needs.uses_heap = true;
+                    if matches!(
+                        infer_expr_val(&args[0], scopes, fn_ret_tys, tables),
+                        Some(WasmVal::List(ref el)) if **el == WasmVal::F64
+                    ) {
+                        needs.need_list_max_f64 = true;
+                    } else {
+                        needs.need_list_max_i64 = true;
+                    }
+                }
                 "println" | "eprintln" => {
                     needs.uses_strings = true;
                     needs.need_write_fd = true;
@@ -1023,7 +1877,7 @@ fn scan_expr_needs(
                 "eprint" => {
                     needs.need_write_fd = true;
                     match infer_expr_val(&args[0], scopes, fn_ret_tys, tables) {
-                        Some(WasmVal::I64) => {
+                        Some(WasmVal::I64 | WasmVal::U64) => {
                             needs.need_int_to_str = true;
                         }
                         Some(WasmVal::F64) => {
@@ -1091,9 +1945,10 @@ fn scan_stmts_needs(
                     .and_then(|t| wasm_param_ty(t, tables))
                     .or_else(|| infer_expr_val(value, scopes, fn_ret_tys, tables))
                     .unwrap_or(WasmVal::I64);
-                match vty {
+                match &vty {
                     WasmVal::Str => needs.uses_strings = true,
                     WasmVal::Struct(_) => needs.uses_structs = true,
+                    v if v.uses_heap() => needs.uses_heap = true,
                     _ => {}
                 }
                 scopes.bind(name.clone(), vty);
@@ -1231,6 +2086,36 @@ fn scan_stmts_needs(
                 );
                 scopes.pop();
             }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                needs.uses_heap = true;
+                scan_expr_needs(
+                    iter,
+                    scopes,
+                    fn_ret_tys,
+                    tables,
+                    effective_target,
+                    pool,
+                    needs,
+                );
+                let elem_ty = match infer_expr_val(iter, scopes, fn_ret_tys, tables) {
+                    Some(WasmVal::List(el)) => *el,
+                    _ => WasmVal::I64,
+                };
+                scopes.push();
+                scopes.bind(var.clone(), elem_ty);
+                scan_stmts_needs(
+                    body,
+                    scopes,
+                    fn_ret_tys,
+                    tables,
+                    effective_target,
+                    pool,
+                    needs,
+                );
+                scopes.pop();
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -1243,8 +2128,28 @@ fn scan_stmts_needs(
                     pool,
                     needs,
                 );
+                let scrut_ty = infer_expr_val(scrutinee, scopes, fn_ret_tys, tables);
+                if matches!(scrut_ty, Some(WasmVal::Option(_) | WasmVal::Result(_, _))) {
+                    needs.uses_heap = true;
+                }
                 for arm in arms {
                     scopes.push();
+                    match (&scrut_ty, &arm.pattern) {
+                        (Some(WasmVal::Option(inner)), MatchPattern::OptionSome(b))
+                            if b != "_" =>
+                        {
+                            scopes.bind(b.clone(), (**inner).clone());
+                        }
+                        (Some(WasmVal::Result(ok, _)), MatchPattern::ResultOk(b)) if b != "_" => {
+                            scopes.bind(b.clone(), (**ok).clone());
+                        }
+                        (Some(WasmVal::Result(_, err)), MatchPattern::ResultErr(b))
+                            if b != "_" =>
+                        {
+                            scopes.bind(b.clone(), (**err).clone());
+                        }
+                        _ => {}
+                    }
                     scan_stmts_needs(
                         &arm.body,
                         scopes,
@@ -1334,17 +2239,19 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
 
     for f in &fns {
         let rty = wasm_ret_ty(&f.ret_ty, &tables).unwrap();
-        match rty {
+        match &rty {
             WasmVal::Str => needs.uses_strings = true,
             WasmVal::Struct(_) => needs.uses_structs = true,
+            v if v.uses_heap() => needs.uses_heap = true,
             _ => {}
         }
         let mut scopes = ScopeTypes::new();
         for p in &f.params {
             let pty = wasm_param_ty(&p.ty, &tables).unwrap();
-            match pty {
+            match &pty {
                 WasmVal::Str => needs.uses_strings = true,
                 WasmVal::Struct(_) => needs.uses_structs = true,
+                v if v.uses_heap() => needs.uses_heap = true,
                 _ => {}
             }
             scopes.bind(p.name.clone(), pty);
@@ -1430,6 +2337,30 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
         next_fn_idx += 1;
         helper_plan.push(("str_slice", ty));
     }
+    if needs.need_str_trim {
+        let ty = types.intern(vec![0x7e], vec![0x7e]);
+        helpers.str_trim = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("str_trim", ty));
+    }
+    if needs.need_str_starts_with {
+        let ty = types.intern(vec![0x7e, 0x7e], vec![0x7f]);
+        helpers.str_starts_with = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("str_starts_with", ty));
+    }
+    if needs.need_str_ends_with {
+        let ty = types.intern(vec![0x7e, 0x7e], vec![0x7f]);
+        helpers.str_ends_with = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("str_ends_with", ty));
+    }
+    if needs.need_str_to_int {
+        let ty = types.intern(vec![0x7e], vec![0x7f]);
+        helpers.str_to_int = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("str_to_int", ty));
+    }
     if needs.need_int_to_str {
         let ty = types.intern(vec![0x7e], vec![0x7e]);
         helpers.int_to_str = Some(next_fn_idx);
@@ -1441,6 +2372,60 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
         helpers.float_to_str = Some(next_fn_idx);
         next_fn_idx += 1;
         helper_plan.push(("float_to_str", ty));
+    }
+    if needs.need_list_new {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_new = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_new", ty));
+    }
+    if needs.need_list_push_slot {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_push_slot = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_push_slot", ty));
+    }
+    if needs.need_list_pop {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_pop = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_pop", ty));
+    }
+    if needs.need_list_sum_i64 {
+        let ty = types.intern(vec![0x7f], vec![0x7e]);
+        helpers.list_sum_i64 = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_sum_i64", ty));
+    }
+    if needs.need_list_min_i64 {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_min_i64 = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_min_i64", ty));
+    }
+    if needs.need_list_max_i64 {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_max_i64 = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_max_i64", ty));
+    }
+    if needs.need_list_sum_f64 {
+        let ty = types.intern(vec![0x7f], vec![0x7c]);
+        helpers.list_sum_f64 = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_sum_f64", ty));
+    }
+    if needs.need_list_min_f64 {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_min_f64 = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_min_f64", ty));
+    }
+    if needs.need_list_max_f64 {
+        let ty = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.list_max_f64 = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("list_max_f64", ty));
     }
     if needs.need_write_fd {
         let ty = types.intern(vec![0x7f, 0x7e, 0x7f], vec![]);
@@ -1470,8 +2455,21 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
             "str_eq" => build_helper_str_eq(),
             "str_contains" => build_helper_str_contains(),
             "str_slice" => build_helper_str_slice(),
+            "str_trim" => build_helper_str_trim(),
+            "str_starts_with" => build_helper_str_starts_with(),
+            "str_ends_with" => build_helper_str_ends_with(),
+            "str_to_int" => build_helper_str_to_int(helpers.alloc.unwrap(), &pool),
             "int_to_str" => build_helper_int_to_str(helpers.alloc.unwrap()),
             "float_to_str" => build_helper_float_to_str(helpers.alloc.unwrap(), &pool),
+            "list_new" => build_helper_list_new(helpers.alloc.unwrap()),
+            "list_push_slot" => build_helper_list_push_slot(helpers.alloc.unwrap()),
+            "list_pop" => build_helper_list_pop(helpers.alloc.unwrap()),
+            "list_sum_i64" => build_helper_list_sum_i64(),
+            "list_min_i64" => build_helper_list_minmax_i64(false, helpers.alloc.unwrap()),
+            "list_max_i64" => build_helper_list_minmax_i64(true, helpers.alloc.unwrap()),
+            "list_sum_f64" => build_helper_list_sum_f64(),
+            "list_min_f64" => build_helper_list_minmax_f64(false, helpers.alloc.unwrap()),
+            "list_max_f64" => build_helper_list_minmax_f64(true, helpers.alloc.unwrap()),
             "write_fd" => build_helper_write_fd(helpers.fd_write.unwrap()),
             "print_int" => {
                 build_helper_print_int(helpers.int_to_str.unwrap(), helpers.write_fd.unwrap())
@@ -1522,9 +2520,9 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
             &tables,
             &helpers,
             &pool,
-            ret_val,
+            &ret_val,
         )?;
-        emit_default_val(ret_val, &mut fe.ops);
+        emit_default_val(&ret_val, &mut fe.ops);
         fe.ops.push(0x0b); // end func
         defined_bodies.push(fe.finish_body());
     }
@@ -2899,6 +3897,1177 @@ fn build_helper_assert_fail(write_fd_idx: u32, proc_exit_idx: u32, pool: &String
 // Single-Pass Lexical Scoped User Function Emitter
 // ============================================================================
 
+
+/// `str_trim(s: i64) -> i64`: O(n) zero-copy ASCII whitespace trim (` `, `\t`, `\n`, `\x0b`, `\x0c`, `\r`).
+fn build_helper_str_trim() -> Vec<u8> {
+    // param 0: s (i64)
+    // locals: 1: ptr (i32), 2: len (i32), 3: start (i32), 4: end (i32), 5: ch (i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(5, &mut b);
+    b.push(0x7f);
+
+    emit_local_get(0, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    emit_local_set(1, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88); // i64.shr_u
+    b.push(0xa7);
+    emit_local_set(2, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(3, &mut b);
+    emit_local_get(2, &mut b);
+    emit_local_set(4, &mut b);
+
+    // Trim leading whitespace
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f); // i32.ge_u
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6a); // i32.add
+    b.push(0x2d); // i32.load8_u
+    emit_memarg(0, 0, &mut b);
+    emit_local_set(5, &mut b);
+
+    // is_ws = (ch == 32) | ((ch - 9) <=_u 4)
+    emit_local_get(5, &mut b);
+    emit_i32_const(32, &mut b);
+    b.push(0x46); // i32.eq
+    emit_local_get(5, &mut b);
+    emit_i32_const(9, &mut b);
+    b.push(0x6b); // i32.sub
+    emit_i32_const(4, &mut b);
+    b.push(0x4d); // i32.le_u
+    b.push(0x72); // i32.or
+    b.push(0x45); // i32.eqz
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    // Trim trailing whitespace
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f); // i32.ge_u
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(4, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b); // i32.sub
+    b.push(0x6a); // i32.add
+    b.push(0x2d); // i32.load8_u
+    emit_memarg(0, 0, &mut b);
+    emit_local_set(5, &mut b);
+
+    emit_local_get(5, &mut b);
+    emit_i32_const(32, &mut b);
+    b.push(0x46);
+    emit_local_get(5, &mut b);
+    emit_i32_const(9, &mut b);
+    b.push(0x6b);
+    emit_i32_const(4, &mut b);
+    b.push(0x4d);
+    b.push(0x72);
+    b.push(0x45);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b);
+    emit_local_set(4, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    // ptr = ptr + start, len = end - start
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6a);
+    emit_local_set(1, &mut b);
+    emit_local_get(4, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6b);
+    emit_local_set(2, &mut b);
+
+    emit_pack_str(1, 2, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `str_starts_with(s: i64, prefix: i64) -> i32`
+fn build_helper_str_starts_with() -> Vec<u8> {
+    // params: 0: s, 1: prefix
+    // locals: 2: sp, 3: sl, 4: pp, 5: pl, 6: i (all i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(5, &mut b);
+    b.push(0x7f);
+
+    emit_local_get(0, &mut b);
+    b.push(0xa7);
+    emit_local_set(2, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(3, &mut b);
+
+    emit_local_get(1, &mut b);
+    b.push(0xa7);
+    emit_local_set(4, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(5, &mut b);
+
+    // if pl > sl -> return 0
+    emit_local_get(5, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x4b); // i32.gt_u
+    b.push(0x04);
+    b.push(0x40);
+    emit_i32_const(0, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(6, &mut b);
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(6, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x4f); // i32.ge_u
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(2, &mut b);
+    emit_local_get(6, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_local_get(4, &mut b);
+    emit_local_get(6, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    b.push(0x47); // i32.ne
+    b.push(0x04);
+    b.push(0x40);
+    emit_i32_const(0, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(6, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(6, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_i32_const(1, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `str_ends_with(s: i64, suffix: i64) -> i32`
+fn build_helper_str_ends_with() -> Vec<u8> {
+    // params: 0: s, 1: suffix
+    // locals: 2: sp, 3: sl, 4: pp, 5: pl, 6: i, 7: off (all i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(6, &mut b);
+    b.push(0x7f);
+
+    emit_local_get(0, &mut b);
+    b.push(0xa7);
+    emit_local_set(2, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(3, &mut b);
+
+    emit_local_get(1, &mut b);
+    b.push(0xa7);
+    emit_local_set(4, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(5, &mut b);
+
+    // if pl > sl -> return 0
+    emit_local_get(5, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x4b); // i32.gt_u
+    b.push(0x04);
+    b.push(0x40);
+    emit_i32_const(0, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // off = sp + (sl - pl)
+    emit_local_get(2, &mut b);
+    emit_local_get(3, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x6b); // i32.sub
+    b.push(0x6a); // i32.add
+    emit_local_set(7, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(6, &mut b);
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(6, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x4f); // i32.ge_u
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(7, &mut b);
+    emit_local_get(6, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_local_get(4, &mut b);
+    emit_local_get(6, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    b.push(0x47); // i32.ne
+    b.push(0x04);
+    b.push(0x40);
+    emit_i32_const(0, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(6, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(6, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_i32_const(1, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `str_to_int(s: i64) -> Result[int, str]` (i32 ptr to 16-byte Result heap struct; C11 error parity)
+fn build_helper_str_to_int(alloc_idx: u32, pool: &StringPool) -> Vec<u8> {
+    // param 0: s (i64)
+    // locals:
+    //   i32: 1: ptr, 2: len, 3: start, 4: end, 5: ch, 6: neg, 7: res, 8: d
+    //   i64: 9: acc, 10: limit, 11: d64
+    let pack = |msg: &str| {
+        let (p, l) = pool.get(msg).expect("str_to_int error string interned");
+        pack_static_str(p, l)
+    };
+    let err_empty = pack("str_to_int: empty string");
+    let err_invalid = pack("str_to_int: invalid integer");
+    let err_range = pack("str_to_int: integer out of range");
+    let err_trailing = pack("str_to_int: trailing characters");
+
+    let emit_ret_err = |b: &mut Vec<u8>, err_packed: i64| {
+        emit_local_get(7, b);
+        emit_i32_const(0, b);
+        b.push(0x36); // tag=0 (Err)
+        emit_memarg(2, 0, b);
+        emit_local_get(7, b);
+        emit_i64_const(err_packed, b);
+        b.push(0x37); // err str @ 8
+        emit_memarg(3, 8, b);
+        emit_local_get(7, b);
+        b.push(0x0f); // return
+    };
+
+    let mut b = Vec::new();
+    encode_u32_leb(2, &mut b);
+    encode_u32_leb(8, &mut b);
+    b.push(0x7f);
+    encode_u32_leb(3, &mut b);
+    b.push(0x7e);
+
+    // Allocate Result[int, str]
+    emit_i32_const(16, &mut b);
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(7, &mut b);
+
+    // Unpack ptr & len
+    emit_local_get(0, &mut b);
+    b.push(0xa7);
+    emit_local_set(1, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(2, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(3, &mut b);
+    emit_local_get(2, &mut b);
+    emit_local_set(4, &mut b);
+
+    // Trim leading whitespace
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_local_set(5, &mut b);
+    emit_local_get(5, &mut b);
+    emit_i32_const(32, &mut b);
+    b.push(0x46);
+    emit_local_get(5, &mut b);
+    emit_i32_const(9, &mut b);
+    b.push(0x6b);
+    emit_i32_const(4, &mut b);
+    b.push(0x4d);
+    b.push(0x72);
+    b.push(0x45);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    // Trim trailing whitespace
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(4, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_local_set(5, &mut b);
+    emit_local_get(5, &mut b);
+    emit_i32_const(32, &mut b);
+    b.push(0x46);
+    emit_local_get(5, &mut b);
+    emit_i32_const(9, &mut b);
+    b.push(0x6b);
+    emit_i32_const(4, &mut b);
+    b.push(0x4d);
+    b.push(0x72);
+    b.push(0x45);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+    emit_local_get(4, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b);
+    emit_local_set(4, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    // Empty -> Err("str_to_int: empty string")
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f);
+    b.push(0x04);
+    b.push(0x40);
+    emit_ret_err(&mut b, err_empty);
+    b.push(0x0b);
+
+    // Optional leading sign
+    emit_i32_const(0, &mut b);
+    emit_local_set(6, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_local_set(5, &mut b);
+    emit_local_get(5, &mut b);
+    emit_i32_const(45, &mut b); // '-'
+    b.push(0x46);
+    b.push(0x04);
+    b.push(0x40);
+    emit_i32_const(1, &mut b);
+    emit_local_set(6, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x05);
+    emit_local_get(5, &mut b);
+    emit_i32_const(43, &mut b); // '+'
+    b.push(0x46);
+    b.push(0x04);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    // First char after optional sign must be an ASCII digit
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f);
+    b.push(0x04);
+    b.push(0x40);
+    emit_ret_err(&mut b, err_invalid);
+    b.push(0x0b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_i32_const(48, &mut b);
+    b.push(0x6b);
+    emit_i32_const(9, &mut b);
+    b.push(0x4b); // d >_u 9
+    b.push(0x04);
+    b.push(0x40);
+    emit_ret_err(&mut b, err_invalid);
+    b.push(0x0b);
+
+    // limit = neg ? (1u64 << 63) : i64::MAX
+    emit_local_get(6, &mut b);
+    b.push(0x04);
+    b.push(0x7e);
+    emit_i64_const(i64::MIN, &mut b);
+    b.push(0x05);
+    emit_i64_const(i64::MAX, &mut b);
+    b.push(0x0b);
+    emit_local_set(10, &mut b);
+
+    emit_i64_const(0, &mut b);
+    emit_local_set(9, &mut b);
+
+    // Parse digits
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x6a);
+    b.push(0x2d);
+    emit_memarg(0, 0, &mut b);
+    emit_i32_const(48, &mut b);
+    b.push(0x6b); // d = ch - '0'
+    emit_local_set(8, &mut b);
+
+    // Non-digit after >= 1 digit -> Err("str_to_int: trailing characters")
+    emit_local_get(8, &mut b);
+    emit_i32_const(9, &mut b);
+    b.push(0x4b);
+    b.push(0x04);
+    b.push(0x40);
+    emit_ret_err(&mut b, err_trailing);
+    b.push(0x0b);
+
+    emit_local_get(8, &mut b);
+    b.push(0xad); // i64.extend_i32_u
+    emit_local_set(11, &mut b);
+
+    // Overflow check -> Err("str_to_int: integer out of range")
+    emit_local_get(9, &mut b);
+    emit_local_get(10, &mut b);
+    emit_local_get(11, &mut b);
+    b.push(0x7d); // i64.sub
+    emit_i64_const(10, &mut b);
+    b.push(0x80); // i64.div_u
+    b.push(0x56); // i64.gt_u
+    b.push(0x04);
+    b.push(0x40);
+    emit_ret_err(&mut b, err_range);
+    b.push(0x0b);
+
+    // acc = acc * 10 + d64
+    emit_local_get(9, &mut b);
+    emit_i64_const(10, &mut b);
+    b.push(0x7e); // i64.mul
+    emit_local_get(11, &mut b);
+    b.push(0x7c); // i64.add
+    emit_local_set(9, &mut b);
+
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    // Apply sign
+    emit_local_get(6, &mut b);
+    b.push(0x04);
+    b.push(0x40);
+    emit_i64_const(0, &mut b);
+    emit_local_get(9, &mut b);
+    b.push(0x7d); // i64.sub
+    emit_local_set(9, &mut b);
+    b.push(0x0b);
+
+    // Populate Ok(acc)
+    emit_local_get(7, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x36); // tag=1 (Ok)
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(7, &mut b);
+    emit_local_get(9, &mut b);
+    b.push(0x37); // val @ 8
+    emit_memarg(3, 8, &mut b);
+
+    emit_local_get(7, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_new(cap: i32) -> i32`: allocates 12-byte List header `{ data_ptr, len=0, cap }`.
+fn build_helper_list_new(alloc_idx: u32) -> Vec<u8> {
+    // param 0: cap (i32)
+    // locals: 1: hdr (i32), 2: data (i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(2, &mut b);
+    b.push(0x7f);
+
+    emit_i32_const(12, &mut b);
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(1, &mut b);
+
+    emit_local_get(0, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x4a); // i32.gt_s
+    b.push(0x04);
+    b.push(0x40);
+    // guard cap <= 0x0fff_ffff so cap << 3 never overflows
+    emit_local_get(0, &mut b);
+    emit_i32_const(0x0fff_ffff, &mut b);
+    b.push(0x4b); // i32.gt_u
+    b.push(0x04);
+    b.push(0x40);
+    b.push(0x00); // unreachable
+    b.push(0x0b);
+
+    emit_local_get(0, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74); // i32.shl
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 4, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 8, &mut b);
+
+    b.push(0x05); // else cap <= 0
+    emit_local_get(1, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 4, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 8, &mut b);
+    b.push(0x0b);
+
+    emit_local_get(1, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_push_slot(hdr: i32) -> i32`: grows backing array if `len >= cap`,
+/// increments `len`, and returns the 8-byte-aligned slot pointer for the new element.
+fn build_helper_list_push_slot(alloc_idx: u32) -> Vec<u8> {
+    // param 0: hdr (i32)
+    // locals: 1: data, 2: len, 3: cap, 4: new_cap, 5: new_data, 6: i, 7: off (all i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(7, &mut b);
+    b.push(0x7f);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 0, &mut b);
+    emit_local_set(1, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 4, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 8, &mut b);
+    emit_local_set(3, &mut b);
+
+    // if len >= cap -> grow
+    emit_local_get(2, &mut b);
+    emit_local_get(3, &mut b);
+    b.push(0x4f); // i32.ge_u
+    b.push(0x04);
+    b.push(0x40);
+
+    emit_local_get(3, &mut b);
+    b.push(0x45); // i32.eqz
+    b.push(0x04);
+    b.push(0x7f);
+    emit_i32_const(4, &mut b);
+    b.push(0x05);
+    emit_local_get(3, &mut b);
+    emit_i32_const(0x07ff_ffff, &mut b);
+    b.push(0x4b); // i32.gt_u
+    b.push(0x04);
+    b.push(0x40);
+    b.push(0x00); // unreachable
+    b.push(0x0b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x74); // cap << 1
+    b.push(0x0b);
+    emit_local_set(4, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(5, &mut b);
+
+    // Copy len 8-byte slots from data -> new_data
+    emit_i32_const(0, &mut b);
+    emit_local_set(6, &mut b);
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(6, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x4f); // i32.ge_u
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(6, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    emit_local_set(7, &mut b);
+
+    emit_local_get(5, &mut b);
+    emit_local_get(7, &mut b);
+    b.push(0x6a);
+    emit_local_get(1, &mut b);
+    emit_local_get(7, &mut b);
+    b.push(0x6a);
+    b.push(0x29); // i64.load
+    emit_memarg(3, 0, &mut b);
+    b.push(0x37); // i64.store
+    emit_memarg(3, 0, &mut b);
+
+    emit_local_get(6, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(6, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(0, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(0, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 8, &mut b);
+    emit_local_get(5, &mut b);
+    emit_local_set(1, &mut b);
+
+    b.push(0x0b); // end if grow
+
+    // hdr.len = len + 1
+    emit_local_get(0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    b.push(0x36);
+    emit_memarg(2, 4, &mut b);
+
+    // return data + (len << 3)
+    emit_local_get(1, &mut b);
+    emit_local_get(2, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_pop(hdr: i32) -> Option[T]` (16-byte Option heap struct; works for all T via 8-byte slot copy).
+fn build_helper_list_pop(alloc_idx: u32) -> Vec<u8> {
+    // param 0: hdr (i32)
+    // locals: 1: len (i32), 2: opt (i32), 3: data (i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(3, &mut b);
+    b.push(0x7f);
+
+    emit_i32_const(16, &mut b);
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 4, &mut b);
+    emit_local_set(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    b.push(0x45); // i32.eqz
+    b.push(0x04);
+    b.push(0x40);
+    // None: tag = 0, val = 0
+    emit_local_get(2, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x37);
+    emit_memarg(3, 8, &mut b);
+    b.push(0x05);
+    // Some(data[len - 1])
+    emit_local_get(1, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b);
+    emit_local_set(1, &mut b);
+
+    emit_local_get(0, &mut b);
+    emit_local_get(1, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 4, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 0, &mut b);
+    emit_local_set(3, &mut b);
+
+    emit_local_get(2, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+
+    emit_local_get(2, &mut b);
+    emit_local_get(3, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x29); // i64.load 8-byte slot
+    emit_memarg(3, 0, &mut b);
+    b.push(0x37); // i64.store to opt+8
+    emit_memarg(3, 8, &mut b);
+    b.push(0x0b);
+
+    emit_local_get(2, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_sum_i64(hdr: i32) -> i64`
+fn build_helper_list_sum_i64() -> Vec<u8> {
+    // param 0: hdr (i32)
+    // locals: 1: data (i32), 2: len (i32), 3: i (i32), 4: sum (i64)
+    let mut b = Vec::new();
+    encode_u32_leb(2, &mut b);
+    encode_u32_leb(3, &mut b);
+    b.push(0x7f);
+    encode_u32_leb(1, &mut b);
+    b.push(0x7e);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 0, &mut b);
+    emit_local_set(1, &mut b);
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 4, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(3, &mut b);
+    emit_i64_const(0, &mut b);
+    emit_local_set(4, &mut b);
+
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x29);
+    emit_memarg(3, 0, &mut b);
+    b.push(0x7c); // i64.add
+    emit_local_set(4, &mut b);
+
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(4, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_min_i64` / `__vxl_list_max_i64(hdr: i32) -> Option[int]`
+fn build_helper_list_minmax_i64(is_max: bool, alloc_idx: u32) -> Vec<u8> {
+    // param 0: hdr (i32)
+    // locals: i32: 1: data, 2: len, 3: i, 4: opt; i64: 5: best, 6: cur
+    let mut b = Vec::new();
+    encode_u32_leb(2, &mut b);
+    encode_u32_leb(4, &mut b);
+    b.push(0x7f);
+    encode_u32_leb(2, &mut b);
+    b.push(0x7e);
+
+    emit_i32_const(16, &mut b);
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(4, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 4, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_local_get(2, &mut b);
+    b.push(0x45); // i32.eqz
+    b.push(0x04);
+    b.push(0x40);
+    emit_local_get(4, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(4, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x37);
+    emit_memarg(3, 8, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 0, &mut b);
+    emit_local_set(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    b.push(0x29);
+    emit_memarg(3, 0, &mut b);
+    emit_local_set(5, &mut b);
+
+    emit_i32_const(1, &mut b);
+    emit_local_set(3, &mut b);
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x29);
+    emit_memarg(3, 0, &mut b);
+    emit_local_set(6, &mut b);
+
+    emit_local_get(6, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(if is_max { 0x55 } else { 0x53 }); // i64.gt_s : i64.lt_s
+    b.push(0x04);
+    b.push(0x40);
+    emit_local_get(6, &mut b);
+    emit_local_set(5, &mut b);
+    b.push(0x0b);
+
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(4, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(4, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x37);
+    emit_memarg(3, 8, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_sum_f64(hdr: i32) -> f64`
+fn build_helper_list_sum_f64() -> Vec<u8> {
+    // param 0: hdr (i32)
+    // locals: i32: 1: data, 2: len, 3: i; f64: 4: sum
+    let mut b = Vec::new();
+    encode_u32_leb(2, &mut b);
+    encode_u32_leb(3, &mut b);
+    b.push(0x7f);
+    encode_u32_leb(1, &mut b);
+    b.push(0x7c);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 0, &mut b);
+    emit_local_set(1, &mut b);
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 4, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(3, &mut b);
+    emit_f64_const(0.0, &mut b);
+    emit_local_set(4, &mut b);
+
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x2b); // f64.load
+    emit_memarg(3, 0, &mut b);
+    b.push(0xa0); // f64.add
+    emit_local_set(4, &mut b);
+
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(4, &mut b);
+    b.push(0x0b);
+    b
+}
+
+/// `__vxl_list_min_f64` / `__vxl_list_max_f64(hdr: i32) -> Option[float]`
+fn build_helper_list_minmax_f64(is_max: bool, alloc_idx: u32) -> Vec<u8> {
+    // param 0: hdr (i32)
+    // locals: i32: 1: data, 2: len, 3: i, 4: opt; f64: 5: best, 6: cur
+    let mut b = Vec::new();
+    encode_u32_leb(2, &mut b);
+    encode_u32_leb(4, &mut b);
+    b.push(0x7f);
+    encode_u32_leb(2, &mut b);
+    b.push(0x7c);
+
+    emit_i32_const(16, &mut b);
+    emit_call(alloc_idx, &mut b);
+    emit_local_set(4, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 4, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_local_get(2, &mut b);
+    b.push(0x45);
+    b.push(0x04);
+    b.push(0x40);
+    emit_local_get(4, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(4, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x37);
+    emit_memarg(3, 8, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(0, &mut b);
+    b.push(0x28);
+    emit_memarg(2, 0, &mut b);
+    emit_local_set(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    b.push(0x2b); // f64.load
+    emit_memarg(3, 0, &mut b);
+    emit_local_set(5, &mut b);
+
+    emit_i32_const(1, &mut b);
+    emit_local_set(3, &mut b);
+    b.push(0x02);
+    b.push(0x40);
+    b.push(0x03);
+    b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x4f);
+    b.push(0x0d);
+    encode_u32_leb(1, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x2b);
+    emit_memarg(3, 0, &mut b);
+    emit_local_set(6, &mut b);
+
+    emit_local_get(6, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(if is_max { 0x64 } else { 0x63 }); // f64.gt : f64.lt
+    b.push(0x04);
+    b.push(0x40);
+    emit_local_get(6, &mut b);
+    emit_local_set(5, &mut b);
+    b.push(0x0b);
+
+    emit_local_get(3, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+    b.push(0x0c);
+    encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(4, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x36);
+    emit_memarg(2, 0, &mut b);
+    emit_local_get(4, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x39); // f64.store
+    emit_memarg(3, 8, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x0b);
+    b
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopFrame {
+    break_depth: u32,
+    continue_depth: u32,
+}
+
 struct FuncEmitter {
     scopes: Vec<HashMap<String, (u32, WasmVal)>>,
     next_local: u32,
@@ -2907,6 +5076,8 @@ struct FuncEmitter {
     struct_scratch: Vec<u32>,
     match_depth: usize,
     match_scratch: Vec<u32>,
+    ctrl_depth: u32,
+    loop_stack: Vec<LoopFrame>,
     ops: Vec<u8>,
 }
 
@@ -2925,8 +5096,37 @@ impl FuncEmitter {
             struct_scratch: Vec::new(),
             match_depth: 0,
             match_scratch: Vec::new(),
+            ctrl_depth: 0,
+            loop_stack: Vec::new(),
             ops: Vec::new(),
         }
+    }
+
+    fn push_block(&mut self, bt: u8) {
+        self.ops.push(0x02);
+        self.ops.push(bt);
+        self.ctrl_depth += 1;
+    }
+
+    fn push_loop(&mut self, bt: u8) {
+        self.ops.push(0x03);
+        self.ops.push(bt);
+        self.ctrl_depth += 1;
+    }
+
+    fn push_if(&mut self, bt: u8) {
+        self.ops.push(0x04);
+        self.ops.push(bt);
+        self.ctrl_depth += 1;
+    }
+
+    fn push_else(&mut self) {
+        self.ops.push(0x05);
+    }
+
+    fn push_end(&mut self) {
+        self.ops.push(0x0b);
+        self.ctrl_depth = self.ctrl_depth.saturating_sub(1);
     }
 
     fn push_scope(&mut self) {
@@ -2947,7 +5147,7 @@ impl FuncEmitter {
     }
 
     fn bind_local(&mut self, name: &str, ty: WasmVal) -> u32 {
-        let idx = self.alloc_local(ty);
+        let idx = self.alloc_local(ty.clone());
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name.to_string(), (idx, ty));
         }
@@ -2956,8 +5156,8 @@ impl FuncEmitter {
 
     fn lookup(&self, name: &str) -> Option<(u32, WasmVal)> {
         for scope in self.scopes.iter().rev() {
-            if let Some(&entry) = scope.get(name) {
-                return Some(entry);
+            if let Some((idx, ty)) = scope.get(name) {
+                return Some((*idx, ty.clone()));
             }
         }
         None
@@ -2990,7 +5190,15 @@ impl FuncEmitter {
             ExprKind::Float(_) => WasmVal::F64,
             ExprKind::Bool(_) => WasmVal::I32,
             ExprKind::Str(_) => WasmVal::Str,
-            ExprKind::Var(n) => self.lookup(n).map(|(_, t)| t).unwrap_or(WasmVal::I64),
+            ExprKind::Var(n) => {
+                if let Some((_, t)) = self.lookup(n) {
+                    t
+                } else if n == "None" {
+                    WasmVal::Option(Box::new(WasmVal::Any))
+                } else {
+                    WasmVal::I64
+                }
+            }
             ExprKind::EnumVariant { enum_name, variant } => tables
                 .lookup_enum_variant(enum_name, variant)
                 .map(|(eid, _)| WasmVal::Enum(eid))
@@ -3003,15 +5211,43 @@ impl FuncEmitter {
                 if let WasmVal::Struct(sid) = self.infer_expr(target, fn_ret_tys, tables) {
                     tables.structs[sid as usize]
                         .field(field)
-                        .map(|f| f.val)
+                        .map(|f| f.val.clone())
                         .unwrap_or(WasmVal::I64)
                 } else {
                     WasmVal::I64
                 }
             }
+            ExprKind::ListLit(elems) => {
+                let mut acc = WasmVal::Any;
+                for el in elems {
+                    let et = self.infer_expr(el, fn_ret_tys, tables);
+                    if let Some(u) = acc.unify(&et) {
+                        acc = u;
+                    }
+                }
+                WasmVal::List(Box::new(acc))
+            }
+            ExprKind::Index { target, .. } => match self.infer_expr(target, fn_ret_tys, tables) {
+                WasmVal::List(el) => *el,
+                _ => WasmVal::I64,
+            },
+            ExprKind::Try(inner) => match self.infer_expr(inner, fn_ret_tys, tables) {
+                WasmVal::Option(inner_ty) => *inner_ty,
+                WasmVal::Result(ok_ty, _) => *ok_ty,
+                _ => WasmVal::I64,
+            },
+            ExprKind::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let tt = self.infer_expr(then_expr, fn_ret_tys, tables);
+                let et = self.infer_expr(else_expr, fn_ret_tys, tables);
+                tt.unify(&et).unwrap_or(tt)
+            }
             ExprKind::Unary { op: UnOp::Not, .. } => WasmVal::I32,
             ExprKind::Unary { op: UnOp::Neg, expr } => self.infer_expr(expr, fn_ret_tys, tables),
-            ExprKind::Binary { op, lhs, .. } => match op {
+            ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
@@ -3020,16 +5256,77 @@ impl FuncEmitter {
                 | BinOp::Ge
                 | BinOp::And
                 | BinOp::Or => WasmVal::I32,
-                _ => self.infer_expr(lhs, fn_ret_tys, tables),
-            },
-            ExprKind::Call { callee, .. } => {
-                if let Some(b) = builtin_ret_ty(callee) {
-                    b
-                } else {
-                    *fn_ret_tys.get(callee.as_str()).unwrap_or(&WasmVal::I64)
+                _ => {
+                    let lt = self.infer_expr(lhs, fn_ret_tys, tables);
+                    let rt = self.infer_expr(rhs, fn_ret_tys, tables);
+                    lt.unify(&rt).unwrap_or(lt)
                 }
-            }
-            _ => WasmVal::I64,
+            },
+            ExprKind::Call { callee, args } => match callee.as_str() {
+                "Some" if args.len() == 1 => {
+                    WasmVal::Option(Box::new(self.infer_expr(&args[0], fn_ret_tys, tables)))
+                }
+                "None" if args.is_empty() => WasmVal::Option(Box::new(WasmVal::Any)),
+                "Ok" if args.len() == 1 => WasmVal::Result(
+                    Box::new(self.infer_expr(&args[0], fn_ret_tys, tables)),
+                    Box::new(WasmVal::Any),
+                ),
+                "Err" if args.len() == 1 => WasmVal::Result(
+                    Box::new(WasmVal::Any),
+                    Box::new(self.infer_expr(&args[0], fn_ret_tys, tables)),
+                ),
+                "unwrap_or" if args.len() == 2 => {
+                    let ct = self.infer_expr(&args[0], fn_ret_tys, tables);
+                    let dt = self.infer_expr(&args[1], fn_ret_tys, tables);
+                    let inner = match ct {
+                        WasmVal::Option(t) => *t,
+                        WasmVal::Result(t, _) => *t,
+                        _ => dt.clone(),
+                    };
+                    inner.unify(&dt).unwrap_or(dt)
+                }
+                "list_push" if args.len() == 2 => {
+                    let lt = self.infer_expr(&args[0], fn_ret_tys, tables);
+                    let vt = self.infer_expr(&args[1], fn_ret_tys, tables);
+                    match lt {
+                        WasmVal::List(el) => {
+                            WasmVal::List(Box::new(el.unify(&vt).unwrap_or(vt)))
+                        }
+                        _ => WasmVal::List(Box::new(vt)),
+                    }
+                }
+                "list_pop" if args.len() == 1 => {
+                    match self.infer_expr(&args[0], fn_ret_tys, tables) {
+                        WasmVal::List(el) => WasmVal::Option(el),
+                        _ => WasmVal::Option(Box::new(WasmVal::Any)),
+                    }
+                }
+                "list_sum" if args.len() == 1 => {
+                    match self.infer_expr(&args[0], fn_ret_tys, tables) {
+                        WasmVal::List(el) => match *el {
+                            WasmVal::F64 => WasmVal::F64,
+                            WasmVal::U64 => WasmVal::U64,
+                            _ => WasmVal::I64,
+                        },
+                        _ => WasmVal::I64,
+                    }
+                }
+                "list_min" | "list_max" if args.len() == 1 => {
+                    match self.infer_expr(&args[0], fn_ret_tys, tables) {
+                        WasmVal::List(el) if *el == WasmVal::F64 => {
+                            WasmVal::Option(Box::new(WasmVal::F64))
+                        }
+                        _ => WasmVal::Option(Box::new(WasmVal::I64)),
+                    }
+                }
+                other => {
+                    if let Some(b) = builtin_ret_ty(other) {
+                        b
+                    } else {
+                        fn_ret_tys.get(other).cloned().unwrap_or(WasmVal::I64)
+                    }
+                }
+            },
         }
     }
 
@@ -3065,7 +5362,7 @@ impl FuncEmitter {
         tables: &TypeTables,
         helpers: &HelperIndices,
         pool: &StringPool,
-        ret_val: WasmVal,
+        ret_val: &WasmVal,
     ) -> Result<(), String> {
         for st in stmts {
             match st {
@@ -3092,8 +5389,7 @@ impl FuncEmitter {
                 } => {
                     self.emit_expr(cond, fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     self.ops.push(0x45); // i32.eqz
-                    self.ops.push(0x04);
-                    self.ops.push(0x40);
+                    self.push_if(0x40);
                     self.push_scope();
                     self.emit_stmts(
                         std::slice::from_ref(else_stmt.as_ref()),
@@ -3105,7 +5401,7 @@ impl FuncEmitter {
                         ret_val,
                     )?;
                     self.pop_scope();
-                    self.ops.push(0x0b);
+                    self.push_end();
                 }
                 Stmt::If {
                     cond,
@@ -3114,39 +5410,46 @@ impl FuncEmitter {
                     ..
                 } => {
                     self.emit_expr(cond, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0x04);
-                    self.ops.push(0x40);
+                    self.push_if(0x40);
                     self.push_scope();
                     self.emit_stmts(
                         then_body, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val,
                     )?;
                     self.pop_scope();
                     if !else_body.is_empty() {
-                        self.ops.push(0x05);
+                        self.push_else();
                         self.push_scope();
                         self.emit_stmts(
                             else_body, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val,
                         )?;
                         self.pop_scope();
                     }
-                    self.ops.push(0x0b);
+                    self.push_end();
                 }
                 Stmt::While { cond, body, .. } => {
-                    self.ops.push(0x02);
-                    self.ops.push(0x40);
-                    self.ops.push(0x03);
-                    self.ops.push(0x40);
+                    self.push_block(0x40);
+                    let break_depth = self.ctrl_depth;
+                    self.push_loop(0x40);
+                    let continue_depth = self.ctrl_depth;
+
                     self.emit_expr(cond, fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     self.ops.push(0x45); // i32.eqz
-                    self.ops.push(0x0d);
+                    self.ops.push(0x0d); // br_if 1 (break outer block)
                     encode_u32_leb(1, &mut self.ops);
+
+                    self.loop_stack.push(LoopFrame {
+                        break_depth,
+                        continue_depth,
+                    });
                     self.push_scope();
                     self.emit_stmts(body, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val)?;
                     self.pop_scope();
-                    self.ops.push(0x0c);
+                    self.loop_stack.pop();
+
+                    self.ops.push(0x0c); // br 0 (loop head)
                     encode_u32_leb(0, &mut self.ops);
-                    self.ops.push(0x0b);
-                    self.ops.push(0x0b);
+                    self.push_end(); // end loop
+                    self.push_end(); // end outer block
                 }
                 Stmt::ForRange {
                     var,
@@ -3163,10 +5466,9 @@ impl FuncEmitter {
                     self.emit_expr(end, fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     emit_local_set(end_idx, &mut self.ops);
 
-                    self.ops.push(0x02);
-                    self.ops.push(0x40);
-                    self.ops.push(0x03);
-                    self.ops.push(0x40);
+                    self.push_block(0x40);
+                    let break_depth = self.ctrl_depth;
+                    self.push_loop(0x40);
                     emit_local_get(var_idx, &mut self.ops);
                     emit_local_get(end_idx, &mut self.ops);
                     self.ops.push(0x53); // i64.lt_s
@@ -3174,29 +5476,133 @@ impl FuncEmitter {
                     self.ops.push(0x0d);
                     encode_u32_leb(1, &mut self.ops);
 
+                    // Inner continue target block ensures `continue` still increments `var`
+                    self.push_block(0x40);
+                    let continue_depth = self.ctrl_depth;
+                    self.loop_stack.push(LoopFrame {
+                        break_depth,
+                        continue_depth,
+                    });
                     self.emit_stmts(body, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val)?;
+                    self.loop_stack.pop();
+                    self.push_end(); // end inner continue block
 
                     emit_local_get(var_idx, &mut self.ops);
                     emit_i64_const(1, &mut self.ops);
                     self.ops.push(0x7c); // i64.add
                     emit_local_set(var_idx, &mut self.ops);
 
-                    self.ops.push(0x0c);
+                    self.ops.push(0x0c); // br 0 (loop head)
                     encode_u32_leb(0, &mut self.ops);
-                    self.ops.push(0x0b);
-                    self.ops.push(0x0b);
+                    self.push_end(); // end loop
+                    self.push_end(); // end outer block
                     self.pop_scope();
+                }
+                Stmt::ForIn {
+                    var, iter, body, ..
+                } => {
+                    let elem_ty = match self.infer_expr(iter, fn_ret_tys, tables) {
+                        WasmVal::List(el) => *el,
+                        other => {
+                            return Err(format!(
+                                "`for .. in` requires List[T], found {:?}",
+                                other
+                            ));
+                        }
+                    };
+                    let list_idx = self.alloc_local(WasmVal::I32);
+                    let idx_local = self.alloc_local(WasmVal::I32);
+                    self.emit_expr(iter, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_local_set(list_idx, &mut self.ops);
+                    emit_i32_const(0, &mut self.ops);
+                    emit_local_set(idx_local, &mut self.ops);
+
+                    self.push_scope();
+                    let var_idx = self.bind_local(var, elem_ty.clone());
+
+                    self.push_block(0x40);
+                    let break_depth = self.ctrl_depth;
+                    self.push_loop(0x40);
+
+                    // Exit when idx >= list.len
+                    emit_local_get(idx_local, &mut self.ops);
+                    emit_local_get(list_idx, &mut self.ops);
+                    self.ops.push(0x28); // i32.load len @ 4
+                    emit_memarg(2, 4, &mut self.ops);
+                    self.ops.push(0x4f); // i32.ge_u
+                    self.ops.push(0x0d);
+                    encode_u32_leb(1, &mut self.ops);
+
+                    // var = data[idx]
+                    emit_local_get(list_idx, &mut self.ops);
+                    self.ops.push(0x28); // i32.load data_ptr @ 0
+                    emit_memarg(2, 0, &mut self.ops);
+                    emit_local_get(idx_local, &mut self.ops);
+                    emit_i32_const(3, &mut self.ops);
+                    self.ops.push(0x74); // i32.shl
+                    self.ops.push(0x6a); // i32.add
+                    emit_field_load(&elem_ty, 0, &mut self.ops);
+                    emit_local_set(var_idx, &mut self.ops);
+
+                    // Inner continue target block ensures `continue` increments `idx_local`
+                    self.push_block(0x40);
+                    let continue_depth = self.ctrl_depth;
+                    self.loop_stack.push(LoopFrame {
+                        break_depth,
+                        continue_depth,
+                    });
+                    self.emit_stmts(body, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val)?;
+                    self.loop_stack.pop();
+                    self.push_end(); // end inner continue block
+
+                    emit_local_get(idx_local, &mut self.ops);
+                    emit_i32_const(1, &mut self.ops);
+                    self.ops.push(0x6a); // i32.add
+                    emit_local_set(idx_local, &mut self.ops);
+
+                    self.ops.push(0x0c); // br 0 (loop head)
+                    encode_u32_leb(0, &mut self.ops);
+                    self.push_end(); // end loop
+                    self.push_end(); // end outer block
+                    self.pop_scope();
+                }
+                Stmt::Break { .. } => {
+                    let frame = *self
+                        .loop_stack
+                        .last()
+                        .ok_or_else(|| "`break` outside of loop".to_string())?;
+                    let rel = self.ctrl_depth - frame.break_depth;
+                    self.ops.push(0x0c); // br
+                    encode_u32_leb(rel, &mut self.ops);
+                }
+                Stmt::Continue { .. } => {
+                    let frame = *self
+                        .loop_stack
+                        .last()
+                        .ok_or_else(|| "`continue` outside of loop".to_string())?;
+                    let rel = self.ctrl_depth - frame.continue_depth;
+                    self.ops.push(0x0c); // br
+                    encode_u32_leb(rel, &mut self.ops);
                 }
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
+                    let scrut_ty = self.infer_expr(scrutinee, fn_ret_tys, tables);
                     self.emit_expr(scrutinee, fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     let depth = self.match_depth;
                     let scrut_idx = self.get_match_scratch(depth);
                     emit_local_set(scrut_idx, &mut self.ops);
                     self.match_depth = depth + 1;
                     self.emit_match_arms(
-                        scrut_idx, arms, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val,
+                        scrut_idx,
+                        &scrut_ty,
+                        arms,
+                        fn_indices,
+                        fn_ret_tys,
+                        tables,
+                        helpers,
+                        pool,
+                        ret_val,
                     )?;
                     self.match_depth = depth;
                 }
@@ -3227,13 +5633,14 @@ impl FuncEmitter {
     fn emit_match_arms(
         &mut self,
         scrut_idx: u32,
+        scrut_ty: &WasmVal,
         arms: &[MatchArm],
         fn_indices: &HashMap<&str, u32>,
         fn_ret_tys: &HashMap<&str, WasmVal>,
         tables: &TypeTables,
         helpers: &HelperIndices,
         pool: &StringPool,
-        ret_val: WasmVal,
+        ret_val: &WasmVal,
     ) -> Result<(), String> {
         let (first, rest) = match arms.split_first() {
             Some(pair) => pair,
@@ -3261,8 +5668,7 @@ impl FuncEmitter {
                 emit_local_get(scrut_idx, &mut self.ops);
                 emit_i32_const(tag, &mut self.ops);
                 self.ops.push(0x46); // i32.eq
-                self.ops.push(0x04);
-                self.ops.push(0x40);
+                self.push_if(0x40);
                 self.push_scope();
                 self.emit_stmts(
                     &first.body,
@@ -3275,12 +5681,155 @@ impl FuncEmitter {
                 )?;
                 self.pop_scope();
                 if !rest.is_empty() {
-                    self.ops.push(0x05);
+                    self.push_else();
                     self.emit_match_arms(
-                        scrut_idx, rest, fn_indices, fn_ret_tys, tables, helpers, pool, ret_val,
+                        scrut_idx, scrut_ty, rest, fn_indices, fn_ret_tys, tables, helpers, pool,
+                        ret_val,
                     )?;
                 }
-                self.ops.push(0x0b);
+                self.push_end();
+                Ok(())
+            }
+            MatchPattern::OptionSome(binding) => {
+                let inner_ty = match scrut_ty {
+                    WasmVal::Option(inner) => inner.as_ref(),
+                    other => {
+                        return Err(format!("`Some` pattern on non-Option {:?}", other));
+                    }
+                };
+                emit_local_get(scrut_idx, &mut self.ops);
+                self.ops.push(0x28); // i32.load tag @ 0 (1 = Some)
+                emit_memarg(2, 0, &mut self.ops);
+                self.push_if(0x40);
+                self.push_scope();
+                if binding != "_" {
+                    let b_idx = self.bind_local(binding, inner_ty.clone());
+                    emit_local_get(scrut_idx, &mut self.ops);
+                    emit_field_load(inner_ty, 8, &mut self.ops);
+                    emit_local_set(b_idx, &mut self.ops);
+                }
+                self.emit_stmts(
+                    &first.body,
+                    fn_indices,
+                    fn_ret_tys,
+                    tables,
+                    helpers,
+                    pool,
+                    ret_val,
+                )?;
+                self.pop_scope();
+                if !rest.is_empty() {
+                    self.push_else();
+                    self.emit_match_arms(
+                        scrut_idx, scrut_ty, rest, fn_indices, fn_ret_tys, tables, helpers, pool,
+                        ret_val,
+                    )?;
+                }
+                self.push_end();
+                Ok(())
+            }
+            MatchPattern::OptionNone => {
+                emit_local_get(scrut_idx, &mut self.ops);
+                self.ops.push(0x28); // i32.load tag @ 0 (0 = None)
+                emit_memarg(2, 0, &mut self.ops);
+                self.ops.push(0x45); // i32.eqz
+                self.push_if(0x40);
+                self.push_scope();
+                self.emit_stmts(
+                    &first.body,
+                    fn_indices,
+                    fn_ret_tys,
+                    tables,
+                    helpers,
+                    pool,
+                    ret_val,
+                )?;
+                self.pop_scope();
+                if !rest.is_empty() {
+                    self.push_else();
+                    self.emit_match_arms(
+                        scrut_idx, scrut_ty, rest, fn_indices, fn_ret_tys, tables, helpers, pool,
+                        ret_val,
+                    )?;
+                }
+                self.push_end();
+                Ok(())
+            }
+            MatchPattern::ResultOk(binding) => {
+                let ok_ty = match scrut_ty {
+                    WasmVal::Result(ok, _) => ok.as_ref(),
+                    other => {
+                        return Err(format!("`Ok` pattern on non-Result {:?}", other));
+                    }
+                };
+                emit_local_get(scrut_idx, &mut self.ops);
+                self.ops.push(0x28); // i32.load tag @ 0 (1 = Ok)
+                emit_memarg(2, 0, &mut self.ops);
+                self.push_if(0x40);
+                self.push_scope();
+                if binding != "_" && *ok_ty != WasmVal::Void {
+                    let b_idx = self.bind_local(binding, ok_ty.clone());
+                    emit_local_get(scrut_idx, &mut self.ops);
+                    emit_field_load(ok_ty, 8, &mut self.ops);
+                    emit_local_set(b_idx, &mut self.ops);
+                }
+                self.emit_stmts(
+                    &first.body,
+                    fn_indices,
+                    fn_ret_tys,
+                    tables,
+                    helpers,
+                    pool,
+                    ret_val,
+                )?;
+                self.pop_scope();
+                if !rest.is_empty() {
+                    self.push_else();
+                    self.emit_match_arms(
+                        scrut_idx, scrut_ty, rest, fn_indices, fn_ret_tys, tables, helpers, pool,
+                        ret_val,
+                    )?;
+                }
+                self.push_end();
+                Ok(())
+            }
+            MatchPattern::ResultErr(binding) => {
+                let err_ty = match scrut_ty {
+                    WasmVal::Result(_, err) => err.as_ref(),
+                    other => {
+                        return Err(format!("`Err` pattern on non-Result {:?}", other));
+                    }
+                };
+                emit_local_get(scrut_idx, &mut self.ops);
+                self.ops.push(0x28); // i32.load tag @ 0 (0 = Err)
+                emit_memarg(2, 0, &mut self.ops);
+                self.ops.push(0x45); // i32.eqz
+                self.push_if(0x40);
+                self.push_scope();
+                if binding != "_" {
+                    let b_idx = self.bind_local(binding, err_ty.clone());
+                    emit_local_get(scrut_idx, &mut self.ops);
+                    emit_field_load(err_ty, 8, &mut self.ops);
+                    emit_local_set(b_idx, &mut self.ops);
+                }
+                self.emit_stmts(
+                    &first.body,
+                    fn_indices,
+                    fn_ret_tys,
+                    tables,
+                    helpers,
+                    pool,
+                    ret_val,
+                )?;
+                self.pop_scope();
+                if !rest.is_empty() {
+                    self.push_else();
+                    self.emit_match_arms(
+                        scrut_idx, scrut_ty, rest, fn_indices, fn_ret_tys, tables, helpers, pool,
+                        ret_val,
+                    )?;
+                }
+                self.push_end();
                 Ok(())
             }
         }
@@ -3306,10 +5855,26 @@ impl FuncEmitter {
                 emit_i64_const(pack_static_str(ptr, len), &mut self.ops);
             }
             ExprKind::Var(n) => {
-                let (idx, _) = self
-                    .lookup(n)
-                    .ok_or_else(|| format!("unknown var `{}`", n))?;
-                emit_local_get(idx, &mut self.ops);
+                if let Some((idx, _)) = self.lookup(n) {
+                    emit_local_get(idx, &mut self.ops);
+                } else if n == "None" {
+                    let alloc_idx = helpers.alloc.ok_or("missing __vexil_alloc helper")?;
+                    let ptr_local = self.alloc_local(WasmVal::I32);
+                    emit_i32_const(16, &mut self.ops);
+                    emit_call(alloc_idx, &mut self.ops);
+                    emit_local_set(ptr_local, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i32_const(0, &mut self.ops);
+                    self.ops.push(0x36); // tag=0 (None)
+                    emit_memarg(2, 0, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i64_const(0, &mut self.ops);
+                    self.ops.push(0x37); // zero val @ 8
+                    emit_memarg(3, 8, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                } else {
+                    return Err(format!("unknown var `{}`", n));
+                }
             }
             ExprKind::EnumVariant { enum_name, variant } => {
                 let (_, tag) = tables
@@ -3336,8 +5901,8 @@ impl FuncEmitter {
                 for fl in &layout.fields {
                     if !provided.contains(fl.name.as_str()) {
                         emit_local_get(ptr_local, &mut self.ops);
-                        emit_default_val(fl.val, &mut self.ops);
-                        emit_field_store(fl.val, fl.offset, &mut self.ops);
+                        emit_default_val(&fl.val, &mut self.ops);
+                        emit_field_store(&fl.val, fl.offset, &mut self.ops);
                     }
                 }
 
@@ -3349,7 +5914,7 @@ impl FuncEmitter {
                     })?;
                     emit_local_get(ptr_local, &mut self.ops);
                     self.emit_expr(fexpr, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    emit_field_store(fl.val, fl.offset, &mut self.ops);
+                    emit_field_store(&fl.val, fl.offset, &mut self.ops);
                 }
                 self.struct_depth = depth;
 
@@ -3370,7 +5935,123 @@ impl FuncEmitter {
                     .field(field)
                     .ok_or_else(|| format!("unknown struct field `{}`", field))?;
                 self.emit_expr(target, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                emit_field_load(fl.val, fl.offset, &mut self.ops);
+                emit_field_load(&fl.val, fl.offset, &mut self.ops);
+            }
+            ExprKind::ListLit(elems) => {
+                let list_new_idx = helpers.list_new.ok_or("missing list_new helper")?;
+                let n = elems.len() as i32;
+                let hdr_local = self.alloc_local(WasmVal::I32);
+                emit_i32_const(n, &mut self.ops);
+                emit_call(list_new_idx, &mut self.ops);
+                emit_local_set(hdr_local, &mut self.ops);
+
+                if !elems.is_empty() {
+                    let data_local = self.alloc_local(WasmVal::I32);
+                    emit_local_get(hdr_local, &mut self.ops);
+                    self.ops.push(0x28); // data_ptr @ 0
+                    emit_memarg(2, 0, &mut self.ops);
+                    emit_local_set(data_local, &mut self.ops);
+
+                    let mut elem_ty = WasmVal::Any;
+                    for el in elems {
+                        let et = self.infer_expr(el, fn_ret_tys, tables);
+                        if let Some(u) = elem_ty.unify(&et) {
+                            elem_ty = u;
+                        }
+                    }
+
+                    for (i, el) in elems.iter().enumerate() {
+                        emit_local_get(data_local, &mut self.ops);
+                        self.emit_expr(el, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                        emit_field_store(&elem_ty, (i as u32) * 8, &mut self.ops);
+                    }
+
+                    emit_local_get(hdr_local, &mut self.ops);
+                    emit_i32_const(n, &mut self.ops);
+                    self.ops.push(0x36); // len @ 4
+                    emit_memarg(2, 4, &mut self.ops);
+                }
+
+                emit_local_get(hdr_local, &mut self.ops);
+            }
+            ExprKind::Index { target, index } => {
+                let elem_ty = match self.infer_expr(target, fn_ret_tys, tables) {
+                    WasmVal::List(el) => *el,
+                    other => {
+                        return Err(format!("indexing non-list WASM value {:?}", other));
+                    }
+                };
+                let hdr_local = self.alloc_local(WasmVal::I32);
+                let idx_local = self.alloc_local(WasmVal::I64);
+                self.emit_expr(target, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                emit_local_set(hdr_local, &mut self.ops);
+                self.emit_expr(index, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                emit_local_set(idx_local, &mut self.ops);
+
+                // Bounds check: if (idx as u64) >= (len as u64) -> trap (`unreachable`)
+                // Handles both idx < 0 (large u64) and idx >= len in one unsigned comparison.
+                emit_local_get(idx_local, &mut self.ops);
+                emit_local_get(hdr_local, &mut self.ops);
+                self.ops.push(0x28); // i32.load len @ 4
+                emit_memarg(2, 4, &mut self.ops);
+                self.ops.push(0xad); // i64.extend_i32_u
+                self.ops.push(0x5a); // i64.ge_u
+                self.push_if(0x40);
+                self.ops.push(0x00); // unreachable
+                self.push_end();
+
+                // Load element at data_ptr + ((idx as i32) << 3)
+                emit_local_get(hdr_local, &mut self.ops);
+                self.ops.push(0x28); // data_ptr @ 0
+                emit_memarg(2, 0, &mut self.ops);
+                emit_local_get(idx_local, &mut self.ops);
+                self.ops.push(0xa7); // i32.wrap_i64
+                emit_i32_const(3, &mut self.ops);
+                self.ops.push(0x74); // i32.shl
+                self.ops.push(0x6a); // i32.add
+                emit_field_load(&elem_ty, 0, &mut self.ops);
+            }
+            ExprKind::Try(inner) => {
+                let inner_ty = self.infer_expr(inner, fn_ret_tys, tables);
+                let ok_ty = match inner_ty {
+                    WasmVal::Option(t) => *t,
+                    WasmVal::Result(t, _) => *t,
+                    other => {
+                        return Err(format!("`?` operator on non-Option/Result {:?}", other));
+                    }
+                };
+                let ptr_local = self.alloc_local(WasmVal::I32);
+                self.emit_expr(inner, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                emit_local_set(ptr_local, &mut self.ops);
+
+                // If tag == 0 (None or Err), early-return ptr_local directly
+                emit_local_get(ptr_local, &mut self.ops);
+                self.ops.push(0x28); // i32.load tag @ 0
+                emit_memarg(2, 0, &mut self.ops);
+                self.ops.push(0x45); // i32.eqz
+                self.push_if(0x40);
+                emit_local_get(ptr_local, &mut self.ops);
+                self.ops.push(0x0f); // return
+                self.push_end();
+
+                // Otherwise unwrap payload at offset 8
+                if ok_ty != WasmVal::Void {
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_field_load(&ok_ty, 8, &mut self.ops);
+                }
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let res_ty = self.infer_expr(e, fn_ret_tys, tables);
+                self.emit_expr(cond, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                self.push_if(res_ty.byte());
+                self.emit_expr(then_expr, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                self.push_else();
+                self.emit_expr(else_expr, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                self.push_end();
             }
             ExprKind::Unary { op: UnOp::Neg, expr } => {
                 let ety = self.infer_expr(expr, fn_ret_tys, tables);
@@ -3391,29 +6072,29 @@ impl FuncEmitter {
                 // Short-circuit logical `and` / `or` matching C11 `&&` / `||`
                 if matches!(op, BinOp::And) {
                     self.emit_expr(lhs, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0x04); // if (result i32)
-                    self.ops.push(0x7f);
+                    self.push_if(0x7f); // if (result i32)
                     self.emit_expr(rhs, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0x05); // else
+                    self.push_else();
                     emit_i32_const(0, &mut self.ops);
-                    self.ops.push(0x0b); // end
+                    self.push_end();
                     return Ok(());
                 }
                 if matches!(op, BinOp::Or) {
                     self.emit_expr(lhs, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0x04); // if (result i32)
-                    self.ops.push(0x7f);
+                    self.push_if(0x7f); // if (result i32)
                     emit_i32_const(1, &mut self.ops);
-                    self.ops.push(0x05); // else
+                    self.push_else();
                     self.emit_expr(rhs, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0x0b); // end
+                    self.push_end();
                     return Ok(());
                 }
 
                 let lhs_ty = self.infer_expr(lhs, fn_ret_tys, tables);
+                let rhs_ty = self.infer_expr(rhs, fn_ret_tys, tables);
+                let unified = lhs_ty.unify(&rhs_ty).unwrap_or(lhs_ty);
                 self.emit_expr(lhs, fn_indices, fn_ret_tys, tables, helpers, pool)?;
                 self.emit_expr(rhs, fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                if lhs_ty == WasmVal::Str && matches!(op, BinOp::Eq | BinOp::Ne) {
+                if unified == WasmVal::Str && matches!(op, BinOp::Eq | BinOp::Ne) {
                     let eq_idx = helpers.str_eq.ok_or("missing str_eq helper")?;
                     emit_call(eq_idx, &mut self.ops);
                     if matches!(op, BinOp::Ne) {
@@ -3421,7 +6102,7 @@ impl FuncEmitter {
                     }
                     return Ok(());
                 }
-                let opcode = match (op, lhs_ty) {
+                let opcode = match (op, &unified) {
                     // f64 arithmetic & comparisons
                     (BinOp::Add, WasmVal::F64) => 0xa0,
                     (BinOp::Sub, WasmVal::F64) => 0xa1,
@@ -3436,7 +6117,19 @@ impl FuncEmitter {
                     // i32 (bool / enum) equality
                     (BinOp::Eq, WasmVal::I32 | WasmVal::Enum(_)) => 0x46,
                     (BinOp::Ne, WasmVal::I32 | WasmVal::Enum(_)) => 0x47,
-                    // i64 arithmetic & comparisons
+                    // u64 unsigned arithmetic & comparisons
+                    (BinOp::Add, WasmVal::U64) => 0x7c,
+                    (BinOp::Sub, WasmVal::U64) => 0x7d,
+                    (BinOp::Mul, WasmVal::U64) => 0x7e,
+                    (BinOp::Div, WasmVal::U64) => 0x80, // i64.div_u
+                    (BinOp::Mod, WasmVal::U64) => 0x82, // i64.rem_u
+                    (BinOp::Eq, WasmVal::U64) => 0x51,
+                    (BinOp::Ne, WasmVal::U64) => 0x52,
+                    (BinOp::Lt, WasmVal::U64) => 0x54, // i64.lt_u
+                    (BinOp::Gt, WasmVal::U64) => 0x56, // i64.gt_u
+                    (BinOp::Le, WasmVal::U64) => 0x58, // i64.le_u
+                    (BinOp::Ge, WasmVal::U64) => 0x5a, // i64.ge_u
+                    // i64 signed arithmetic & comparisons
                     (BinOp::Add, WasmVal::I64) => 0x7c,
                     (BinOp::Sub, WasmVal::I64) => 0x7d,
                     (BinOp::Mul, WasmVal::I64) => 0x7e,
@@ -3451,17 +6144,29 @@ impl FuncEmitter {
                     _ => {
                         return Err(format!(
                             "unsupported binary op {:?} for WASM type {:?}",
-                            op, lhs_ty
+                            op, unified
                         ));
                     }
                 };
                 self.ops.push(opcode);
             }
             ExprKind::Call { callee, args } => match callee.as_str() {
-                "str_len" | "len" => {
+                "str_len" => {
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     emit_i64_const(32, &mut self.ops);
                     self.ops.push(0x88); // i64.shr_u -> high 32 bits = len as i64
+                }
+                "len" => {
+                    let arg_ty = self.infer_expr(&args[0], fn_ret_tys, tables);
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    if matches!(arg_ty, WasmVal::List(_)) {
+                        self.ops.push(0x28); // i32.load len @ 4
+                        emit_memarg(2, 4, &mut self.ops);
+                        self.ops.push(0xad); // i64.extend_i32_u
+                    } else {
+                        emit_i64_const(32, &mut self.ops);
+                        self.ops.push(0x88); // i64.shr_u
+                    }
                 }
                 "str_concat" => {
                     for a in args {
@@ -3498,6 +6203,205 @@ impl FuncEmitter {
                         helpers.str_slice.ok_or("missing str_slice helper")?,
                         &mut self.ops,
                     );
+                }
+                "str_trim" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(
+                        helpers.str_trim.ok_or("missing str_trim helper")?,
+                        &mut self.ops,
+                    );
+                }
+                "str_starts_with" => {
+                    for a in args {
+                        self.emit_expr(a, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    }
+                    emit_call(
+                        helpers
+                            .str_starts_with
+                            .ok_or("missing str_starts_with helper")?,
+                        &mut self.ops,
+                    );
+                }
+                "str_ends_with" => {
+                    for a in args {
+                        self.emit_expr(a, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    }
+                    emit_call(
+                        helpers
+                            .str_ends_with
+                            .ok_or("missing str_ends_with helper")?,
+                        &mut self.ops,
+                    );
+                }
+                "str_to_int" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(
+                        helpers.str_to_int.ok_or("missing str_to_int helper")?,
+                        &mut self.ops,
+                    );
+                }
+                "Some" | "Ok" => {
+                    let alloc_idx = helpers.alloc.ok_or("missing __vexil_alloc helper")?;
+                    let val_ty = self.infer_expr(&args[0], fn_ret_tys, tables);
+                    let ptr_local = self.alloc_local(WasmVal::I32);
+                    emit_i32_const(16, &mut self.ops);
+                    emit_call(alloc_idx, &mut self.ops);
+                    emit_local_set(ptr_local, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i32_const(1, &mut self.ops);
+                    self.ops.push(0x36); // tag=1 (Some / Ok)
+                    emit_memarg(2, 0, &mut self.ops);
+                    if val_ty != WasmVal::Void {
+                        emit_local_get(ptr_local, &mut self.ops);
+                        self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                        emit_field_store(&val_ty, 8, &mut self.ops);
+                    }
+                    emit_local_get(ptr_local, &mut self.ops);
+                }
+                "None" => {
+                    let alloc_idx = helpers.alloc.ok_or("missing __vexil_alloc helper")?;
+                    let ptr_local = self.alloc_local(WasmVal::I32);
+                    emit_i32_const(16, &mut self.ops);
+                    emit_call(alloc_idx, &mut self.ops);
+                    emit_local_set(ptr_local, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i32_const(0, &mut self.ops);
+                    self.ops.push(0x36); // tag=0 (None)
+                    emit_memarg(2, 0, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i64_const(0, &mut self.ops);
+                    self.ops.push(0x37); // zero val @ 8
+                    emit_memarg(3, 8, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                }
+                "Err" => {
+                    let alloc_idx = helpers.alloc.ok_or("missing __vexil_alloc helper")?;
+                    let err_ty = self.infer_expr(&args[0], fn_ret_tys, tables);
+                    let ptr_local = self.alloc_local(WasmVal::I32);
+                    emit_i32_const(16, &mut self.ops);
+                    emit_call(alloc_idx, &mut self.ops);
+                    emit_local_set(ptr_local, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i32_const(0, &mut self.ops);
+                    self.ops.push(0x36); // tag=0 (Err)
+                    emit_memarg(2, 0, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_field_store(&err_ty, 8, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                }
+                "is_some" | "is_ok" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0x28); // i32.load tag @ 0
+                    emit_memarg(2, 0, &mut self.ops);
+                }
+                "is_none" | "is_err" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0x28); // i32.load tag @ 0
+                    emit_memarg(2, 0, &mut self.ops);
+                    self.ops.push(0x45); // i32.eqz
+                }
+                "unwrap_or" => {
+                    let res_ty = self.infer_expr(e, fn_ret_tys, tables);
+                    let ptr_local = self.alloc_local(WasmVal::I32);
+                    let def_local = self.alloc_local(res_ty.clone());
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_local_set(ptr_local, &mut self.ops);
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_local_set(def_local, &mut self.ops);
+
+                    emit_local_get(ptr_local, &mut self.ops);
+                    self.ops.push(0x28); // tag @ 0
+                    emit_memarg(2, 0, &mut self.ops);
+                    self.push_if(res_ty.byte());
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_field_load(&res_ty, 8, &mut self.ops);
+                    self.push_else();
+                    emit_local_get(def_local, &mut self.ops);
+                    self.push_end();
+                }
+                "list_push" => {
+                    let push_slot_idx = helpers
+                        .list_push_slot
+                        .ok_or("missing list_push_slot helper")?;
+                    let val_ty = self.infer_expr(&args[1], fn_ret_tys, tables);
+                    let list_elem_ty = match self.infer_expr(&args[0], fn_ret_tys, tables) {
+                        WasmVal::List(el) => el.unify(&val_ty).unwrap_or(val_ty),
+                        _ => val_ty,
+                    };
+                    let hdr_local = self.alloc_local(WasmVal::I32);
+                    let val_local = self.alloc_local(list_elem_ty.clone());
+
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_local_set(hdr_local, &mut self.ops);
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_local_set(val_local, &mut self.ops);
+
+                    emit_local_get(hdr_local, &mut self.ops);
+                    emit_call(push_slot_idx, &mut self.ops); // leaves slot_ptr on stack
+                    emit_local_get(val_local, &mut self.ops);
+                    emit_field_store(&list_elem_ty, 0, &mut self.ops);
+
+                    emit_local_get(hdr_local, &mut self.ops);
+                }
+                "list_pop" => {
+                    let pop_idx = helpers.list_pop.ok_or("missing list_pop helper")?;
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(pop_idx, &mut self.ops);
+                }
+                "list_sum" => {
+                    let is_float = matches!(
+                        self.infer_expr(&args[0], fn_ret_tys, tables),
+                        WasmVal::List(ref el) if **el == WasmVal::F64
+                    );
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    if is_float {
+                        emit_call(
+                            helpers.list_sum_f64.ok_or("missing list_sum_f64 helper")?,
+                            &mut self.ops,
+                        );
+                    } else {
+                        emit_call(
+                            helpers.list_sum_i64.ok_or("missing list_sum_i64 helper")?,
+                            &mut self.ops,
+                        );
+                    }
+                }
+                "list_min" => {
+                    let is_float = matches!(
+                        self.infer_expr(&args[0], fn_ret_tys, tables),
+                        WasmVal::List(ref el) if **el == WasmVal::F64
+                    );
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    if is_float {
+                        emit_call(
+                            helpers.list_min_f64.ok_or("missing list_min_f64 helper")?,
+                            &mut self.ops,
+                        );
+                    } else {
+                        emit_call(
+                            helpers.list_min_i64.ok_or("missing list_min_i64 helper")?,
+                            &mut self.ops,
+                        );
+                    }
+                }
+                "list_max" => {
+                    let is_float = matches!(
+                        self.infer_expr(&args[0], fn_ret_tys, tables),
+                        WasmVal::List(ref el) if **el == WasmVal::F64
+                    );
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    if is_float {
+                        emit_call(
+                            helpers.list_max_f64.ok_or("missing list_max_f64 helper")?,
+                            &mut self.ops,
+                        );
+                    } else {
+                        emit_call(
+                            helpers.list_max_i64.ok_or("missing list_max_i64 helper")?,
+                            &mut self.ops,
+                        );
+                    }
                 }
                 "int_to_str" => {
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
@@ -3545,7 +6449,7 @@ impl FuncEmitter {
                     emit_i32_const(2, &mut self.ops);
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     match arg_ty {
-                        WasmVal::I64 => emit_call(
+                        WasmVal::I64 | WasmVal::U64 => emit_call(
                             helpers.int_to_str.ok_or("missing int_to_str helper")?,
                             &mut self.ops,
                         ),
@@ -3598,14 +6502,13 @@ impl FuncEmitter {
                 "assert" => {
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
                     self.ops.push(0x45); // i32.eqz
-                    self.ops.push(0x04);
-                    self.ops.push(0x40);
+                    self.push_if(0x40);
                     if let Some(af_idx) = helpers.assert_fail {
                         emit_call(af_idx, &mut self.ops);
                     } else {
                         self.ops.push(0x00); // unreachable (standalone zero-import trap)
                     }
-                    self.ops.push(0x0b);
+                    self.push_end();
                 }
                 "exit" => {
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
@@ -3626,12 +6529,6 @@ impl FuncEmitter {
                     emit_call(fidx, &mut self.ops);
                 }
             },
-            other => {
-                return Err(format!(
-                    "unsupported expr in direct WASM emitter: {:?}",
-                    other
-                ));
-            }
         }
         Ok(())
     }
@@ -4861,5 +7758,761 @@ mod tests {
             10, 6, 1, 4, 0, 0x02, 0x40, 0x0b, // missing outer end!
         ];
         assert!(validate_wasm_binary(&bad_block).is_err());
+    }
+
+    fn call_e(callee: &str, args: Vec<Expr>) -> Expr {
+        ex(ExprKind::Call {
+            callee: callee.into(),
+            args,
+        })
+    }
+
+    fn var_e(name: &str) -> Expr {
+        ex(ExprKind::Var(name.into()))
+    }
+
+    fn bin_e(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+        ex(ExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    }
+
+    #[test]
+    fn emit_wasm_v1_if_expr_all_types_and_else_if() {
+        let mut m = empty_mod(vec![
+            FnDecl {
+                name: "classify".into(),
+                params: vec![Param {
+                    name: "x".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Float,
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Str,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![Stmt::Return {
+                    value: Some(ex(ExprKind::IfExpr {
+                        cond: Box::new(bin_e(BinOp::Lt, var_e("x"), ex(ExprKind::Float(0.0)))),
+                        then_expr: Box::new(ex(ExprKind::Str("neg".into()))),
+                        else_expr: Box::new(ex(ExprKind::IfExpr {
+                            cond: Box::new(bin_e(BinOp::Eq, var_e("x"), ex(ExprKind::Float(0.0)))),
+                            then_expr: Box::new(ex(ExprKind::Str("zero".into()))),
+                            else_expr: Box::new(ex(ExprKind::Str("pos".into()))),
+                        })),
+                    })),
+                    span: sp(),
+                }],
+                span: sp(),
+            },
+            FnDecl {
+                name: "opt_if".into(),
+                params: vec![Param {
+                    name: "flag".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Bool,
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Named("Option".into(), vec![TypeExpr::Int]),
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![Stmt::Return {
+                    value: Some(ex(ExprKind::IfExpr {
+                        cond: Box::new(var_e("flag")),
+                        then_expr: Box::new(call_e("Some", vec![ex(ExprKind::Int(99))])),
+                        else_expr: Box::new(var_e("None")),
+                    })),
+                    span: sp(),
+                }],
+                span: sp(),
+            },
+            FnDecl {
+                name: "res_if".into(),
+                params: vec![Param {
+                    name: "ok".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Bool,
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Named("Result".into(), vec![TypeExpr::Float, TypeExpr::Str]),
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![Stmt::Return {
+                    value: Some(ex(ExprKind::IfExpr {
+                        cond: Box::new(var_e("ok")),
+                        then_expr: Box::new(call_e("Ok", vec![ex(ExprKind::Float(3.5))])),
+                        else_expr: Box::new(call_e("Err", vec![ex(ExprKind::Str("bad".into()))])),
+                    })),
+                    span: sp(),
+                }],
+                span: sp(),
+            },
+        ]);
+        m.structs.push(StructDecl {
+            name: "Pair".into(),
+            fields: vec![
+                FieldDecl { name: "a".into(), ty: TypeExpr::Int, span: sp() },
+                FieldDecl { name: "b".into(), ty: TypeExpr::Float, span: sp() },
+            ],
+            span: sp(),
+        });
+        m.functions.push(FnDecl {
+            name: "struct_if".into(),
+            params: vec![Param {
+                name: "flag".into(),
+                ownership: Ownership::Let,
+                ty: TypeExpr::Bool,
+                span: sp(),
+            }],
+            effects: vec![],
+            ret_ty: TypeExpr::Named("Pair".into(), vec![]),
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![Stmt::Return {
+                value: Some(ex(ExprKind::IfExpr {
+                    cond: Box::new(var_e("flag")),
+                    then_expr: Box::new(ex(ExprKind::StructInit {
+                        ty_name: "Pair".into(),
+                        fields: vec![("a".into(), ex(ExprKind::Int(1))), ("b".into(), ex(ExprKind::Float(1.5)))],
+                    })),
+                    else_expr: Box::new(ex(ExprKind::StructInit {
+                        ty_name: "Pair".into(),
+                        fields: vec![("a".into(), ex(ExprKind::Int(2))), ("b".into(), ex(ExprKind::Float(2.5)))],
+                    })),
+                })),
+                span: sp(),
+            }],
+            span: sp(),
+        });
+
+        let wasm = emit_wasm(&m).expect("v1 IfExpr standalone emission should succeed");
+        validate_wasm_binary(&wasm).expect("v1 IfExpr binary must validate");
+        assert!(!wasm.windows(b"wasi_snapshot_preview1".len()).any(|w| w == b"wasi_snapshot_preview1"));
+        assert!(wasm.windows(b"classify".len()).any(|w| w == b"classify"));
+        assert!(wasm.windows(b"opt_if".len()).any(|w| w == b"opt_if"));
+        assert!(wasm.windows(b"res_if".len()).any(|w| w == b"res_if"));
+        assert!(wasm.windows(b"struct_if".len()).any(|w| w == b"struct_if"));
+    }
+
+    #[test]
+    fn emit_wasm_v1_break_continue_nested_loops_and_outside_rejected() {
+        let m = empty_mod(vec![
+            FnDecl {
+                name: "loop_mix".into(),
+                params: vec![Param {
+                    name: "n".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Int,
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "acc".into(),
+                        ownership: Ownership::Mut,
+                        ty: Some(TypeExpr::Int),
+                        value: ex(ExprKind::Int(0)),
+                        span: sp(),
+                    },
+                    // ForRange with continue & break
+                    Stmt::ForRange {
+                        var: "i".into(),
+                        start: ex(ExprKind::Int(0)),
+                        end: var_e("n"),
+                        body: vec![
+                            Stmt::If {
+                                cond: bin_e(BinOp::Eq, var_e("i"), ex(ExprKind::Int(2))),
+                                then_body: vec![Stmt::Continue { span: sp() }],
+                                else_body: vec![],
+                                span: sp(),
+                            },
+                            Stmt::If {
+                                cond: bin_e(BinOp::Eq, var_e("i"), ex(ExprKind::Int(6))),
+                                then_body: vec![Stmt::Break { span: sp() }],
+                                else_body: vec![],
+                                span: sp(),
+                            },
+                            Stmt::Assign {
+                                name: "acc".into(),
+                                value: bin_e(BinOp::Add, var_e("acc"), var_e("i")),
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    },
+                    // Nested while with continue & break
+                    Stmt::Let {
+                        name: "k".into(),
+                        ownership: Ownership::Mut,
+                        ty: Some(TypeExpr::Int),
+                        value: ex(ExprKind::Int(0)),
+                        span: sp(),
+                    },
+                    Stmt::While {
+                        cond: bin_e(BinOp::Lt, var_e("k"), ex(ExprKind::Int(10))),
+                        body: vec![
+                            Stmt::Assign {
+                                name: "k".into(),
+                                value: bin_e(BinOp::Add, var_e("k"), ex(ExprKind::Int(1))),
+                                span: sp(),
+                            },
+                            Stmt::If {
+                                cond: bin_e(BinOp::Eq, bin_e(BinOp::Mod, var_e("k"), ex(ExprKind::Int(2))), ex(ExprKind::Int(0))),
+                                then_body: vec![Stmt::Continue { span: sp() }],
+                                else_body: vec![],
+                                span: sp(),
+                            },
+                            Stmt::If {
+                                cond: bin_e(BinOp::Gt, var_e("k"), ex(ExprKind::Int(5))),
+                                then_body: vec![Stmt::Break { span: sp() }],
+                                else_body: vec![],
+                                span: sp(),
+                            },
+                            Stmt::Assign {
+                                name: "acc".into(),
+                                value: bin_e(BinOp::Add, var_e("acc"), var_e("k")),
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    },
+                    Stmt::Return { value: Some(var_e("acc")), span: sp() },
+                ],
+                span: sp(),
+            },
+            // Illegal break outside loop must be filtered out by select_functions
+            FnDecl {
+                name: "bad_break".into(),
+                params: vec![],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Break { span: sp() },
+                    Stmt::Return { value: Some(ex(ExprKind::Int(0))), span: sp() },
+                ],
+                span: sp(),
+            },
+        ]);
+
+        let wasm = emit_wasm(&m).expect("loop_mix should emit cleanly");
+        validate_wasm_binary(&wasm).expect("loop_mix binary must validate");
+        assert!(wasm.windows(b"loop_mix".len()).any(|w| w == b"loop_mix"));
+        assert!(!wasm.windows(b"bad_break".len()).any(|w| w == b"bad_break"));
+    }
+
+    #[test]
+    fn emit_wasm_v1_lists_int_float_bool_str_struct_and_for_in() {
+        let mut m = empty_mod(vec![]);
+        m.structs.push(StructDecl {
+            name: "Item".into(),
+            fields: vec![
+                FieldDecl { name: "name".into(), ty: TypeExpr::Str, span: sp() },
+                FieldDecl { name: "weight".into(), ty: TypeExpr::Float, span: sp() },
+            ],
+            span: sp(),
+        });
+        m.functions.push(FnDecl {
+            name: "list_all_types".into(),
+            params: vec![],
+            effects: vec![],
+            ret_ty: TypeExpr::Float,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![
+                // List[int] with push, pop, sum, min, max, index
+                Stmt::Let {
+                    name: "ints".into(),
+                    ownership: Ownership::Mut,
+                    ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Int])),
+                    value: ex(ExprKind::ListLit(vec![])),
+                    span: sp(),
+                },
+                Stmt::Assign {
+                    name: "ints".into(),
+                    value: call_e("list_push", vec![var_e("ints"), ex(ExprKind::Int(10))]),
+                    span: sp(),
+                },
+                Stmt::Assign {
+                    name: "ints".into(),
+                    value: call_e("list_push", vec![var_e("ints"), ex(ExprKind::Int(20))]),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "isum".into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: call_e("list_sum", vec![var_e("ints")]),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "imin".into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: call_e("unwrap_or", vec![call_e("list_min", vec![var_e("ints")]), ex(ExprKind::Int(0))]),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "imax".into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: call_e("unwrap_or", vec![call_e("list_max", vec![var_e("ints")]), ex(ExprKind::Int(0))]),
+                    span: sp(),
+                },
+                // List[float] with sum, min, max, pop
+                Stmt::Let {
+                    name: "flts".into(),
+                    ownership: Ownership::Mut,
+                    ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Float])),
+                    value: ex(ExprKind::ListLit(vec![ex(ExprKind::Float(1.5)), ex(ExprKind::Float(4.5))])),
+                    span: sp(),
+                },
+                Stmt::Assign {
+                    name: "flts".into(),
+                    value: call_e("list_push", vec![var_e("flts"), ex(ExprKind::Float(2.0))]),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "fsum".into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: call_e("list_sum", vec![var_e("flts")]),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "fmin".into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: call_e("unwrap_or", vec![call_e("list_min", vec![var_e("flts")]), ex(ExprKind::Float(0.0))]),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "fmax".into(),
+                    ownership: Ownership::Let,
+                    ty: None,
+                    value: call_e("unwrap_or", vec![call_e("list_max", vec![var_e("flts")]), ex(ExprKind::Float(0.0))]),
+                    span: sp(),
+                },
+                // List[bool] & List[str]
+                Stmt::Let {
+                    name: "flags".into(),
+                    ownership: Ownership::Let,
+                    ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Bool])),
+                    value: ex(ExprKind::ListLit(vec![ex(ExprKind::Bool(true)), ex(ExprKind::Bool(false))])),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "words".into(),
+                    ownership: Ownership::Let,
+                    ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Str])),
+                    value: ex(ExprKind::ListLit(vec![ex(ExprKind::Str("hi".into()))])),
+                    span: sp(),
+                },
+                // List[Struct] + ForIn with continue/break
+                Stmt::Let {
+                    name: "items".into(),
+                    ownership: Ownership::Let,
+                    ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Named("Item".into(), vec![])])),
+                    value: ex(ExprKind::ListLit(vec![
+                        ex(ExprKind::StructInit {
+                            ty_name: "Item".into(),
+                            fields: vec![
+                                ("name".into(), ex(ExprKind::Str("a".into()))),
+                                ("weight".into(), ex(ExprKind::Float(3.0))),
+                            ],
+                        }),
+                    ])),
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "wsum".into(),
+                    ownership: Ownership::Mut,
+                    ty: Some(TypeExpr::Float),
+                    value: ex(ExprKind::Float(0.0)),
+                    span: sp(),
+                },
+                Stmt::ForIn {
+                    var: "it".into(),
+                    iter: var_e("items"),
+                    body: vec![Stmt::Assign {
+                        name: "wsum".into(),
+                        value: bin_e(
+                            BinOp::Add,
+                            var_e("wsum"),
+                            ex(ExprKind::Field { target: Box::new(var_e("it")), field: "weight".into() }),
+                        ),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                Stmt::Return {
+                    value: Some(bin_e(
+                        BinOp::Add,
+                        bin_e(BinOp::Add, var_e("fsum"), bin_e(BinOp::Add, var_e("fmin"), var_e("fmax"))),
+                        bin_e(
+                            BinOp::Add,
+                            var_e("wsum"),
+                            call_e(
+                                "int_to_float",
+                                vec![bin_e(
+                                    BinOp::Add,
+                                    bin_e(BinOp::Add, var_e("isum"), bin_e(BinOp::Add, var_e("imin"), var_e("imax"))),
+                                    bin_e(
+                                        BinOp::Add,
+                                        call_e("len", vec![var_e("flags")]),
+                                        call_e("len", vec![var_e("words")]),
+                                    ),
+                                )],
+                            ),
+                        ),
+                    )),
+                    span: sp(),
+                },
+            ],
+            span: sp(),
+        });
+
+        let wasm = emit_wasm(&m).expect("list_all_types should emit cleanly");
+        validate_wasm_binary(&wasm).expect("list_all_types binary must validate");
+    }
+
+    #[test]
+    fn emit_wasm_v1_option_result_match_and_try() {
+        let m = empty_mod(vec![
+            FnDecl {
+                name: "opt_try".into(),
+                params: vec![Param {
+                    name: "o".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Named("Option".into(), vec![TypeExpr::Int]),
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Named("Option".into(), vec![TypeExpr::Int]),
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "v".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Int),
+                        value: ex(ExprKind::Try(Box::new(var_e("o")))),
+                        span: sp(),
+                    },
+                    Stmt::Return {
+                        value: Some(call_e("Some", vec![bin_e(BinOp::Mul, var_e("v"), ex(ExprKind::Int(2)))])),
+                        span: sp(),
+                    },
+                ],
+                span: sp(),
+            },
+            FnDecl {
+                name: "res_match".into(),
+                params: vec![Param {
+                    name: "r".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]),
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Match {
+                        scrutinee: var_e("r"),
+                        arms: vec![
+                            MatchArm {
+                                pattern: MatchPattern::ResultOk("x".into()),
+                                body: vec![Stmt::Return { value: Some(var_e("x")), span: sp() }],
+                                span: sp(),
+                            },
+                            MatchArm {
+                                pattern: MatchPattern::ResultErr("e".into()),
+                                body: vec![Stmt::Return {
+                                    value: Some(call_e("str_len", vec![var_e("e")])),
+                                    span: sp(),
+                                }],
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    },
+                    Stmt::Return { value: Some(ex(ExprKind::Int(0))), span: sp() },
+                ],
+                span: sp(),
+            },
+            FnDecl {
+                name: "opt_match".into(),
+                params: vec![Param {
+                    name: "o".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Named("Option".into(), vec![TypeExpr::Int]),
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Match {
+                        scrutinee: var_e("o"),
+                        arms: vec![
+                            MatchArm {
+                                pattern: MatchPattern::OptionSome("v".into()),
+                                body: vec![Stmt::Return { value: Some(var_e("v")), span: sp() }],
+                                span: sp(),
+                            },
+                            MatchArm {
+                                pattern: MatchPattern::OptionNone,
+                                body: vec![Stmt::Return { value: Some(ex(ExprKind::Int(-1))), span: sp() }],
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    },
+                    Stmt::Return { value: Some(ex(ExprKind::Int(0))), span: sp() },
+                ],
+                span: sp(),
+            },
+        ]);
+
+        let wasm = emit_wasm(&m).expect("option/result/try should emit cleanly");
+        validate_wasm_binary(&wasm).expect("option/result/try binary must validate");
+    }
+
+    #[test]
+    fn emit_wasm_v1_string_builtins_and_str_to_int() {
+        let m = empty_mod(vec![FnDecl {
+            name: "str_ops".into(),
+            params: vec![Param {
+                name: "s".into(),
+                ownership: Ownership::Let,
+                ty: TypeExpr::Str,
+                span: sp(),
+            }],
+            effects: vec![],
+            ret_ty: TypeExpr::Int,
+            pre_conds: vec![],
+            post_conds: vec![],
+            body: vec![
+                Stmt::Let {
+                    name: "t".into(),
+                    ownership: Ownership::Let,
+                    ty: Some(TypeExpr::Str),
+                    value: call_e("str_trim", vec![var_e("s")]),
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: bin_e(
+                        BinOp::And,
+                        call_e("str_starts_with", vec![var_e("t"), ex(ExprKind::Str("num:".into()))]),
+                        call_e("str_ends_with", vec![var_e("t"), ex(ExprKind::Str("!".into()))]),
+                    ),
+                    then_body: vec![
+                        Stmt::Let {
+                            name: "num".into(),
+                            ownership: Ownership::Let,
+                            ty: Some(TypeExpr::Str),
+                            value: call_e(
+                                "str_slice",
+                                vec![
+                                    var_e("t"),
+                                    ex(ExprKind::Int(4)),
+                                    bin_e(BinOp::Sub, call_e("str_len", vec![var_e("t")]), ex(ExprKind::Int(1))),
+                                ],
+                            ),
+                            span: sp(),
+                        },
+                        Stmt::Return {
+                            value: Some(call_e("unwrap_or", vec![call_e("str_to_int", vec![var_e("num")]), ex(ExprKind::Int(-1))])),
+                            span: sp(),
+                        },
+                    ],
+                    else_body: vec![],
+                    span: sp(),
+                },
+                Stmt::Return { value: Some(ex(ExprKind::Int(-2))), span: sp() },
+            ],
+            span: sp(),
+        }]);
+
+        let wasm = emit_wasm(&m).expect("str_ops should emit cleanly");
+        validate_wasm_binary(&wasm).expect("str_ops binary must validate");
+    }
+
+    #[test]
+    fn emit_wasm_v1_node_runtime_float_lists_try_strings_and_oob_trap() {
+        let m = empty_mod(vec![
+            // Polymorphic List[float] sum/min/max (empty + populated)
+            FnDecl {
+                name: "flt_stats".into(),
+                params: vec![Param {
+                    name: "empty".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Bool,
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Float,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "xs".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Float])),
+                        value: ex(ExprKind::IfExpr {
+                            cond: Box::new(var_e("empty")),
+                            then_expr: Box::new(ex(ExprKind::ListLit(vec![]))),
+                            else_expr: Box::new(ex(ExprKind::ListLit(vec![
+                                ex(ExprKind::Float(3.5)),
+                                ex(ExprKind::Float(-1.25)),
+                                ex(ExprKind::Float(7.75)),
+                            ]))),
+                        }),
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "s".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Float),
+                        value: call_e("list_sum", vec![var_e("xs")]),
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "lo".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Float),
+                        value: call_e("unwrap_or", vec![call_e("list_min", vec![var_e("xs")]), ex(ExprKind::Float(-99.0))]),
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "hi".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Float),
+                        value: call_e("unwrap_or", vec![call_e("list_max", vec![var_e("xs")]), ex(ExprKind::Float(99.0))]),
+                        span: sp(),
+                    },
+                    Stmt::Return {
+                        value: Some(bin_e(BinOp::Add, var_e("s"), bin_e(BinOp::Add, var_e("lo"), var_e("hi")))),
+                        span: sp(),
+                    },
+                ],
+                span: sp(),
+            },
+            // Bounds-checked index
+            FnDecl {
+                name: "get_at".into(),
+                params: vec![Param {
+                    name: "i".into(),
+                    ownership: Ownership::Let,
+                    ty: TypeExpr::Int,
+                    span: sp(),
+                }],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "xs".into(),
+                        ownership: Ownership::Let,
+                        ty: Some(TypeExpr::Named("List".into(), vec![TypeExpr::Int])),
+                        value: ex(ExprKind::ListLit(vec![ex(ExprKind::Int(11)), ex(ExprKind::Int(22))])),
+                        span: sp(),
+                    },
+                    Stmt::Return {
+                        value: Some(ex(ExprKind::Index {
+                            target: Box::new(var_e("xs")),
+                            index: Box::new(var_e("i")),
+                        })),
+                        span: sp(),
+                    },
+                ],
+                span: sp(),
+            },
+            // str_to_int boundary test (unwrap_or)
+            FnDecl {
+                name: "parse_or".into(),
+                params: vec![
+                    Param { name: "s".into(), ownership: Ownership::Let, ty: TypeExpr::Str, span: sp() },
+                    Param { name: "def".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp() },
+                ],
+                effects: vec![],
+                ret_ty: TypeExpr::Int,
+                pre_conds: vec![],
+                post_conds: vec![],
+                body: vec![Stmt::Return {
+                    value: Some(call_e("unwrap_or", vec![call_e("str_to_int", vec![var_e("s")]), var_e("def")])),
+                    span: sp(),
+                }],
+                span: sp(),
+            },
+        ]);
+
+        let wasm = emit_wasm(&m).expect("node runtime test module must emit");
+        validate_wasm_binary(&wasm).expect("node runtime test module must validate");
+
+        // Execute directly in Node.js when available
+        let tmp_wasm = std::env::temp_dir().join("vexil_v1_wasm_unit_runtime.wasm");
+        std::fs::write(&tmp_wasm, &wasm).expect("write temp wasm");
+        let js = r#"
+const fs = require('fs');
+const assert = require('assert');
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  assert.strictEqual(WebAssembly.validate(bytes), true);
+  const mod = new WebAssembly.Module(bytes);
+  assert.strictEqual(WebAssembly.Module.imports(mod).length, 0);
+  const { exports: ex } = await WebAssembly.instantiate(mod);
+  const enc = new TextEncoder();
+  const writeStr = (s) => {
+    const b = enc.encode(s);
+    const p = ex.__vexil_alloc(b.length);
+    new Uint8Array(ex.memory.buffer, p, b.length).set(b);
+    return (BigInt(b.length) << 32n) | BigInt(p >>> 0);
+  };
+  // List[float] sum=10.0, min=-1.25, max=7.75 -> 16.5; empty -> 0 + (-99) + 99 = 0.0
+  assert.strictEqual(ex.flt_stats(0), 16.5);
+  assert.strictEqual(ex.flt_stats(1), 0.0);
+  // Bounds-checked indexing
+  assert.strictEqual(ex.get_at(0n), 11n);
+  assert.strictEqual(ex.get_at(1n), 22n);
+  assert.throws(() => ex.get_at(-1n), WebAssembly.RuntimeError);
+  assert.throws(() => ex.get_at(2n), WebAssembly.RuntimeError);
+  // str_to_int edge cases including i64::MIN / i64::MAX / overflow
+  assert.strictEqual(ex.parse_or(writeStr('  -9223372036854775808 '), 0n), -9223372036854775808n);
+  assert.strictEqual(ex.parse_or(writeStr('9223372036854775807'), 0n), 9223372036854775807n);
+  assert.strictEqual(ex.parse_or(writeStr('9223372036854775808'), -7n), -7n);
+  assert.strictEqual(ex.parse_or(writeStr('-9223372036854775809'), -7n), -7n);
+  assert.strictEqual(ex.parse_or(writeStr('   '), -7n), -7n);
+  assert.strictEqual(ex.parse_or(writeStr('12xyz'), -7n), -7n);
+  assert.strictEqual(ex.parse_or(writeStr('+42'), -7n), 42n);
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+        if let Ok(out) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(js)
+            .arg(&tmp_wasm)
+            .output()
+        {
+            let _ = std::fs::remove_file(&tmp_wasm);
+            assert!(
+                out.status.success(),
+                "Node.js runtime check failed: stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
