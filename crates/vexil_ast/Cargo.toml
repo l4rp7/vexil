@@ -2,7 +2,15 @@
 name = "vexil_ast"
 version = "1.0.0"
 edition = "2021"
+authors = ["Shlok Bendkule"]
 description = "Typed AST and Split-Hash Content-Addressed Hashing for Vexil (.vxl)"
+license = "MIT"
+repository = "https://github.com/l4rp7/vexil"
+homepage = "https://l4rp7.github.io/vexil/"
+documentation = "https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md"
+readme = "../../README.md"
+keywords = ["vexil", "ast", "compiler", "content-addressed", "hashing"]
+categories = ["compilers", "data-structures"]
 
 [dependencies]
-vexil_lexer = { path = "../vexil_lexer" }
+vexil_lexer = { version = "1.0.0", path = "../vexil_lexer" }

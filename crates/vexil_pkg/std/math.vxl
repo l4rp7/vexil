@@ -1,0 +1,119 @@
+// Vexil Standard Library: Integer Mathematics (std/math.vxl)
+
+fn abs_int(x: int) -> int post(result >= 0) {
+	if x < 0 {
+		return 0 - x;
+	}
+	return x;
+}
+
+fn min_int(a: int, b: int) -> int post(result <= a and result <= b) {
+	if a < b {
+		return a;
+	}
+	return b;
+}
+
+fn max_int(a: int, b: int) -> int post(result >= a and result >= b) {
+	if a > b {
+		return a;
+	}
+	return b;
+}
+
+fn clamp_int(x: int, lo: int, hi: int) -> int pre(lo <= hi) post(result >= lo and result <= hi) {
+	if x < lo {
+		return lo;
+	}
+	if x > hi {
+		return hi;
+	}
+	return x;
+}
+
+fn sign_int(x: int) -> int post(result >= -1 and result <= 1) {
+	if x < 0 {
+		return -1;
+	}
+	if x > 0 {
+		return 1;
+	}
+	return 0;
+}
+
+fn gcd(a: int, b: int) -> int post(result >= 0) {
+	mut x = abs_int(a);
+	mut y = abs_int(b);
+	while y != 0 {
+		let r = x % y;
+		x = y;
+		y = r;
+	}
+	return x;
+}
+
+fn lcm(a: int, b: int) -> int post(result >= 0) {
+	if a == 0 or b == 0 {
+		return 0;
+	}
+	let g = gcd(a, b);
+	return abs_int((a / g) * b);
+}
+
+fn pow_int(base: int, exp: int) -> int pre(exp >= 0) {
+	if exp <= 0 {
+		return 1;
+	}
+	mut acc = 1;
+	mut b = base;
+	mut e = exp;
+	while e > 0 {
+		if e % 2 == 1 {
+			acc = acc * b;
+		}
+		e = e / 2;
+		if e > 0 {
+			b = b * b;
+		}
+	}
+	return acc;
+}
+
+fn is_prime(n: int) -> bool {
+	if n < 2 {
+		return false;
+	}
+	if n == 2 {
+		return true;
+	}
+	if n % 2 == 0 {
+		return false;
+	}
+	mut d = 3;
+	while d <= n / d {
+		if n % d == 0 {
+			return false;
+		}
+		d = d + 2;
+	}
+	return true;
+}
+
+fn fib_iter(n: int) -> int pre(n >= 0) post(result >= 0) {
+	if n <= 0 {
+		return 0;
+	}
+	if n == 1 {
+		return 1;
+	}
+	mut a = 0;
+	mut b = 1;
+	mut i = 2;
+	while i <= n {
+		let next = a + b;
+		a = b;
+		b = next;
+		i = i + 1;
+	}
+	return b;
+}

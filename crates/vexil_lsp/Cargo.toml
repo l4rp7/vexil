@@ -2,7 +2,15 @@
 name = "vexil_lsp"
 version = "1.0.0"
 edition = "2021"
+authors = ["Shlok Bendkule"]
 description = "vexild — Vexil's AI-First Language Server Protocol (LSP 3.17) daemon"
+license = "MIT"
+repository = "https://github.com/l4rp7/vexil"
+homepage = "https://l4rp7.github.io/vexil/"
+documentation = "https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md"
+readme = "../../README.md"
+keywords = ["vexil", "lsp", "language-server", "ide", "compiler"]
+categories = ["compilers", "development-tools"]
 
 [lib]
 name = "vexil_lsp"
@@ -13,7 +21,7 @@ name = "vexild"
 path = "src/main.rs"
 
 [dependencies]
-vexil_lexer = { path = "../vexil_lexer" }
-vexil_ast = { path = "../vexil_ast" }
-vexil_parser = { path = "../vexil_parser" }
-vexil_typeck = { path = "../vexil_typeck" }
+vexil_lexer = { version = "1.0.0", path = "../vexil_lexer" }
+vexil_ast = { version = "1.0.0", path = "../vexil_ast" }
+vexil_parser = { version = "1.0.0", path = "../vexil_parser" }
+vexil_typeck = { version = "1.0.0", path = "../vexil_typeck" }

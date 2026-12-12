@@ -2,9 +2,17 @@
 name = "vexil_typeck"
 version = "1.0.0"
 edition = "2021"
+authors = ["Shlok Bendkule"]
 description = "Type checker, Zero-'a Ownership & Algebraic Effect Checker, Causal Error Graph, and Speculative Patch Engine"
+license = "MIT"
+repository = "https://github.com/l4rp7/vexil"
+homepage = "https://l4rp7.github.io/vexil/"
+documentation = "https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md"
+readme = "../../README.md"
+keywords = ["vexil", "typechecker", "effects", "ownership", "compiler"]
+categories = ["compilers", "development-tools"]
 
 [dependencies]
-vexil_lexer = { path = "../vexil_lexer" }
-vexil_ast = { path = "../vexil_ast" }
-vexil_parser = { path = "../vexil_parser" }
+vexil_lexer = { version = "1.0.0", path = "../vexil_lexer" }
+vexil_ast = { version = "1.0.0", path = "../vexil_ast" }
+vexil_parser = { version = "1.0.0", path = "../vexil_parser" }

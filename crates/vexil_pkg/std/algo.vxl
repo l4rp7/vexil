@@ -1,0 +1,97 @@
+// Vexil Standard Library: List Algorithms (std/algo.vxl)
+
+fn is_sorted(xs: List[int]) -> bool {
+	let n = len(xs);
+	if n <= 1 {
+		return true;
+	}
+	for i in 1..n {
+		if xs[i - 1] > xs[i] {
+			return false;
+		}
+	}
+	return true;
+}
+
+fn binary_search(xs: List[int], target: int) -> int post(result >= -1) {
+	let n = len(xs);
+	if n == 0 {
+		return -1;
+	}
+	mut lo = 0;
+	mut hi = n - 1;
+	while lo <= hi {
+		let mid = lo + (hi - lo) / 2;
+		let v = xs[mid];
+		if v == target {
+			return mid;
+		}
+		if v < target {
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return -1;
+}
+
+fn lower_bound(xs: List[int], target: int) -> int post(result >= 0) {
+	mut lo = 0;
+	mut hi = len(xs);
+	while lo < hi {
+		let mid = lo + (hi - lo) / 2;
+		if xs[mid] < target {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
+fn sort_int(xs: List[int]) -> List[int] {
+	let n = len(xs);
+	if n <= 1 {
+		return xs;
+	}
+	mut out: List[int] = [];
+	for i in 0..n {
+		let v = xs[i];
+		mut inserted = false;
+		mut next: List[int] = [];
+		for j in 0..len(out) {
+			if !inserted and v < out[j] {
+				next = list_push(next, v);
+				inserted = true;
+			}
+			next = list_push(next, out[j]);
+		}
+		if !inserted {
+			next = list_push(next, v);
+		}
+		out = next;
+	}
+	return out;
+}
+
+fn dot_product(a: List[int], b: List[int]) -> int {
+	mut n = len(a);
+	if len(b) < n {
+		n = len(b);
+	}
+	mut total = 0;
+	for i in 0..n {
+		total = total + a[i] * b[i];
+	}
+	return total;
+}
+
+fn count_positive(xs: List[int]) -> int post(result >= 0) {
+	mut count = 0;
+	for i in 0..len(xs) {
+		if xs[i] > 0 {
+			count = count + 1;
+		}
+	}
+	return count;
+}

@@ -2,7 +2,15 @@
 name = "vexil_verify"
 version = "1.0.0"
 edition = "2021"
+authors = ["Shlok Bendkule"]
 description = "Tier-1 Static Interval Prover & Tier-3 Shrinking Property Fuzzer for Vexil contracts"
+license = "MIT"
+repository = "https://github.com/l4rp7/vexil"
+homepage = "https://l4rp7.github.io/vexil/"
+documentation = "https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md"
+readme = "../../README.md"
+keywords = ["vexil", "verification", "contracts", "fuzzer", "compiler"]
+categories = ["compilers", "development-tools::testing"]
 
 [dependencies]
-vexil_ast = { path = "../vexil_ast" }
+vexil_ast = { version = "1.0.0", path = "../vexil_ast" }

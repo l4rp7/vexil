@@ -2,4 +2,12 @@
 name = "vexil_lexer"
 version = "1.0.0"
 edition = "2021"
+authors = ["Shlok Bendkule"]
 description = "Certified 1-token BPE lexicon scanner for Vexil (.vxl)"
+license = "MIT"
+repository = "https://github.com/l4rp7/vexil"
+homepage = "https://l4rp7.github.io/vexil/"
+documentation = "https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md"
+readme = "../../README.md"
+keywords = ["vexil", "lexer", "tokenizer", "compiler", "bpe"]
+categories = ["compilers", "parsing"]

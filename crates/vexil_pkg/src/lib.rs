@@ -296,13 +296,13 @@ pub fn bundle_file(entry_path: &Path) -> Result<BundleResult, PkgError> {
 
 fn builtin_std_by_name(name: &str) -> Option<&'static str> {
     match name {
-        "math" => Some(include_str!("../../../std/math.vxl")),
-        "algo" => Some(include_str!("../../../std/algo.vxl")),
-        "result" => Some(include_str!("../../../std/result.vxl")),
-        "str" => Some(include_str!("../../../std/str.vxl")),
-        "collections" => Some(include_str!("../../../std/collections.vxl")),
-        "json" => Some(include_str!("../../../std/json.vxl")),
-        "http" => Some(include_str!("../../../std/http.vxl")),
+        "math" => Some(include_str!("../std/math.vxl")),
+        "algo" => Some(include_str!("../std/algo.vxl")),
+        "result" => Some(include_str!("../std/result.vxl")),
+        "str" => Some(include_str!("../std/str.vxl")),
+        "collections" => Some(include_str!("../std/collections.vxl")),
+        "json" => Some(include_str!("../std/json.vxl")),
+        "http" => Some(include_str!("../std/http.vxl")),
         _ => None,
     }
 }

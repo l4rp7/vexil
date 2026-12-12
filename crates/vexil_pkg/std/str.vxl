@@ -1,0 +1,78 @@
+// Vexil Standard Library: String Helpers (std/str.vxl)
+
+fn is_empty_str(s: str) -> bool {
+	return str_len(s) == 0;
+}
+
+fn starts_with(s: str, prefix: str) -> bool {
+	let n = str_len(s);
+	let p = str_len(prefix);
+	if p > n {
+		return false;
+	}
+	return str_eq(str_slice(s, 0, p), prefix);
+}
+
+fn ends_with(s: str, suffix: str) -> bool {
+	let n = str_len(s);
+	let k = str_len(suffix);
+	if k > n {
+		return false;
+	}
+	return str_eq(str_slice(s, n - k, n), suffix);
+}
+
+fn repeat_str(s: str, count: int) -> str pre(count >= 0) {
+	if count <= 0 {
+		return "";
+	}
+	mut out = "";
+	for i in 0..count {
+		out = str_concat(out, s);
+	}
+	return out;
+}
+
+fn join_two(a: str, sep: str, b: str) -> str {
+	return str_concat(str_concat(a, sep), b);
+}
+
+fn join_three(a: str, b: str, c: str, sep: str) -> str {
+	return join_two(join_two(a, sep, b), sep, c);
+}
+
+fn format_kv(key: str, val: str) -> str {
+	return join_two(key, "=", val);
+}
+
+fn str_index_of(haystack: str, needle: str) -> int post(result >= -1) {
+	let n = str_len(haystack);
+	let m = str_len(needle);
+	if m == 0 {
+		return 0;
+	}
+	if m > n {
+		return -1;
+	}
+	mut i = 0;
+	while i <= n - m {
+		if str_eq(str_slice(haystack, i, i + m), needle) {
+			return i;
+		}
+		i = i + 1;
+	}
+	return -1;
+}
+
+fn trim_spaces(s: str) -> str {
+	let n = str_len(s);
+	mut lo = 0;
+	while lo < n and str_eq(str_slice(s, lo, lo + 1), " ") {
+		lo = lo + 1;
+	}
+	mut hi = n;
+	while hi > lo and str_eq(str_slice(s, hi - 1, hi), " ") {
+		hi = hi - 1;
+	}
+	return str_slice(s, lo, hi);
+}

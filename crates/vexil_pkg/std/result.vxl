@@ -1,0 +1,30 @@
+// Vexil Standard Library: Option & Result Helpers (std/result.vxl)
+
+fn safe_div(a: int, b: int) -> Result[int, str] {
+	if b == 0 {
+		return Err("division by zero");
+	}
+	return Ok(a / b);
+}
+
+fn safe_mod(a: int, b: int) -> Result[int, str] {
+	if b == 0 {
+		return Err("modulo by zero");
+	}
+	return Ok(a % b);
+}
+
+fn unwrap_or_zero(opt: Option[int]) -> int {
+	return unwrap_or(opt, 0);
+}
+
+fn safe_div_mod(a: int, b: int, m: int) -> Result[int, str] {
+	let q = safe_div(a, b)?;
+	let r = safe_mod(q, m)?;
+	return Ok(r);
+}
+
+fn option_double(opt: Option[int]) -> Option[int] {
+	let v = opt?;
+	return Some(v * 2);
+}

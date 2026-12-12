@@ -2,6 +2,14 @@
 name = "vexil_pkg"
 version = "1.0.0"
 edition = "2021"
+authors = ["Shlok Bendkule"]
 description = "Multi-file import module bundler and deterministic FNV-1a lockfile engine for Vexil (.vxl)"
+license = "MIT"
+repository = "https://github.com/l4rp7/vexil"
+homepage = "https://l4rp7.github.io/vexil/"
+documentation = "https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md"
+readme = "../../README.md"
+keywords = ["vexil", "bundler", "package-manager", "lockfile", "compiler"]
+categories = ["compilers", "development-tools"]
 
 [dependencies]
