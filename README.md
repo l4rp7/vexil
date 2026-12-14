@@ -2,6 +2,8 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25121139.svg)](https://doi.org/10.5281/zenodo.25121139) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/)
 
+> **Author:** [Shlok Bendkule](https://l4rp7.github.io/) · [ORCID `0009-0004-8376-4387`](https://orcid.org/0009-0004-8376-4387) · [Figshare Preprint DOI](https://doi.org/10.6084/m9.figshare.35306329)
+
 **The systems language built for AI coding agents.**
 
 Vexil is a zero-dependency pure-Rust compiler (13 crates, 0 external crates) designed around the failure modes of LLM code generation: instead of emitting walls of cascading compiler noise, Vexil returns a **sub-millisecond causal JSON oracle** with speculatively verified byte-span patches (**100.0% Pass@1** across 60 adversarial cases), enforces explicit algebraic effects (`@[io]`, `@[fs]`, `@[net]`, `@[clock]`, `@[async]`, `@[dom]`), ships a **built-in zero-dep MCP server (`vexil mcp`)** for Claude Code / Cursor / Codex, and compiles to portable native C11 or standalone WebAssembly / WASI Preview 1 binaries with lists, `Option`/`Result`, strings, structs, and `fd_write` parity.

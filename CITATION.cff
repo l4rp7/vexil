@@ -3,8 +3,16 @@ message: "If you use Vexil (.vxl) in your research or tooling, please cite it us
 type: software
 title: "Vexil (.vxl): AI-Native, Tokenizer-Aligned, Effect-Verified Systems, WASM/WASI & Spatial-UI Language"
 version: "1.0.0"
-date-released: "2026-12-11"
+date-released: "2026-12-13"
 license: MIT
+doi: "10.6084/m9.figshare.35306329"
+identifiers:
+  - type: doi
+    value: "10.6084/m9.figshare.35306329"
+    description: "Figshare Preprint v1.0.0"
+  - type: doi
+    value: "10.5281/zenodo.25121139"
+    description: "Zenodo Archive v1.0.0"
 repository-code: "https://github.com/l4rp7/vexil"
 url: "https://l4rp7.github.io/"
 authors:
@@ -12,6 +20,7 @@ authors:
     given-names: "Shlok"
     alias: "l4rp7"
     orcid: "https://orcid.org/0009-0004-8376-4387"
+    website: "https://l4rp7.github.io/"
 keywords:
   - programming-language
   - compiler
