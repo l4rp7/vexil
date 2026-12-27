@@ -3154,6 +3154,66 @@ fn levenshtein(a: &str, b: &str) -> usize {
     dp[a.len()][b.len()]
 }
 
+/// Apply all non-overlapping verified patches atomically in reverse byte-offset order.
+/// Enforces a monotonic rollback gate: accepts ONLY if lex/parse succeed with 0 errors
+/// and total diagnostics strictly decrease below `orig_err_count`.
+pub fn apply_patches_atomic(
+    src: &str,
+    patches: &[&VerifiedPatch],
+    orig_err_count: usize,
+) -> Result<(String, usize), String> {
+    let mut valid: Vec<&VerifiedPatch> = patches
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.verified_resolves_error
+                && p.start <= p.end
+                && p.end <= src.len()
+                && src.is_char_boundary(p.start)
+                && src.is_char_boundary(p.end)
+        })
+        .collect();
+    valid.sort_by_key(|p| (p.start, p.end));
+
+    let mut selected: Vec<&VerifiedPatch> = Vec::new();
+    for p in valid {
+        if let Some(prev) = selected.last() {
+            let same_insert = p.start == prev.start && p.end == prev.end;
+            if same_insert || p.start < prev.end {
+                continue;
+            }
+        }
+        selected.push(p);
+    }
+    if selected.is_empty() {
+        return Err("no applicable non-overlapping patches".into());
+    }
+    selected.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.end.cmp(&a.end)));
+
+    let mut candidate = src.to_string();
+    let applied = selected.len();
+    for p in selected {
+        candidate.replace_range(p.start..p.end, &p.replacement);
+    }
+    if candidate == src {
+        return Err("no source change".into());
+    }
+    let (toks, lerrs) = vexil_lexer::tokenize(&candidate);
+    if !lerrs.is_empty() {
+        return Err("atomic batch introduced lex errors".into());
+    }
+    let (module, perrs) = vexil_parser::parse(&toks);
+    if !perrs.is_empty() {
+        return Err("atomic batch introduced parse errors".into());
+    }
+    let res = check_module(&module);
+    if res.diagnostics.len() < orig_err_count {
+        Ok((candidate, applied))
+    } else {
+        Err("atomic batch did not strictly reduce diagnostics".into())
+    }
+}
+
 fn try_speculative_patch(src: &str, start: usize, end: usize, replacement: &str, orig_err_count: usize) -> bool {
     if start > end
         || end > src.len()

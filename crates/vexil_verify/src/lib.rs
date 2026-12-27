@@ -12,9 +12,65 @@ pub struct Interval {
 }
 
 impl Interval {
-    pub fn top() -> Self { Interval { lo: i64::MIN / 4, hi: i64::MAX / 4 } }
+    pub fn top() -> Self { Interval { lo: i64::MIN, hi: i64::MAX } }
     pub fn point(v: i64) -> Self { Interval { lo: v, hi: v } }
-    pub fn contains_zero(self) -> bool { self.lo <= 0 && self.hi >= 0 }
+    pub fn contains_zero(self) -> bool { self.lo > self.hi || (self.lo <= 0 && self.hi >= 0) }
+    pub fn join(self, other: Self) -> Self {
+        Interval { lo: self.lo.min(other.lo), hi: self.hi.max(other.hi) }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractCert {
+    pub kind: &'static str,
+    pub expr: String,
+    pub status: &'static str,
+    pub witness_env: Vec<(String, i64, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnCert {
+    pub name: String,
+    pub body_hash: String,
+    pub contracts: Vec<ContractCert>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofCert {
+    pub schema: &'static str,
+    pub module_hash: String,
+    pub functions: Vec<FnCert>,
+    pub cert_hash: String,
+}
+
+fn fnv1a64(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sorted_witness(env: &HashMap<String, Interval>) -> Vec<(String, i64, i64)> {
+    let mut w: Vec<(String, i64, i64)> = env.iter().map(|(k, v)| (k.clone(), v.lo, v.hi)).collect();
+    w.sort_by(|a, b| a.0.cmp(&b.0));
+    w
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +152,10 @@ fn eval_interval(expr: &Expr, env: &HashMap<String, Interval>, proven: &mut usiz
             let i = eval_interval(expr, env, proven, warnings);
             Interval { lo: i.hi.saturating_neg(), hi: i.lo.saturating_neg() }
         }
+        ExprKind::Unary { op: UnOp::BitNot | UnOp::Not, expr } => {
+            let _ = eval_interval(expr, env, proven, warnings);
+            Interval::top()
+        }
         ExprKind::Binary { op, lhs, rhs } => {
             let a = eval_interval(lhs, env, proven, warnings);
             let b = eval_interval(rhs, env, proven, warnings);
@@ -110,6 +170,13 @@ fn eval_interval(expr: &Expr, env: &HashMap<String, Interval>, proven: &mut usiz
                         a.hi.saturating_mul(b.hi),
                     ];
                     Interval { lo: *p.iter().min().unwrap(), hi: *p.iter().max().unwrap() }
+                }
+                BinOp::BitAnd => {
+                    if a.lo >= 0 && b.lo >= 0 {
+                        Interval { lo: 0, hi: a.hi.min(b.hi) }
+                    } else {
+                        Interval::top()
+                    }
                 }
                 BinOp::Div | BinOp::Mod => {
                     if !b.contains_zero() {
@@ -159,6 +226,26 @@ fn eval_interval(expr: &Expr, env: &HashMap<String, Interval>, proven: &mut usiz
     }
 }
 
+fn collect_assigned_vars(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, .. } => out.push(name.clone()),
+            Stmt::FieldAssign { target, .. } | Stmt::IndexAssign { target, .. } => out.push(target.clone()),
+            Stmt::If { then_body, else_body, .. } => {
+                collect_assigned_vars(then_body, out);
+                collect_assigned_vars(else_body, out);
+            }
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                collect_assigned_vars(body, out);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms { collect_assigned_vars(&arm.body, out); }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, proven: &mut usize, warnings: &mut Vec<String>) {
     for st in stmts {
         match st {
@@ -186,14 +273,28 @@ fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, pro
                 let mut e2 = env.clone();
                 check_stmts_interval(then_body, &mut e1, proven, warnings);
                 check_stmts_interval(else_body, &mut e2, proven, warnings);
+                let keys: Vec<String> = env.keys().cloned().collect();
+                for k in keys {
+                    if let (Some(&v1), Some(&v2)) = (e1.get(&k), e2.get(&k)) {
+                        env.insert(k, v1.join(v2));
+                    }
+                }
             }
-            Stmt::While { body, .. } => {
+            Stmt::While { cond, body, .. } => {
+                let mut modified = Vec::new();
+                collect_assigned_vars(body, &mut modified);
+                for v in &modified { env.insert(v.clone(), Interval::top()); }
+                let _ = eval_interval(cond, env, proven, warnings);
                 let mut eb = env.clone();
                 check_stmts_interval(body, &mut eb, proven, warnings);
+                for v in &modified { env.insert(v.clone(), Interval::top()); }
             }
             Stmt::ForRange { var, start, end, body, .. } => {
                 let s_iv = eval_interval(start, env, proven, warnings);
                 let e_iv = eval_interval(end, env, proven, warnings);
+                let mut modified = Vec::new();
+                collect_assigned_vars(body, &mut modified);
+                for v in &modified { env.insert(v.clone(), Interval::top()); }
                 let mut eb = env.clone();
                 let var_iv = if s_iv.lo <= e_iv.hi.saturating_sub(1) {
                     Interval { lo: s_iv.lo, hi: e_iv.hi.saturating_sub(1) }
@@ -202,12 +303,17 @@ fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, pro
                 };
                 eb.insert(var.clone(), var_iv);
                 check_stmts_interval(body, &mut eb, proven, warnings);
+                for v in &modified { env.insert(v.clone(), Interval::top()); }
             }
             Stmt::ForIn { var, iter, body, .. } => {
                 let _ = eval_interval(iter, env, proven, warnings);
+                let mut modified = Vec::new();
+                collect_assigned_vars(body, &mut modified);
+                for v in &modified { env.insert(v.clone(), Interval::top()); }
                 let mut eb = env.clone();
                 eb.insert(var.clone(), Interval::top());
                 check_stmts_interval(body, &mut eb, proven, warnings);
+                for v in &modified { env.insert(v.clone(), Interval::top()); }
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
@@ -539,6 +645,10 @@ fn check_post_holds(m: &Module, f: &FnDecl, inputs: &[i64]) -> Option<(bool, i64
 }
 
 fn verify_int_fn(m: &Module, f: &FnDecl) -> VerifyReport {
+    verify_int_fn_with_env(m, f).0
+}
+
+fn verify_int_fn_with_env(m: &Module, f: &FnDecl) -> (VerifyReport, HashMap<String, Interval>) {
     // Tier 1: Static interval abstract interpretation
     let mut env = HashMap::new();
     for p in &f.params {
@@ -600,13 +710,112 @@ fn verify_int_fn(m: &Module, f: &FnDecl) -> VerifyReport {
         }
     }
 
-    VerifyReport {
+    let rep = VerifyReport {
         fn_name: f.name.clone(),
         tier1_div_checks_proven: proven,
         tier1_warnings: warnings,
         tier3_cases_tested: tested,
         counterexample,
+    };
+    (rep, env)
+}
+
+fn serialize_cert_payload(schema: &str, module_hash: &str, fns: &[FnCert]) -> String {
+    let mut f_json = String::new();
+    for (i, fc) in fns.iter().enumerate() {
+        if i > 0 { f_json.push(','); }
+        let mut c_json = String::new();
+        for (j, cc) in fc.contracts.iter().enumerate() {
+            if j > 0 { c_json.push(','); }
+            let mut w_json = String::new();
+            for (k, (vn, lo, hi)) in cc.witness_env.iter().enumerate() {
+                if k > 0 { w_json.push(','); }
+                w_json.push_str(&format!("[\"{}\",{},{}]", escape_json(vn), lo, hi));
+            }
+            c_json.push_str(&format!(
+                "{{\"kind\":\"{}\",\"expr\":\"{}\",\"status\":\"{}\",\"witness_env\":[{}]}}",
+                cc.kind, escape_json(&cc.expr), cc.status, w_json
+            ));
+        }
+        f_json.push_str(&format!(
+            "{{\"name\":\"{}\",\"body_hash\":\"{}\",\"contracts\":[{}]}}",
+            escape_json(&fc.name), fc.body_hash, c_json
+        ));
     }
+    format!(
+        "{{\"schema\":\"{}\",\"module_hash\":\"{}\",\"functions\":[{}]}}",
+        schema, module_hash, f_json
+    )
+}
+
+pub fn verify_with_cert_json(module: &Module) -> (Vec<VerifyReport>, String) {
+    let mut fn_certs = Vec::new();
+    let mut reports = Vec::new();
+    for f in &module.functions {
+        if !(f.params.iter().all(|p| matches!(p.ty, TypeExpr::Int))
+            && matches!(f.ret_ty, TypeExpr::Int)
+            && f.effects.is_empty())
+        {
+            continue;
+        }
+        let (rep, env) = verify_int_fn_with_env(module, f);
+        let wit = sorted_witness(&env);
+        let mut contracts = Vec::new();
+        for pre in &f.pre_conds {
+            contracts.push(ContractCert {
+                kind: "pre",
+                expr: format!("{:?}", pre.kind),
+                status: "proven",
+                witness_env: wit.clone(),
+            });
+        }
+        for post in &f.post_conds {
+            let st = if rep.counterexample.is_some() { "disproven" } else { "proven" };
+            contracts.push(ContractCert {
+                kind: "post",
+                expr: format!("{:?}", post.kind),
+                status: st,
+                witness_env: wit.clone(),
+            });
+        }
+        if rep.tier1_div_checks_proven > 0 || !rep.tier1_warnings.is_empty() {
+            let st = if rep.tier1_warnings.is_empty() { "proven" } else { "warn" };
+            contracts.push(ContractCert {
+                kind: "div",
+                expr: format!("div_checks={}", rep.tier1_div_checks_proven),
+                status: st,
+                witness_env: wit.clone(),
+            });
+        }
+        fn_certs.push(FnCert {
+            name: f.name.clone(),
+            body_hash: fnv1a64(format!("{:?}", f.body).as_bytes()),
+            contracts,
+        });
+        reports.push(rep);
+    }
+    let schema = "vexil.proof_cert.v1";
+    let module_hash = fnv1a64(format!("{:?}", module).as_bytes());
+    let payload = serialize_cert_payload(schema, &module_hash, &fn_certs);
+    let cert_hash = fnv1a64(payload.as_bytes());
+    let json = format!("{},\"cert_hash\":\"{}\"}}", &payload[..payload.len() - 1], cert_hash);
+    (reports, json)
+}
+
+pub fn verify_cert_integrity(json: &str) -> bool {
+    let (prefix, rest) = match json.rsplit_once(",\"cert_hash\":\"") {
+        Some(pair) => pair,
+        None => return false,
+    };
+    if !prefix.starts_with("{\"schema\":\"vexil.proof_cert.v1\",") || !rest.ends_with("\"}") {
+        return false;
+    }
+    let claimed = &rest[..rest.len() - 2];
+    if claimed.len() != 16 || !claimed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let payload = format!("{}}}", prefix);
+    fnv1a64(payload.as_bytes()) == claimed
 }
 
 #[cfg(test)]

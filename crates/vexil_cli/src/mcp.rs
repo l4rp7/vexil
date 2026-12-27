@@ -157,6 +157,15 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
                 if !pre_errs.is_empty() || !res.diagnostics.is_empty() {
                     return (false, vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
                 }
+                let cert_json = args
+                    .and_then(|a| a.get("cert_json"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if cert_json {
+                    let (reports, json) = vexil_verify::verify_with_cert_json(&module);
+                    let ok = !reports.iter().any(|r| r.counterexample.is_some());
+                    return (ok, json);
+                }
                 let reports = vexil_verify::verify_module(&module);
                 let mut lines = Vec::new();
                 let mut ok = true;
@@ -326,6 +335,18 @@ fn run_vexil_repair(source: &str, max_rounds: usize) -> JsonValue {
                 ("remaining_errors", JsonValue::Int(0)),
                 ("repaired_source", JsonValue::Str(current)),
             ]);
+        }
+        let orig_errs = res.diagnostics.len();
+        let all_patches: Vec<&vexil_typeck::VerifiedPatch> = res
+            .diagnostics
+            .iter()
+            .flat_map(|d| d.patches.iter())
+            .filter(|p| p.verified_resolves_error)
+            .collect();
+        if let Ok((next, _count)) = vexil_typeck::apply_patches_atomic(&current, &all_patches, orig_errs) {
+            current = next;
+            rounds_applied += 1;
+            continue;
         }
         let mut applied = false;
         'diag: for d in &res.diagnostics {
@@ -1001,6 +1022,59 @@ wasi.start(inst);
 {}", String::from_utf8_lossy(&node.stderr));
         let wasi_out = String::from_utf8_lossy(&node.stdout).to_string();
         assert_eq!(wasi_out, c_out, "WASM/WASI vs C11 parity mismatch for W12");
+    }
+
+    #[test]
+    fn w13_proof_cert_soundness_and_atomic_multi_hunk_repair() {
+        // 1. Proved contract JSON certificate + tamper-evident FNV-1a cert_hash
+        let ok_src = "fn safe_div(x: int) -> int pre(x >= 1) post(result >= 0) { return 10 / x; }";
+        let (toks, _) = vexil_lexer::tokenize(ok_src);
+        let (m, _) = vexil_parser::parse(&toks);
+        let (reps, cert_json) = vexil_verify::verify_with_cert_json(&m);
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].tier1_div_checks_proven, 1);
+        assert!(reps[0].counterexample.is_none());
+        assert!(cert_json.contains("\"schema\":\"vexil.proof_cert.v1\""));
+        assert!(cert_json.contains("\"status\":\"proven\""));
+        assert!(vexil_verify::verify_cert_integrity(&cert_json), "valid cert rejected: {}", cert_json);
+        // Flip 1 byte inside payload -> integrity check MUST fail
+        let tampered = cert_json.replacen("safe_div", "safe_diX", 1);
+        assert!(!vexil_verify::verify_cert_integrity(&tampered), "tampered cert must be rejected");
+
+        // 2. Soundness: loop-mutated divisor MUST NOT be falsely proven safe
+        let loop_src = "fn loop_div(n: int) -> int { mut x = 1; mut i = 0; while i < n { let y = 10 / x; x = 0; i = i + 1; } return 0; }";
+        let (t2, _) = vexil_lexer::tokenize(loop_src);
+        let (m2, _) = vexil_parser::parse(&t2);
+        let r2 = vexil_verify::verify_module(&m2);
+        assert_eq!(r2[0].tier1_div_checks_proven, 0, "loop-mutated divisor falsely proven!");
+        assert!(!r2[0].tier1_warnings.is_empty(), "expected warning on loop-mutated divisor");
+
+        // 3. Disproved contract emits disproven status & counterexample
+        let bad_post = "fn bad(x: int) -> int post(result >= 0) { return x; }";
+        let (t3, _) = vexil_lexer::tokenize(bad_post);
+        let (m3, _) = vexil_parser::parse(&t3);
+        let (r3, cert3) = vexil_verify::verify_with_cert_json(&m3);
+        assert!(r3[0].counterexample.is_some());
+        assert!(cert3.contains("\"status\":\"disproven\""));
+        assert!(vexil_verify::verify_cert_integrity(&cert3));
+
+        // 4. Multi-hunk atomic repair: fix missing `mut` AND missing `@[io]` in 1 atomic round!
+        let broken = "fn main() -> int { let x = 1; x = 2; println(\"hi\"); return x; }";
+        let rep_json = run_vexil_repair(broken, 5);
+        let rep_str = rep_json.to_json_string();
+        assert!(rep_str.contains("\"ok\":true"), "multi-hunk repair failed: {}", rep_str);
+        assert!(rep_str.contains("\"rounds_applied\":1"), "expected 1 atomic round, got: {}", rep_str);
+        assert!(rep_str.contains("mut x") && rep_str.contains("@[io]"), "missing fixes: {}", rep_str);
+
+        // 5. Monotonic rollback gate: bogus patch that introduces parse errors MUST fail & rollback
+        let bogus = vexil_typeck::VerifiedPatch {
+            start: 0,
+            end: 2,
+            replacement: "???".into(),
+            description: "bogus".into(),
+            verified_resolves_error: true,
+        };
+        assert!(vexil_typeck::apply_patches_atomic(broken, &[&bogus], 2).is_err());
     }
 
 }

@@ -475,23 +475,32 @@ fn main() {
                 eprintln!("{}", vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
                 process::exit(1);
             }
-            let reports = vexil_verify::verify_module(&module);
-            let mut failed = false;
-            for r in &reports {
-                println!(
-                    "[VERIFY] fn `{}`: tier1_div_proven={}, tier1_warnings={}, tier3_tested={}",
-                    r.fn_name, r.tier1_div_checks_proven, r.tier1_warnings.len(), r.tier3_cases_tested
-                );
-                for w in &r.tier1_warnings {
-                    println!("  [WARN] {}", w);
+            let cert_json = args.iter().any(|a| a == "--cert-json");
+            if cert_json {
+                let (reports, json) = vexil_verify::verify_with_cert_json(&module);
+                println!("{}", json);
+                if reports.iter().any(|r| r.counterexample.is_some()) {
+                    process::exit(1);
                 }
-                if let Some((inputs, ret)) = &r.counterexample {
-                    failed = true;
-                    let kv: Vec<String> = inputs.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
-                    println!("  [COUNTEREXAMPLE JSON] {{\"fn\":\"{}\",\"inputs\":{{{}}},\"returned\":{}}}", r.fn_name, kv.join(","), ret);
+            } else {
+                let reports = vexil_verify::verify_module(&module);
+                let mut failed = false;
+                for r in &reports {
+                    println!(
+                        "[VERIFY] fn `{}`: tier1_div_proven={}, tier1_warnings={}, tier3_tested={}",
+                        r.fn_name, r.tier1_div_checks_proven, r.tier1_warnings.len(), r.tier3_cases_tested
+                    );
+                    for w in &r.tier1_warnings {
+                        println!("  [WARN] {}", w);
+                    }
+                    if let Some((inputs, ret)) = &r.counterexample {
+                        failed = true;
+                        let kv: Vec<String> = inputs.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
+                        println!("  [COUNTEREXAMPLE JSON] {{\"fn\":\"{}\",\"inputs\":{{{}}},\"returned\":{}}}", r.fn_name, kv.join(","), ret);
+                    }
                 }
+                if failed { process::exit(1); }
             }
-            if failed { process::exit(1); }
         }
         "ui" => {
             let path = match find_positional_file(&args) {
