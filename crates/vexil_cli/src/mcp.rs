@@ -1077,4 +1077,73 @@ wasi.start(inst);
         assert!(vexil_typeck::apply_patches_atomic(broken, &[&bogus], 2).is_err());
     }
 
+    #[test]
+    fn w14_e2e_wasi_clock_args_env_parity() {
+        let src = r#"
+fn main() @[io, clock] -> int {
+    let t = now_ms();
+    if t >= 0 { println("clk=ok"); }
+    let ac = arg_count();
+    println(int_to_str(ac));
+    match arg_get(1) {
+        Some(a) => println(a);
+        None => println("noarg");
+    }
+    match env_get("VXL_W14") {
+        Some(v) => println(v);
+        None => println("noenv");
+    }
+    match env_get("VXL_MISSING_KEY") {
+        Some(v) => println(v);
+        None => println("missing=ok");
+    }
+    return 0;
+}
+"#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lex: {:?}", lerrs);
+        let (mut m, perrs) = vexil_parser::parse(&toks);
+        assert!(perrs.is_empty(), "parse: {:?}", perrs);
+        let ck = vexil_typeck::check_module(&m);
+        assert!(ck.diagnostics.is_empty(), "typeck: {:?}", ck.diagnostics);
+        vexil_typeck::desugar_impls_and_methods(&mut m);
+        let decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+
+        // 1. C11 ASan+UBSan
+        let c_code = vexil_codegen_c::emit_c(&m, &decs, false);
+        let dir = std::env::temp_dir().join("vexil_w14_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let c_path = dir.join("w14.c");
+        let bin_path = dir.join("w14_bin");
+        std::fs::write(&c_path, &c_code).unwrap();
+        let cc = std::process::Command::new("gcc")
+            .args(&["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", c_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap(), "-lm"])
+            .output()
+            .expect("gcc");
+        assert!(cc.status.success(), "gcc failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+        let run_c = std::process::Command::new(&bin_path)
+            .arg("hello_w14")
+            .env("VXL_W14", "vexil_goated")
+            .output()
+            .expect("run c");
+        assert!(run_c.status.success(), "c run failed:\n{}", String::from_utf8_lossy(&run_c.stderr));
+        let c_out = String::from_utf8_lossy(&run_c.stdout).to_string();
+        assert_eq!(c_out, "clk=ok\n2\nhello_w14\nvexil_goated\nmissing=ok\n");
+
+        // 2. WASI Preview 1 (Node 18) parity
+        let wasm = vexil_codegen_wasm::emit_wasm_with_target(&m, vexil_codegen_wasm::WasmTarget::Wasi)
+            .expect("emit_wasm_wasi");
+        let wasm_path = dir.join("w14.wasm");
+        let runner = dir.join("run_w14.mjs");
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&runner, format!(
+            "import fs from 'fs'; import {{ WASI }} from 'wasi';\nconst wasi = new WASI({{ version: 'preview1', args: ['w14.wasm', 'hello_w14'], env: {{ VXL_W14: 'vexil_goated' }} }});\nconst mod = await WebAssembly.compile(fs.readFileSync({:?}));\nconst inst = await WebAssembly.instantiate(mod, {{ wasi_snapshot_preview1: wasi.wasiImport }});\nwasi.start(inst);\n",
+            wasm_path.to_str().unwrap()
+        )).unwrap();
+        let run_w = std::process::Command::new("node").arg(&runner).output().expect("node wasi");
+        assert!(run_w.status.success(), "WASI failed:\n{}", String::from_utf8_lossy(&run_w.stderr));
+        let w_out = String::from_utf8_lossy(&run_w.stdout).to_string();
+        assert_eq!(w_out, c_out, "WASI vs C11 mismatch for W14");
+    }
+
 }

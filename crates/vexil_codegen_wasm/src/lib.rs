@@ -548,6 +548,9 @@ struct HelperNeeds {
     needs_memory: bool,
     needs_fd_write: bool,
     needs_proc_exit: bool,
+    uses_wasi_clock: bool,
+    uses_wasi_args: bool,
+    uses_wasi_env: bool,
     need_alloc: bool,
     need_str_concat: bool,
     need_str_eq: bool,
@@ -584,6 +587,12 @@ impl HelperNeeds {
         if self.need_print_int {
             self.need_int_to_str = true;
             self.need_write_fd = true;
+        }
+        if self.uses_wasi_clock || self.uses_wasi_args || self.uses_wasi_env {
+            self.needs_memory = true;
+        }
+        if self.uses_wasi_args || self.uses_wasi_env {
+            self.need_alloc = true;
         }
         if self.need_write_fd {
             self.needs_fd_write = true;
@@ -644,6 +653,14 @@ impl HelperNeeds {
 struct HelperIndices {
     fd_write: Option<u32>,
     proc_exit: Option<u32>,
+    clock_time_get: Option<u32>,
+    args_sizes_get: Option<u32>,
+    args_get: Option<u32>,
+    environ_sizes_get: Option<u32>,
+    environ_get: Option<u32>,
+    wasi_arg_count: Option<u32>,
+    wasi_arg_get: Option<u32>,
+    wasi_env_get: Option<u32>,
     alloc: Option<u32>,
     str_concat: Option<u32>,
     str_eq: Option<u32>,
@@ -714,7 +731,8 @@ impl ScopeTypes {
 
 fn builtin_ret_ty(callee: &str) -> Option<WasmVal> {
     match callee {
-        "str_len" | "len" | "float_to_int" => Some(WasmVal::I64),
+        "str_len" | "len" | "float_to_int" | "now_ms" | "arg_count" => Some(WasmVal::I64),
+        "arg_get" | "env_get" => Some(WasmVal::Option(Box::new(WasmVal::Str))),
         "int_to_float" => Some(WasmVal::F64),
         "str_concat" | "str_slice" | "str_trim" | "int_to_str" | "float_to_str" => {
             Some(WasmVal::Str)
@@ -1189,6 +1207,19 @@ fn expr_supported(
                             == Some(WasmVal::Str)
                 }
                 "str_slice" => args.len() == 3,
+                "now_ms" | "arg_count" => allow_io && args.is_empty(),
+                "arg_get" => {
+                    allow_io
+                        && args.len() == 1
+                        && infer_expr_val(&args[0], scopes, fn_ret_tys, tables) == Some(WasmVal::I64)
+                        && expr_supported(&args[0], scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io)
+                }
+                "env_get" => {
+                    allow_io
+                        && args.len() == 1
+                        && infer_expr_val(&args[0], scopes, fn_ret_tys, tables) == Some(WasmVal::Str)
+                        && expr_supported(&args[0], scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io)
+                }
                 "int_to_str" | "int_to_float" | "float_to_int" | "float_to_str" | "assert" => {
                     args.len() == 1
                 }
@@ -1657,7 +1688,7 @@ fn select_functions<'a>(
         .iter()
         .filter(|f| {
             let eff_ok = if allow_io {
-                f.effects.iter().all(|e| e == "io")
+                f.effects.iter().all(|e| e == "io" || e == "clock")
             } else {
                 f.effects.is_empty() && f.name != "main"
             };
@@ -1899,6 +1930,21 @@ fn scan_expr_needs(
                 "float_to_str" => {
                     needs.uses_strings = true;
                     needs.need_float_to_str = true;
+                }
+                "now_ms" => {
+                    needs.uses_wasi_clock = true;
+                }
+                "arg_count" | "arg_get" => {
+                    needs.uses_wasi_args = true;
+                    if callee == "arg_get" {
+                        needs.uses_strings = true;
+                        needs.uses_heap = true;
+                    }
+                }
+                "env_get" => {
+                    needs.uses_wasi_env = true;
+                    needs.uses_strings = true;
+                    needs.uses_heap = true;
                 }
                 "Some" | "None" | "Ok" | "Err" | "is_some" | "is_none" | "is_ok" | "is_err"
                 | "unwrap_or" => {
@@ -2364,30 +2410,73 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
     let mut helpers = HelperIndices::default();
     let mut next_fn_idx: u32 = 0;
 
-    // Section 2: Import (canonical order: fd_write, then proc_exit)
+    // Section 2: Import (demand-gated WASI Preview 1 imports)
     let mut import_sec = Vec::new();
-    let import_count = (needs.needs_fd_write as u32) + (needs.needs_proc_exit as u32);
+    let import_count = (needs.needs_fd_write as u32)
+        + (needs.needs_proc_exit as u32)
+        + (needs.uses_wasi_clock as u32)
+        + if needs.uses_wasi_args { 2 } else { 0 }
+        + if needs.uses_wasi_env { 2 } else { 0 };
     if import_count > 0 {
         encode_u32_leb(import_count, &mut import_sec);
         if needs.needs_fd_write {
             let ty_fd_write = types.intern(vec![0x7f, 0x7f, 0x7f, 0x7f], vec![0x7f]);
             helpers.fd_write = Some(next_fn_idx);
             next_fn_idx += 1;
-
             push_name("wasi_snapshot_preview1", &mut import_sec);
             push_name("fd_write", &mut import_sec);
-            import_sec.push(0x00); // func import
+            import_sec.push(0x00);
             encode_u32_leb(ty_fd_write, &mut import_sec);
         }
         if needs.needs_proc_exit {
             let ty_proc_exit = types.intern(vec![0x7f], vec![]);
             helpers.proc_exit = Some(next_fn_idx);
             next_fn_idx += 1;
-
             push_name("wasi_snapshot_preview1", &mut import_sec);
             push_name("proc_exit", &mut import_sec);
-            import_sec.push(0x00); // func import
+            import_sec.push(0x00);
             encode_u32_leb(ty_proc_exit, &mut import_sec);
+        }
+        if needs.uses_wasi_clock {
+            let ty_clk = types.intern(vec![0x7f, 0x7e, 0x7f], vec![0x7f]);
+            helpers.clock_time_get = Some(next_fn_idx);
+            next_fn_idx += 1;
+            push_name("wasi_snapshot_preview1", &mut import_sec);
+            push_name("clock_time_get", &mut import_sec);
+            import_sec.push(0x00);
+            encode_u32_leb(ty_clk, &mut import_sec);
+        }
+        if needs.uses_wasi_args {
+            let ty_two = types.intern(vec![0x7f, 0x7f], vec![0x7f]);
+            helpers.args_sizes_get = Some(next_fn_idx);
+            next_fn_idx += 1;
+            push_name("wasi_snapshot_preview1", &mut import_sec);
+            push_name("args_sizes_get", &mut import_sec);
+            import_sec.push(0x00);
+            encode_u32_leb(ty_two, &mut import_sec);
+
+            helpers.args_get = Some(next_fn_idx);
+            next_fn_idx += 1;
+            push_name("wasi_snapshot_preview1", &mut import_sec);
+            push_name("args_get", &mut import_sec);
+            import_sec.push(0x00);
+            encode_u32_leb(ty_two, &mut import_sec);
+        }
+        if needs.uses_wasi_env {
+            let ty_two = types.intern(vec![0x7f, 0x7f], vec![0x7f]);
+            helpers.environ_sizes_get = Some(next_fn_idx);
+            next_fn_idx += 1;
+            push_name("wasi_snapshot_preview1", &mut import_sec);
+            push_name("environ_sizes_get", &mut import_sec);
+            import_sec.push(0x00);
+            encode_u32_leb(ty_two, &mut import_sec);
+
+            helpers.environ_get = Some(next_fn_idx);
+            next_fn_idx += 1;
+            push_name("wasi_snapshot_preview1", &mut import_sec);
+            push_name("environ_get", &mut import_sec);
+            import_sec.push(0x00);
+            encode_u32_leb(ty_two, &mut import_sec);
         }
     }
 
@@ -2544,6 +2633,23 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
     }
 
     // Emit runtime helper bodies
+    if needs.uses_wasi_args {
+        let ty_ac = types.intern(vec![], vec![0x7e]);
+        helpers.wasi_arg_count = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("wasi_arg_count", ty_ac));
+
+        let ty_ag = types.intern(vec![0x7e], vec![0x7f]);
+        helpers.wasi_arg_get = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("wasi_arg_get", ty_ag));
+    }
+    if needs.uses_wasi_env {
+        let ty_eg = types.intern(vec![0x7e], vec![0x7f]);
+        helpers.wasi_env_get = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("wasi_env_get", ty_eg));
+    }
     for (name, ty_idx) in helper_plan {
         defined_type_indices.push(ty_idx);
         let body = match name {
@@ -2578,10 +2684,23 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
                 helpers.proc_exit.unwrap(),
                 &pool,
             ),
+            "wasi_arg_count" => build_helper_wasi_arg_count(helpers.args_sizes_get.unwrap()),
+            "wasi_arg_get" => build_helper_wasi_arg_get(
+                helpers.args_sizes_get.unwrap(),
+                helpers.args_get.unwrap(),
+                helpers.alloc.unwrap(),
+            ),
+            "wasi_env_get" => build_helper_wasi_env_get(
+                helpers.environ_sizes_get.unwrap(),
+                helpers.environ_get.unwrap(),
+                helpers.alloc.unwrap(),
+            ),
             _ => unreachable!(),
         };
         defined_bodies.push(body);
     }
+
+
 
     // Assign user function indices
     let mut fn_indices: HashMap<&str, u32> = HashMap::new();
@@ -5022,6 +5141,307 @@ fn build_helper_list_pop(alloc_idx: u32) -> Vec<u8> {
 }
 
 /// `__vxl_list_sum_i64(hdr: i32) -> i64`
+
+// ============================================================================
+// Wave 14 [B07]: WASI Preview 1 Helpers (arg_count, arg_get, env_get)
+// Scratch layout: 96..104 clock_time_get ns; 104..108 count; 108..112 buf_size
+// ============================================================================
+
+fn build_helper_wasi_arg_count(args_sizes_get: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    encode_u32_leb(0, &mut b); // 0 locals
+    emit_i32_const(104, &mut b);
+    emit_i32_const(108, &mut b);
+    emit_call(args_sizes_get, &mut b);
+    b.push(0x1a); // drop errno
+    emit_i32_const(104, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b); // i32.load argc
+    b.push(0xad); // i64.extend_i32_u
+    b.push(0x0b);
+    b
+}
+
+fn build_helper_wasi_arg_get(args_sizes_get: u32, args_get: u32, alloc: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(7, &mut b);
+    b.push(0x7f); // locals 1..7: i32
+
+    emit_i32_const(16, &mut b);
+    emit_call(alloc, &mut b);
+    b.push(0x22); encode_u32_leb(1, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+
+    emit_local_get(0, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x53); // i64.lt_s
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_i32_const(104, &mut b);
+    emit_i32_const(108, &mut b);
+    emit_call(args_sizes_get, &mut b);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_i32_const(104, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    emit_local_set(2, &mut b);
+
+    emit_i32_const(108, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    emit_local_set(3, &mut b);
+
+    emit_local_get(0, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0xad);
+    b.push(0x56); // i64.ge_u
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(2, &mut b);
+    emit_i32_const(2, &mut b);
+    b.push(0x74);
+    emit_call(alloc, &mut b);
+    emit_local_set(4, &mut b);
+
+    emit_local_get(3, &mut b);
+    emit_call(alloc, &mut b);
+    emit_local_set(5, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(5, &mut b);
+    emit_call(args_get, &mut b);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(0, &mut b);
+    b.push(0xa7);
+    emit_i32_const(2, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    emit_local_set(6, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(7, &mut b);
+    b.push(0x02); b.push(0x40);
+    b.push(0x03); b.push(0x40);
+    emit_local_get(6, &mut b);
+    emit_local_get(7, &mut b);
+    b.push(0x6a);
+    b.push(0x2d); emit_memarg(0, 0, &mut b);
+    b.push(0x45);
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+    emit_local_get(7, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(7, &mut b);
+    b.push(0x0c); encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(1, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+
+    emit_local_get(1, &mut b);
+    emit_local_get(6, &mut b);
+    b.push(0xad);
+    emit_local_get(7, &mut b);
+    b.push(0xad);
+    emit_i64_const(32, &mut b);
+    b.push(0x86);
+    b.push(0x84);
+    b.push(0x37); emit_memarg(3, 8, &mut b);
+
+    emit_local_get(1, &mut b);
+    b.push(0x0b);
+    b
+}
+
+fn build_helper_wasi_env_get(environ_sizes_get: u32, environ_get: u32, alloc: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(11, &mut b);
+    b.push(0x7f); // locals 1..11: i32
+
+    emit_i32_const(16, &mut b);
+    emit_call(alloc, &mut b);
+    b.push(0x22); encode_u32_leb(1, &mut b);
+    emit_i32_const(0, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+
+    emit_local_get(0, &mut b);
+    b.push(0xa7);
+    emit_local_set(6, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(7, &mut b);
+
+    emit_local_get(7, &mut b);
+    b.push(0x45);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_i32_const(104, &mut b);
+    emit_i32_const(108, &mut b);
+    emit_call(environ_sizes_get, &mut b);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_i32_const(104, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    emit_local_set(2, &mut b);
+    emit_i32_const(108, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    emit_local_set(3, &mut b);
+
+    emit_local_get(2, &mut b);
+    b.push(0x45);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_local_get(2, &mut b);
+    emit_i32_const(2, &mut b);
+    b.push(0x74);
+    emit_call(alloc, &mut b);
+    emit_local_set(4, &mut b);
+    emit_local_get(3, &mut b);
+    emit_call(alloc, &mut b);
+    emit_local_set(5, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(5, &mut b);
+    emit_call(environ_get, &mut b);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(8, &mut b);
+    b.push(0x02); b.push(0x40); // outer block
+    b.push(0x03); b.push(0x40); // outer loop
+    emit_local_get(8, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x4f);
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(8, &mut b);
+    emit_i32_const(2, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    emit_local_set(9, &mut b);
+
+    emit_i32_const(0, &mut b);
+    emit_local_set(10, &mut b);
+    b.push(0x02); b.push(0x40); // mismatch block
+    b.push(0x03); b.push(0x40); // match loop
+    emit_local_get(10, &mut b);
+    emit_local_get(7, &mut b);
+    b.push(0x46);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(9, &mut b);
+    emit_local_get(7, &mut b);
+    b.push(0x6a);
+    b.push(0x2d); emit_memarg(0, 0, &mut b);
+    emit_i32_const(61, &mut b);
+    b.push(0x46);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(9, &mut b);
+    emit_local_get(7, &mut b);
+    b.push(0x6a);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(9, &mut b);
+    emit_i32_const(0, &mut b);
+    emit_local_set(11, &mut b);
+    b.push(0x02); b.push(0x40);
+    b.push(0x03); b.push(0x40);
+    emit_local_get(9, &mut b);
+    emit_local_get(11, &mut b);
+    b.push(0x6a);
+    b.push(0x2d); emit_memarg(0, 0, &mut b);
+    b.push(0x45);
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+    emit_local_get(11, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(11, &mut b);
+    b.push(0x0c); encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+    emit_local_get(1, &mut b);
+    emit_local_get(9, &mut b);
+    b.push(0xad);
+    emit_local_get(11, &mut b);
+    b.push(0xad);
+    emit_i64_const(32, &mut b);
+    b.push(0x86);
+    b.push(0x84);
+    b.push(0x37); emit_memarg(3, 8, &mut b);
+    emit_local_get(1, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+    b.push(0x0c); encode_u32_leb(2, &mut b);
+    b.push(0x0b);
+
+    emit_local_get(9, &mut b);
+    emit_local_get(10, &mut b);
+    b.push(0x6a);
+    b.push(0x2d); emit_memarg(0, 0, &mut b);
+    emit_local_get(6, &mut b);
+    emit_local_get(10, &mut b);
+    b.push(0x6a);
+    b.push(0x2d); emit_memarg(0, 0, &mut b);
+    b.push(0x47);
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+
+    emit_local_get(10, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(10, &mut b);
+    b.push(0x0c); encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(8, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6a);
+    emit_local_set(8, &mut b);
+    b.push(0x0c); encode_u32_leb(0, &mut b);
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(1, &mut b);
+    b.push(0x0b);
+    b
+}
+
 fn build_helper_list_sum_i64() -> Vec<u8> {
     // param 0: hdr (i32)
     // locals: 1: data (i32), 2: len (i32), 3: i (i32), 4: sum (i64)
@@ -6792,6 +7212,30 @@ impl FuncEmitter {
                         &mut self.ops,
                     );
                 }
+                "now_ms" => {
+                    let clk = helpers.clock_time_get.ok_or("missing clock_time_get import")?;
+                    emit_i32_const(1, &mut self.ops);
+                    emit_i64_const(1_000_000, &mut self.ops);
+                    emit_i32_const(96, &mut self.ops);
+                    emit_call(clk, &mut self.ops);
+                    self.ops.push(0x1a);
+                    emit_i32_const(96, &mut self.ops);
+                    self.ops.push(0x29);
+                    emit_memarg(3, 0, &mut self.ops);
+                    emit_i64_const(1_000_000, &mut self.ops);
+                    self.ops.push(0x80);
+                }
+                "arg_count" => {
+                    emit_call(helpers.wasi_arg_count.ok_or("missing wasi_arg_count")?, &mut self.ops);
+                }
+                "arg_get" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(helpers.wasi_arg_get.ok_or("missing wasi_arg_get")?, &mut self.ops);
+                }
+                "env_get" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(helpers.wasi_env_get.ok_or("missing wasi_env_get")?, &mut self.ops);
+                }
                 "println" => {
                     emit_i32_const(1, &mut self.ops);
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
@@ -7184,12 +7628,21 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                     let op = sr.read_byte()?;
                     match op {
                         0x41 => {
+                            if vt != 0x7f {
+                                return Err(format!("global init i32.const mismatches valtype 0x{:02x}", vt));
+                            }
                             let _ = sr.read_i32_sleb()?;
                         }
                         0x42 => {
+                            if vt != 0x7e {
+                                return Err(format!("global init i64.const mismatches valtype 0x{:02x}", vt));
+                            }
                             let _ = sr.read_i64_sleb()?;
                         }
                         0x44 => {
+                            if vt != 0x7c {
+                                return Err(format!("global init f64.const mismatches valtype 0x{:02x}", vt));
+                            }
                             let _ = sr.read_bytes(8)?;
                         }
                         _ => return Err(format!("unsupported global init opcode 0x{:02x}", op)),
