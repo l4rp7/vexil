@@ -321,6 +321,8 @@ struct CodegenCtx {
     struct_fields: HashMap<String, HashMap<String, TypeExpr>>,
     struct_decls: HashMap<String, StructDecl>,
     struct_names: HashSet<String>,
+    enum_decls: HashMap<String, EnumDecl>,
+    payload_enums: HashSet<String>,
 }
 
 impl CodegenCtx {
@@ -343,13 +345,33 @@ impl CodegenCtx {
             }
             struct_fields.insert(s.name.clone(), fmap);
         }
+        let mut enum_decls = HashMap::new();
+        let mut payload_enums = HashSet::new();
+        for e in &m.enums {
+            if e.has_payloads() {
+                payload_enums.insert(e.name.clone());
+            }
+            enum_decls.insert(e.name.clone(), e.clone());
+        }
         CodegenCtx {
             fn_ret_types,
             fn_param_types,
             struct_fields,
             struct_decls,
             struct_names,
+            enum_decls,
+            payload_enums,
         }
+    }
+
+    fn enum_has_payloads(&self, name: &str) -> bool {
+        self.payload_enums.contains(name)
+    }
+
+    fn enum_variant_payload_ty(&self, enum_name: &str, variant: &str, idx: usize) -> Option<&TypeExpr> {
+        let ed = self.enum_decls.get(enum_name)?;
+        let vi = ed.variants.iter().position(|v| v == variant)?;
+        ed.variant_payloads.get(vi)?.get(idx)
     }
 
     fn infer_expr_ty(&self, e: &Expr, vars: &HashMap<String, TypeExpr>) -> Option<TypeExpr> {
@@ -1464,7 +1486,71 @@ fn emit_type_deps(
     if let TypeExpr::Named(n, _) = ty {
         if let Some(sdecl) = ctx.struct_decls.get(n) {
             emit_struct_topo(sdecl, ctx, generic_map, emitted, visiting, out);
+        } else if let Some(edecl) = ctx.enum_decls.get(n) {
+            if edecl.has_payloads() {
+                emit_enum_topo(edecl, ctx, generic_map, emitted, visiting, out);
+            }
         }
+    }
+}
+
+fn emit_enum_topo(
+    e: &EnumDecl,
+    ctx: &CodegenCtx,
+    generic_map: &HashMap<String, GenericInst>,
+    emitted: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
+    out: &mut String,
+) {
+    let key = format!("vxl_{}", e.name);
+    if emitted.contains(&key) || !visiting.insert(key.clone()) {
+        return;
+    }
+    for ptys in &e.variant_payloads {
+        for t in ptys {
+            emit_type_deps(t, ctx, generic_map, emitted, visiting, out);
+        }
+    }
+    visiting.remove(&key);
+    if emitted.insert(key) {
+        out.push_str(&format!("typedef enum vxl_{}_tag {{\n", e.name));
+        for (idx, v) in e.variants.iter().enumerate() {
+            let comma = if idx + 1 < e.variants.len() { "," } else { "" };
+            out.push_str(&format!("  vxl_{}_tag_{} = {}{}\n", e.name, v, idx, comma));
+        }
+        out.push_str(&format!("}} vxl_{}_tag;\n", e.name));
+        out.push_str(&format!("typedef struct vxl_{} {{\n  int64_t tag;\n  union {{\n    int _unit;\n", e.name));
+        for (idx, v) in e.variants.iter().enumerate() {
+            let ptys = e.variant_payloads.get(idx).map(|s| s.as_slice()).unwrap_or(&[]);
+            if !ptys.is_empty() {
+                let fields: Vec<String> = ptys.iter().enumerate()
+                    .map(|(i, t)| format!("{} f{};", c_storage_type(t), i))
+                    .collect();
+                out.push_str(&format!("    struct {{ {} }} v_{};\n", fields.join(" "), v));
+            }
+        }
+        out.push_str(&format!("  }} data;\n}} vxl_{};\n", e.name));
+        for (idx, v) in e.variants.iter().enumerate() {
+            let ptys = e.variant_payloads.get(idx).map(|s| s.as_slice()).unwrap_or(&[]);
+            let params: Vec<String> = ptys.iter().enumerate()
+                .map(|(i, t)| format!("{} f{}", c_storage_type(t), i))
+                .collect();
+            let inits: Vec<String> = (0..ptys.len()).map(|i| format!(".f{} = f{}", i, i)).collect();
+            let body = if ptys.is_empty() {
+                format!("(vxl_{}){{ .tag = vxl_{}_tag_{} }}", e.name, e.name, v)
+            } else {
+                format!(
+                    "(vxl_{}){{ .tag = vxl_{}_tag_{}, .data = {{ .v_{} = {{ {} }} }} }}",
+                    e.name, e.name, v, v, inits.join(", ")
+                )
+            };
+            let sig = if params.is_empty() { "void".into() } else { params.join(", ") };
+            out.push_str(&format!(
+                "VXL_MAYBE_UNUSED static inline vxl_{} vxl_{}_{}({}) {{ return {}; }}\n",
+                e.name, e.name, v, sig, body
+            ));
+        }
+        out.push('\n');
     }
 }
 
@@ -1691,6 +1777,13 @@ pub fn emit_c(m: &Module, decisions: &[OptDecision], test_mode: bool) -> String 
     for s in &m.structs {
         for fld in &s.fields {
             ctx.collect_generics_in_ty(&fld.ty, &mut generics, &mut seen_generics);
+        }
+    }
+    for e in &m.enums {
+        for ptys in &e.variant_payloads {
+            for t in ptys {
+                ctx.collect_generics_in_ty(t, &mut generics, &mut seen_generics);
+            }
         }
     }
     for f in &m.functions {
@@ -2288,17 +2381,19 @@ VXL_MAYBE_UNUSED static inline const char* vxl_json_kv_int(const char* k, int64_
 "#,
     );
 
-    // 1. Emit enums
+    // 1. Emit unit-only enums
     for e in &m.enums {
-        out.push_str(&format!("typedef enum vxl_{} {{\n", e.name));
-        for (idx, v) in e.variants.iter().enumerate() {
-            let comma = if idx + 1 < e.variants.len() { "," } else { "" };
-            out.push_str(&format!("  vxl_{}_{} = {}{}\n", e.name, v, idx, comma));
+        if !e.has_payloads() {
+            out.push_str(&format!("typedef enum vxl_{} {{\n", e.name));
+            for (idx, v) in e.variants.iter().enumerate() {
+                let comma = if idx + 1 < e.variants.len() { "," } else { "" };
+                out.push_str(&format!("  vxl_{}_{} = {}{}\n", e.name, v, idx, comma));
+            }
+            out.push_str(&format!("}} vxl_{};\n\n", e.name));
         }
-        out.push_str(&format!("}} vxl_{};\n\n", e.name));
     }
 
-    // 2. Unified topological emission of structs and generic instantiations
+    // 2. Unified topological emission of structs, payload enums, and generic instantiations
     let generic_map: HashMap<String, GenericInst> = generics.iter().map(|g| (g.key(), g.clone())).collect();
     let mut emitted_types: HashSet<String> = HashSet::new();
     let mut visiting_types: HashSet<String> = HashSet::new();
@@ -2307,6 +2402,11 @@ VXL_MAYBE_UNUSED static inline const char* vxl_json_kv_int(const char* k, int64_
     }
     for s in &m.structs {
         emit_struct_topo(s, &ctx, &generic_map, &mut emitted_types, &mut visiting_types, &mut out);
+    }
+    for e in &m.enums {
+        if e.has_payloads() {
+            emit_enum_topo(e, &ctx, &generic_map, &mut emitted_types, &mut visiting_types, &mut out);
+        }
     }
 
     // 3. Builtin list_int / fs / http helpers
@@ -3307,12 +3407,30 @@ fn emit_stmt(
                     }
                     let mut v_arm = vars.clone();
                     match &arm.pattern {
-                        MatchPattern::EnumVariant { enum_name, variant } => {
+                        MatchPattern::EnumVariant { enum_name, variant, bindings } => {
                             let kw = if emitted_any { "} else if" } else { "if" };
-                            out.push_str(&format!(
-                                "{}{} (_vxl_m_{} == vxl_{}_{}) {{\n",
-                                inner_ind, kw, tid, enum_name, variant
-                            ));
+                            if ctx.enum_has_payloads(enum_name) {
+                                out.push_str(&format!(
+                                    "{}{} (_vxl_m_{}.tag == vxl_{}_tag_{}) {{\n",
+                                    inner_ind, kw, tid, enum_name, variant
+                                ));
+                                for (bi, b) in bindings.iter().enumerate() {
+                                    if b != "_" {
+                                        if let Some(pty) = ctx.enum_variant_payload_ty(enum_name, variant, bi) {
+                                            out.push_str(&format!(
+                                                "{}  VXL_MAYBE_UNUSED {} {} = _vxl_m_{}.data.v_{}.f{};\n",
+                                                inner_ind, c_storage_type(pty), c_var_name(b), tid, variant, bi
+                                            ));
+                                            v_arm.insert(b.clone(), pty.clone());
+                                        }
+                                    }
+                                }
+                            } else {
+                                out.push_str(&format!(
+                                    "{}{} (_vxl_m_{} == vxl_{}_{}) {{\n",
+                                    inner_ind, kw, tid, enum_name, variant
+                                ));
+                            }
                             emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
                             emitted_any = true;
                         }
@@ -3340,31 +3458,82 @@ fn emit_stmt(
                 }
                 out.push_str(&format!("{}}}\n", ind));
             } else {
-                let sc_c = emit_expr_with_tries(scrutinee, None, ret_ty, &ind, tmp_id, ctx, vars, out);
-                let has_wildcard = arms.iter().any(|a| matches!(a.pattern, MatchPattern::Wildcard));
-                out.push_str(&format!("{}switch ({}) {{\n", ind, strip_outer_parens(&sc_c)));
-                for arm in arms {
-                    match &arm.pattern {
-                        MatchPattern::EnumVariant { enum_name, variant } => {
-                            out.push_str(&format!("{}  case vxl_{}_{}: {{\n", ind, enum_name, variant));
+                let sc_ty = ctx.infer_expr_ty(scrutinee, vars);
+                let is_payload_enum = match &sc_ty {
+                    Some(TypeExpr::Named(en, a)) if a.is_empty() => ctx.enum_has_payloads(en),
+                    _ => arms.iter().any(|a| matches!(&a.pattern, MatchPattern::EnumVariant { enum_name, .. } if ctx.enum_has_payloads(enum_name))),
+                };
+                if is_payload_enum {
+                    let tid = *tmp_id;
+                    *tmp_id += 1;
+                    let sc_ct = sc_ty.as_ref().map(c_storage_type).unwrap_or_else(|| "__auto_type".into());
+                    let inner_ind = format!("{}  ", ind);
+                    out.push_str(&format!("{}{{\n", ind));
+                    let sc_c = emit_expr_with_tries(scrutinee, None, ret_ty, &inner_ind, tmp_id, ctx, vars, out);
+                    out.push_str(&format!("{}VXL_MAYBE_UNUSED {} _vxl_m_{} = {};\n", inner_ind, sc_ct, tid, sc_c));
+                    let has_wildcard = arms.iter().any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+                    out.push_str(&format!("{}switch (_vxl_m_{}.tag) {{\n", inner_ind, tid));
+                    for arm in arms {
+                        let mut v_arm = vars.clone();
+                        match &arm.pattern {
+                            MatchPattern::EnumVariant { enum_name, variant, bindings } => {
+                                out.push_str(&format!("{}  case vxl_{}_tag_{}: {{\n", inner_ind, enum_name, variant));
+                                for (bi, b) in bindings.iter().enumerate() {
+                                    if b != "_" {
+                                        if let Some(pty) = ctx.enum_variant_payload_ty(enum_name, variant, bi) {
+                                            out.push_str(&format!(
+                                                "{}    VXL_MAYBE_UNUSED {} {} = _vxl_m_{}.data.v_{}.f{};\n",
+                                                inner_ind, c_storage_type(pty), c_var_name(b), tid, variant, bi
+                                            ));
+                                            v_arm.insert(b.clone(), pty.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            MatchPattern::Wildcard => {
+                                out.push_str(&format!("{}  default: {{\n", inner_ind));
+                            }
+                            _ => continue,
                         }
-                        MatchPattern::Wildcard => {
-                            out.push_str(&format!("{}  default: {{\n", ind));
-                        }
-                        _ => continue,
+                        emit_stmts(&arm.body, ret_ty, is_main, depth + 3, tmp_id, ctx, &mut v_arm, out);
+                        out.push_str(&format!("{}    break;\n", inner_ind));
+                        out.push_str(&format!("{}  }}\n", inner_ind));
                     }
-                    let mut v_arm = vars.clone();
-                    emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
-                    out.push_str(&format!("{}    break;\n", ind));
-                    out.push_str(&format!("{}  }}\n", ind));
+                    if !has_wildcard {
+                        out.push_str(&format!(
+                            "{}  default: {{ fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1); }}\n",
+                            inner_ind
+                        ));
+                    }
+                    out.push_str(&format!("{}}}\n", inner_ind));
+                    out.push_str(&format!("{}}}\n", ind));
+                } else {
+                    let sc_c = emit_expr_with_tries(scrutinee, None, ret_ty, &ind, tmp_id, ctx, vars, out);
+                    let has_wildcard = arms.iter().any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+                    out.push_str(&format!("{}switch ({}) {{\n", ind, strip_outer_parens(&sc_c)));
+                    for arm in arms {
+                        match &arm.pattern {
+                            MatchPattern::EnumVariant { enum_name, variant, .. } => {
+                                out.push_str(&format!("{}  case vxl_{}_{}: {{\n", ind, enum_name, variant));
+                            }
+                            MatchPattern::Wildcard => {
+                                out.push_str(&format!("{}  default: {{\n", ind));
+                            }
+                            _ => continue,
+                        }
+                        let mut v_arm = vars.clone();
+                        emit_stmts(&arm.body, ret_ty, is_main, depth + 2, tmp_id, ctx, &mut v_arm, out);
+                        out.push_str(&format!("{}    break;\n", ind));
+                        out.push_str(&format!("{}  }}\n", ind));
+                    }
+                    if !has_wildcard {
+                        out.push_str(&format!(
+                            "{}  default: {{ fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1); }}\n",
+                            ind
+                        ));
+                    }
+                    out.push_str(&format!("{}}}\n", ind));
                 }
-                if !has_wildcard {
-                    out.push_str(&format!(
-                        "{}  default: {{ fprintf(stderr, \"VEXIL UNREACHABLE MATCH\\n\"); exit(1); }}\n",
-                        ind
-                    ));
-                }
-                out.push_str(&format!("{}}}\n", ind));
             }
         }
         Stmt::Return { value, .. } => {
@@ -3946,8 +4115,16 @@ fn emit_expr_with_tries(
             ));
             format!("(_vxl_arr{}.data[_vxl_idx{}])", tid, tid)
         }
-        ExprKind::EnumVariant { enum_name, variant } => {
-            format!("vxl_{}_{}", enum_name, variant)
+        ExprKind::EnumVariant { enum_name, variant, args } => {
+            if ctx.enum_has_payloads(enum_name) {
+                let rendered: Vec<String> = args.iter().enumerate().map(|(i, a)| {
+                    let exp = ctx.enum_variant_payload_ty(enum_name, variant, i);
+                    emit_expr_with_tries(a, exp, ret_ty, ind, tmp_id, ctx, vars, pre_out)
+                }).collect();
+                format!("vxl_{}_{}({})", enum_name, variant, rendered.join(", "))
+            } else {
+                format!("vxl_{}_{}", enum_name, variant)
+            }
         }
         ExprKind::Try(inner) => {
             let inner_c = emit_expr_with_tries(inner, None, ret_ty, ind, tmp_id, ctx, vars, pre_out);
@@ -4016,6 +4193,7 @@ mod tests {
             enums: vec![EnumDecl {
                 name: "Color".into(),
                 variants: vec!["Red".into(), "Green".into(), "Blue".into()],
+                variant_payloads: vec![vec![], vec![], vec![]],
                 span: sp,
             }],
             tests: vec![],
@@ -4049,7 +4227,7 @@ mod tests {
                         scrutinee: Expr { kind: ExprKind::Var("c".into()), span: sp },
                         arms: vec![
                             MatchArm {
-                                pattern: MatchPattern::EnumVariant { enum_name: "Color".into(), variant: "Red".into() },
+                                pattern: MatchPattern::EnumVariant { enum_name: "Color".into(), variant: "Red".into() , bindings: vec![] },
                                 body: vec![Stmt::Return {
                                     value: Some(Expr {
                                         kind: ExprKind::Index {
@@ -5036,6 +5214,7 @@ mod tests {
             enums: vec![EnumDecl {
                 name: "Action".into(),
                 variants: vec!["Stop".into(), "Go".into()],
+                variant_payloads: vec![vec![], vec![]],
                 span: sp,
             }],
             tests: vec![TestDecl {
@@ -5348,16 +5527,14 @@ mod tests {
                                     scrutinee: Expr {
                                         kind: ExprKind::EnumVariant {
                                             enum_name: "Action".into(),
-                                            variant: "Stop".into(),
-                                        },
+                                            variant: "Stop".into(), args: vec![] },
                                         span: sp,
                                     },
                                     arms: vec![
                                         MatchArm {
                                             pattern: MatchPattern::EnumVariant {
                                                 enum_name: "Action".into(),
-                                                variant: "Stop".into(),
-                                            },
+                                                variant: "Stop".into(), bindings: vec![] },
                                             body: vec![Stmt::Break { span: sp }],
                                             span: sp,
                                         },

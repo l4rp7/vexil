@@ -344,6 +344,7 @@ impl<'a> Parser<'a> {
         let (name, _) = self.expect_ident("enum name");
         self.expect(&TokenKind::LBrace, "expected `{` after enum name");
         let mut variants = Vec::new();
+        let mut variant_payloads = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let before = self.pos;
             match &self.peek().kind {
@@ -351,14 +352,21 @@ impl<'a> Parser<'a> {
                     let v = s.clone();
                     self.bump();
                     variants.push(v);
-                    if self.peek().kind == TokenKind::LParen {
-                        let sp = self.peek().span;
-                        self.errors.push(ParseError {
-                            message: "tuple enum variants are not supported; expected `,` or `}` after variant name".into(),
-                            span: sp,
-                        });
-                        self.skip_balanced_parens();
+                    let mut payloads = Vec::new();
+                    if self.eat(&TokenKind::LParen) {
+                        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                            let b = self.pos;
+                            payloads.push(self.parse_type());
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            if self.pos == b {
+                                self.bump();
+                            }
+                        }
+                        self.expect(&TokenKind::RParen, "expected `)` after enum variant payload types");
                     }
+                    variant_payloads.push(payloads);
                     if !self.eat(&TokenKind::Comma) {
                         self.eat(&TokenKind::Semi);
                     }
@@ -390,7 +398,7 @@ impl<'a> Parser<'a> {
             }
         }
         let end = self.expect(&TokenKind::RBrace, "expected `}` to close enum");
-        Some(EnumDecl { name, variants, span: start.merge(end) })
+        Some(EnumDecl { name, variants, variant_payloads, span: start.merge(end) })
     }
 
     fn parse_effect_row(&mut self, effects: &mut Vec<String>, saw_pure: &mut bool) {
@@ -842,10 +850,28 @@ impl<'a> Parser<'a> {
                                     let rp_sp = self.expect(&TokenKind::RParen, "expected `)` after match pattern binding");
                                     Some((MatchPattern::ResultErr(binding), esp.merge(rp_sp)))
                                 }
-                                _ => Some((
-                                    MatchPattern::EnumVariant { enum_name, variant },
-                                    esp.merge(vsp),
-                                )),
+                                _ => {
+                                    let mut bindings = Vec::new();
+                                    let mut pat_end = vsp;
+                                    if self.eat(&TokenKind::LParen) {
+                                        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                                            let b = self.pos;
+                                            let (bind, _) = self.expect_ident("enum pattern binding");
+                                            bindings.push(bind);
+                                            if !self.eat(&TokenKind::Comma) {
+                                                break;
+                                            }
+                                            if self.pos == b {
+                                                self.bump();
+                                            }
+                                        }
+                                        pat_end = self.expect(&TokenKind::RParen, "expected `)` after enum pattern bindings");
+                                    }
+                                    Some((
+                                        MatchPattern::EnumVariant { enum_name, variant, bindings },
+                                        esp.merge(pat_end),
+                                    ))
+                                }
                             }
                         }
                         _ => {
@@ -1146,10 +1172,24 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 if self.eat(&TokenKind::ColonColon) {
-                    let (variant, vsp) = self.expect_ident("enum variant name");
+                    let (variant, mut end) = self.expect_ident("enum variant name");
+                    let mut args = Vec::new();
+                    if self.eat(&TokenKind::LParen) {
+                        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                            let b = self.pos;
+                            args.push(self.parse_expr(0));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            if self.pos == b {
+                                self.bump();
+                            }
+                        }
+                        end = self.expect(&TokenKind::RParen, "expected `)` after enum variant arguments");
+                    }
                     Expr {
-                        kind: ExprKind::EnumVariant { enum_name: name, variant },
-                        span: tok.span.merge(vsp),
+                        kind: ExprKind::EnumVariant { enum_name: name, variant, args },
+                        span: tok.span.merge(end),
                     }
                 } else if self.eat(&TokenKind::LParen) {
                     let mut args = Vec::new();
@@ -1363,7 +1403,16 @@ pub fn format_module_with_imports(m: &Module, imports: &[String], wire: bool) ->
     }
     for e in &m.enums {
         let sep = if wire { "," } else { ", " };
-        out.push_str(&format!("enum {}{{{}}}{}", e.name, e.variants.join(sep), nl));
+        let rendered: Vec<String> = e.variants.iter().enumerate().map(|(i, v)| {
+            match e.variant_payloads.get(i) {
+                Some(ts) if !ts.is_empty() => {
+                    let ts_s: Vec<String> = ts.iter().map(|t| t.display_str()).collect();
+                    format!("{}({})", v, ts_s.join(sep))
+                }
+                _ => v.clone(),
+            }
+        }).collect();
+        out.push_str(&format!("enum {}{{{}}}{}", e.name, rendered.join(sep), nl));
     }
     for imp in &m.impls {
         out.push_str(&format!("impl {}{{{}", imp.target, if wire { "" } else { "\n" }));
@@ -1543,7 +1592,14 @@ fn fmt_stmt(st: &Stmt, depth: usize, wire: bool, out: &mut String) {
             let arm_ind = if wire { String::new() } else { "\t".repeat(depth + 1) };
             for arm in arms {
                 let pat = match &arm.pattern {
-                    MatchPattern::EnumVariant { enum_name, variant } => format!("{}::{}", enum_name, variant),
+                    MatchPattern::EnumVariant { enum_name, variant, bindings } => {
+                        if bindings.is_empty() {
+                            format!("{}::{}", enum_name, variant)
+                        } else {
+                            let sep = if wire { "," } else { ", " };
+                            format!("{}::{}({})", enum_name, variant, bindings.join(sep))
+                        }
+                    }
                     MatchPattern::OptionSome(v) => format!("Some({})", v),
                     MatchPattern::OptionNone => "None".into(),
                     MatchPattern::ResultOk(v) => format!("Ok({})", v),
@@ -1631,7 +1687,15 @@ fn fmt_expr(e: &Expr, wire: bool) -> String {
         ExprKind::Index { target, index } => {
             format!("{}[{}]", fmt_expr(target, wire), fmt_expr(index, wire))
         }
-        ExprKind::EnumVariant { enum_name, variant } => format!("{}::{}", enum_name, variant),
+        ExprKind::EnumVariant { enum_name, variant, args } => {
+            if args.is_empty() {
+                format!("{}::{}", enum_name, variant)
+            } else {
+                let sep = if wire { "," } else { ", " };
+                let a: Vec<String> = args.iter().map(|x| fmt_expr(x, wire)).collect();
+                format!("{}::{}({})", enum_name, variant, a.join(sep))
+            }
+        }
         ExprKind::Try(inner) => format!("{}?", fmt_postfix_target(inner, wire)),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             let else_str = match &else_expr.kind {
@@ -1785,10 +1849,13 @@ mod tests {
         let (toks, lerrs) = vexil_lexer::tokenize(src);
         assert!(lerrs.is_empty());
         let (m, perrs) = parse(&toks);
-        assert!(!perrs.is_empty(), "expected parse errors for tuple variants & bad tokens");
-        assert!(perrs.iter().any(|e| e.message.contains("tuple enum variants")));
+        assert!(!perrs.is_empty(), "expected parse errors for bad tokens");
         assert_eq!(m.enums.len(), 2);
         assert_eq!(m.enums[0].variants, vec!["Circle", "Rect", "Point"]);
+        assert_eq!(m.enums[0].variant_payloads[0], vec![TypeExpr::Int]);
+        assert_eq!(m.enums[0].variant_payloads[1], vec![TypeExpr::Int, TypeExpr::Int]);
+        assert!(m.enums[0].variant_payloads[2].is_empty());
+        assert!(m.enums[0].has_payloads());
         assert_eq!(m.enums[1].variants, vec!["Good"]);
     }
 

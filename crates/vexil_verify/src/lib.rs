@@ -233,12 +233,12 @@ fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, pro
 }
 
 // Fast built-in interpreter for Tier-3 shrinking property fuzzer
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Val {
     Int(i64),
     Bool(bool),
     List(Vec<Val>),
-    Enum(String, String),
+    Enum(String, String, Vec<Val>),
     Void,
 }
 
@@ -249,7 +249,13 @@ fn eval_expr_rt(m: &Module, e: &Expr, env: &HashMap<String, Val>, fuel: &mut usi
         ExprKind::Int(v) => Some(Val::Int(*v)),
         ExprKind::Bool(b) => Some(Val::Bool(*b)),
         ExprKind::Var(n) => env.get(n).cloned(),
-        ExprKind::EnumVariant { enum_name, variant } => Some(Val::Enum(enum_name.clone(), variant.clone())),
+        ExprKind::EnumVariant { enum_name, variant, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr_rt(m, a, env, fuel)?);
+            }
+            Some(Val::Enum(enum_name.clone(), variant.clone(), vals))
+        }
         ExprKind::ListLit(elems) => {
             let mut vs = Vec::with_capacity(elems.len());
             for el in elems {
@@ -289,8 +295,8 @@ fn eval_expr_rt(m: &Module, e: &Expr, env: &HashMap<String, Val>, fuel: &mut usi
                 (BinOp::Ge, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a >= b)),
                 (BinOp::And, Val::Bool(a), Val::Bool(b)) => Some(Val::Bool(a && b)),
                 (BinOp::Or, Val::Bool(a), Val::Bool(b)) => Some(Val::Bool(a || b)),
-                (BinOp::Eq, Val::Enum(e1, v1), Val::Enum(e2, v2)) => Some(Val::Bool(e1 == e2 && v1 == v2)),
-                (BinOp::Ne, Val::Enum(e1, v1), Val::Enum(e2, v2)) => Some(Val::Bool(e1 != e2 || v1 != v2)),
+                (BinOp::Eq, Val::Enum(e1, v1, a1), Val::Enum(e2, v2, a2)) => Some(Val::Bool(e1 == e2 && v1 == v2 && a1 == a2)),
+                (BinOp::Ne, Val::Enum(e1, v1, a1), Val::Enum(e2, v2, a2)) => Some(Val::Bool(e1 != e2 || v1 != v2 || a1 != a2)),
                 _ => None,
             }
         }
@@ -467,16 +473,25 @@ fn eval_stmts_rt(m: &Module, stmts: &[Stmt], env: &mut HashMap<String, Val>, fue
             }
             Stmt::Match { scrutinee, arms, .. } => {
                 let sv = eval_expr_rt(m, scrutinee, env, fuel)?;
-                if let Val::Enum(se, svar) = sv {
+                if let Val::Enum(se, svar, svals) = sv {
                     for arm in arms {
+                        let mut bounds: Vec<(String, Val)> = Vec::new();
                         let matched = match &arm.pattern {
                             MatchPattern::Wildcard => true,
-                            MatchPattern::EnumVariant { enum_name, variant } => {
-                                enum_name == &se && variant == &svar
+                            MatchPattern::EnumVariant { enum_name, variant, bindings } => {
+                                if enum_name == &se && variant == &svar {
+                                    for (b, v) in bindings.iter().zip(svals.iter()) {
+                                        if b != "_" { bounds.push((b.clone(), v.clone())); }
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
                             }
                             _ => false,
                         };
                         if matched {
+                            for (k, v) in bounds { env.insert(k, v); }
                             if let Some(v) = eval_stmts_rt(m, &arm.body, env, fuel) {
                                 if !matches!(v, Val::Void) { return Some(v); }
                             }

@@ -624,6 +624,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut structs_set = HashSet::new();
     let mut enums_set = HashSet::new();
     let mut enum_variants: HashMap<String, Vec<String>> = HashMap::new();
+    let mut enum_payloads: HashMap<(String, String), Vec<Ty>> = HashMap::new();
     let mut diagnostics = Vec::new();
 
     for s in &m.structs {
@@ -679,6 +680,24 @@ pub fn check_module(m: &Module) -> CheckResult {
             }
         }
         enum_variants.insert(e.name.clone(), dedup_variants);
+    }
+    for e in &m.enums {
+        for (vi, v) in e.variants.iter().enumerate() {
+            let mut ptys = Vec::new();
+            if let Some(raw_ptys) = e.variant_payloads.get(vi) {
+                for pty in raw_ptys {
+                    let ty = match Ty::from_ast(pty, &structs_set, &enums_set) {
+                        Ok(t) => t,
+                        Err(msg) => {
+                            let (code, cm) = split_type_err(msg);
+                            Ty::Poison(push_diag(&mut diagnostics, code, cm, e.span))
+                        }
+                    };
+                    ptys.push(ty);
+                }
+            }
+            enum_payloads.insert((e.name.clone(), v.clone()), ptys);
+        }
     }
 
     let mut struct_fields: HashMap<String, HashMap<String, Ty>> = HashMap::new();
@@ -842,6 +861,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut checker = Checker {
         struct_fields,
         enum_variants,
+        enum_payloads,
         fn_sigs,
         diagnostics,
         total_cascades: 0,
@@ -880,6 +900,7 @@ pub fn check_module(m: &Module) -> CheckResult {
 struct Checker {
     struct_fields: HashMap<String, HashMap<String, Ty>>,
     enum_variants: HashMap<String, Vec<String>>,
+    enum_payloads: HashMap<(String, String), Vec<Ty>>,
     fn_sigs: HashMap<String, FnSig>,
     diagnostics: Vec<Diagnostic>,
     total_cascades: usize,
@@ -1016,7 +1037,7 @@ impl Checker {
                 MatchPattern::OptionNone => has_none = true,
                 MatchPattern::ResultOk(_) => has_ok = true,
                 MatchPattern::ResultErr(_) => has_err = true,
-                MatchPattern::EnumVariant { enum_name, variant } => {
+                MatchPattern::EnumVariant { enum_name, variant, .. } => {
                     if inferred_enum.is_none() {
                         inferred_enum = Some(enum_name.as_str());
                     }
@@ -1665,6 +1686,7 @@ impl Checker {
                             let mut covered: HashSet<String> = HashSet::new();
                             let mut has_wildcard = false;
                             for arm in arms {
+                                let mut env_arm = env.clone();
                                 match &arm.pattern {
                                     MatchPattern::Wildcard => {
                                         if has_wildcard {
@@ -1682,7 +1704,7 @@ impl Checker {
                                         }
                                         has_wildcard = true;
                                     }
-                                    MatchPattern::EnumVariant { enum_name, variant } => {
+                                    MatchPattern::EnumVariant { enum_name, variant, bindings } => {
                                         if has_wildcard {
                                             self.emit(
                                                 "VXL-M005",
@@ -1701,12 +1723,40 @@ impl Checker {
                                                 format!("enum `{}` has no variant `{}`", ename, variant),
                                                 arm.span,
                                             );
-                                        } else if !covered.insert(variant.clone()) {
-                                            self.emit(
-                                                "VXL-M004",
-                                                format!("duplicate match arm for `{}::{}`", ename, variant),
-                                                arm.span,
-                                            );
+                                        } else {
+                                            if !covered.insert(variant.clone()) {
+                                                self.emit(
+                                                    "VXL-M004",
+                                                    format!("duplicate match arm for `{}::{}`", ename, variant),
+                                                    arm.span,
+                                                );
+                                            }
+                                            let expected = self.enum_payloads
+                                                .get(&(enum_name.clone(), variant.clone()))
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            if bindings.len() != expected.len() {
+                                                self.emit(
+                                                    "VXL-T011",
+                                                    format!("pattern `{}::{}` expects {} binding(s), found {}", enum_name, variant, expected.len(), bindings.len()),
+                                                    arm.span,
+                                                );
+                                            }
+                                            for (b, ty) in bindings.iter().zip(expected.iter()) {
+                                                if b != "_" && b != "<error>" {
+                                                    env_arm.insert(
+                                                        b.clone(),
+                                                        VarInfo {
+                                                            ty: ty.clone(),
+                                                            ownership: Ownership::Let,
+                                                            moved: false,
+                                                            closed: false,
+                                                            joined: false,
+                                                            decl_span: arm.span,
+                                                        },
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     _ => {
@@ -1717,7 +1767,6 @@ impl Checker {
                                         );
                                     }
                                 }
-                                let mut env_arm = env.clone();
                                 self.check_stmts(&arm.body, &mut env_arm, ret_ty, allowed_effects);
                                 self.check_inner_unjoined_tasks(&outer_keys, &env_arm);
                                 let arm_div = self.stmts_definitely_return(&arm.body);
@@ -2801,26 +2850,59 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::EnumVariant { enum_name, variant } => {
+            ExprKind::EnumVariant { enum_name, variant, args } => {
                 if enum_name == "<error>" || variant == "<error>" {
+                    self.check_unused_args(args, env, ret_ty, allowed_effects);
                     return Ty::Poison(usize::MAX);
                 }
                 match self.enum_variants.get(enum_name) {
-                    Some(variants) => {
-                        if variants.iter().any(|v| v == variant) {
-                            Ty::Enum(enum_name.clone())
-                        } else {
-                            let id = self.emit(
-                                "VXL-N004",
-                                format!("enum `{}` has no variant `{}`", enum_name, variant),
+                    Some(variants) if variants.iter().any(|v| v == variant) => {
+                        let expected = self.enum_payloads
+                            .get(&(enum_name.clone(), variant.clone()))
+                            .cloned()
+                            .unwrap_or_default();
+                        if args.len() != expected.len() {
+                            self.check_unused_args(args, env, ret_ty, allowed_effects);
+                            self.emit(
+                                "VXL-T011",
+                                format!(
+                                    "`{}::{}` expects {} args, found {}",
+                                    enum_name, variant, expected.len(), args.len()
+                                ),
                                 expr.span,
                             );
-                            Ty::Poison(id)
+                        } else {
+                            for (arg, exp_ty) in args.iter().zip(expected.iter()) {
+                                let at = self.check_expr(arg, env, ret_ty, allowed_effects);
+                                if !at.is_poison() && !exp_ty.is_poison() && !matches_with_lit(&at, exp_ty, arg) {
+                                    self.emit(
+                                        "VXL-T012",
+                                        format!(
+                                            "arg to `{}::{}`: expected `{}`, found `{}`",
+                                            enum_name, variant, exp_ty.display_str(), at.display_str()
+                                        ),
+                                        arg.span,
+                                    );
+                                }
+                            }
                         }
+                        Ty::Enum(enum_name.clone())
+                    }
+                    Some(_) => {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        Ty::Poison(self.emit(
+                            "VXL-N004",
+                            format!("enum `{}` has no variant `{}`", enum_name, variant),
+                            expr.span,
+                        ))
                     }
                     None => {
-                        let id = self.emit("VXL-T001", format!("unknown enum `{}`", enum_name), expr.span);
-                        Ty::Poison(id)
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        Ty::Poison(self.emit(
+                            "VXL-T001",
+                            format!("unknown enum `{}`", enum_name),
+                            expr.span,
+                        ))
                     }
                 }
             }
@@ -3025,6 +3107,14 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
     }
     let mut fn_rets: HashMap<String, TypeExpr> = HashMap::new();
     for f in &module.functions { fn_rets.insert(f.name.clone(), f.ret_ty.clone()); }
+    let mut enum_payloads_ast: HashMap<(String, String), Vec<TypeExpr>> = HashMap::new();
+    for e in &module.enums {
+        for (vi, v) in e.variants.iter().enumerate() {
+            if let Some(pts) = e.variant_payloads.get(vi) {
+                enum_payloads_ast.insert((e.name.clone(), v.clone()), pts.clone());
+            }
+        }
+    }
 
     fn infer_ty(
         e: &Expr,
@@ -3097,6 +3187,7 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
                 rewrite_expr(index, env, struct_fields, fn_rets);
             }
             ExprKind::StructInit { fields, .. } => { for (_, fe) in fields { rewrite_expr(fe, env, struct_fields, fn_rets); } }
+            ExprKind::EnumVariant { args, .. } => { for a in args { rewrite_expr(a, env, struct_fields, fn_rets); } }
             ExprKind::ListLit(xs) => { for x in xs { rewrite_expr(x, env, struct_fields, fn_rets); } }
             ExprKind::Try(inner) => rewrite_expr(inner, env, struct_fields, fn_rets),
             ExprKind::IfExpr { cond, then_expr, else_expr } => {
@@ -3113,6 +3204,7 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
         env: &mut HashMap<String, TypeExpr>,
         struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
         fn_rets: &HashMap<String, TypeExpr>,
+        enum_payloads_ast: &HashMap<(String, String), Vec<TypeExpr>>,
     ) {
         for st in stmts.iter_mut() {
             match st {
@@ -3132,18 +3224,18 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
                 Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 Stmt::If { cond, then_body, else_body, .. } => {
                     rewrite_expr(cond, env, struct_fields, fn_rets);
-                    let mut te = env.clone(); rewrite_stmts(then_body, &mut te, struct_fields, fn_rets);
-                    let mut ee = env.clone(); rewrite_stmts(else_body, &mut ee, struct_fields, fn_rets);
+                    let mut te = env.clone(); rewrite_stmts(then_body, &mut te, struct_fields, fn_rets, enum_payloads_ast);
+                    let mut ee = env.clone(); rewrite_stmts(else_body, &mut ee, struct_fields, fn_rets, enum_payloads_ast);
                 }
                 Stmt::While { cond, body, .. } => {
                     rewrite_expr(cond, env, struct_fields, fn_rets);
-                    let mut be = env.clone(); rewrite_stmts(body, &mut be, struct_fields, fn_rets);
+                    let mut be = env.clone(); rewrite_stmts(body, &mut be, struct_fields, fn_rets, enum_payloads_ast);
                 }
                 Stmt::ForRange { var, start, end, body, .. } => {
                     rewrite_expr(start, env, struct_fields, fn_rets);
                     rewrite_expr(end, env, struct_fields, fn_rets);
                     let mut be = env.clone(); be.insert(var.clone(), TypeExpr::Int);
-                    rewrite_stmts(body, &mut be, struct_fields, fn_rets);
+                    rewrite_stmts(body, &mut be, struct_fields, fn_rets, enum_payloads_ast);
                 }
                 Stmt::ForIn { var, iter, body, .. } => {
                     rewrite_expr(iter, env, struct_fields, fn_rets);
@@ -3151,19 +3243,27 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
                     if let Some(TypeExpr::Named(ref n, ref args)) = infer_ty(iter, env, struct_fields, fn_rets) {
                         if n == "List" && !args.is_empty() { be.insert(var.clone(), args[0].clone()); }
                     }
-                    rewrite_stmts(body, &mut be, struct_fields, fn_rets);
+                    rewrite_stmts(body, &mut be, struct_fields, fn_rets, enum_payloads_ast);
                 }
                 Stmt::Guard { cond, else_stmt, .. } => {
                     rewrite_expr(cond, env, struct_fields, fn_rets);
                     let mut ge = env.clone();
-                    rewrite_stmts(std::slice::from_mut(else_stmt.as_mut()), &mut ge, struct_fields, fn_rets);
+                    rewrite_stmts(std::slice::from_mut(else_stmt.as_mut()), &mut ge, struct_fields, fn_rets, enum_payloads_ast);
                 }
                 Stmt::Match { scrutinee, arms, .. } => {
                     rewrite_expr(scrutinee, env, struct_fields, fn_rets);
                     let scr_ty = infer_ty(scrutinee, env, struct_fields, fn_rets);
                     for arm in arms {
                         let mut ae = env.clone();
-                        if let Some(TypeExpr::Named(ref n, ref targs)) = scr_ty {
+                        if let MatchPattern::EnumVariant { enum_name, variant, bindings } = &arm.pattern {
+                            if let Some(pts) = enum_payloads_ast.get(&(enum_name.clone(), variant.clone())) {
+                                for (b, ty) in bindings.iter().zip(pts.iter()) {
+                                    if b != "_" {
+                                        ae.insert(b.clone(), ty.clone());
+                                    }
+                                }
+                            }
+                        } else if let Some(TypeExpr::Named(ref n, ref targs)) = scr_ty {
                             match &arm.pattern {
                                 MatchPattern::OptionSome(v) if n == "Option" && !targs.is_empty() => {
                                     ae.insert(v.clone(), targs[0].clone());
@@ -3177,7 +3277,7 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
                                 _ => {}
                             }
                         }
-                        rewrite_stmts(&mut arm.body, &mut ae, struct_fields, fn_rets);
+                        rewrite_stmts(&mut arm.body, &mut ae, struct_fields, fn_rets, enum_payloads_ast);
                     }
                 }
             }
@@ -3189,11 +3289,11 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
         for p in &f.params { env.insert(p.name.clone(), p.ty.clone()); }
         for c in &mut f.pre_conds { rewrite_expr(c, &env, &struct_fields, &fn_rets); }
         for c in &mut f.post_conds { rewrite_expr(c, &env, &struct_fields, &fn_rets); }
-        rewrite_stmts(&mut f.body, &mut env, &struct_fields, &fn_rets);
+        rewrite_stmts(&mut f.body, &mut env, &struct_fields, &fn_rets, &enum_payloads_ast);
     }
     for t in &mut module.tests {
         let mut env = HashMap::new();
-        rewrite_stmts(&mut t.body, &mut env, &struct_fields, &fn_rets);
+        rewrite_stmts(&mut t.body, &mut env, &struct_fields, &fn_rets, &enum_payloads_ast);
     }
 }
 

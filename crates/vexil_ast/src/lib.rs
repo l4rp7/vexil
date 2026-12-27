@@ -70,7 +70,14 @@ pub struct StructDecl {
 pub struct EnumDecl {
     pub name: String,
     pub variants: Vec<String>,
+    pub variant_payloads: Vec<Vec<TypeExpr>>,
     pub span: Span,
+}
+
+impl EnumDecl {
+    pub fn has_payloads(&self) -> bool {
+        self.variant_payloads.iter().any(|p| !p.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +121,7 @@ pub enum MatchPattern {
     EnumVariant {
         enum_name: String,
         variant: String,
+        bindings: Vec<String>,
     },
     OptionSome(String),
     OptionNone,
@@ -299,6 +307,7 @@ pub enum ExprKind {
     EnumVariant {
         enum_name: String,
         variant: String,
+        args: Vec<Expr>,
     },
     Try(Box<Expr>), // expr?
     IfExpr {
@@ -427,9 +436,15 @@ fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String], depth: usize) -> u64
             h = hash_expr_alpha(h, index, env, depth + 1);
             fnv1a_mix(h, b")")
         }
-        ExprKind::EnumVariant { enum_name, variant } => {
+        ExprKind::EnumVariant { enum_name, variant, args } => {
             h = fnv1a_mix_len_str(fnv1a_mix(h, b"EV:"), enum_name);
-            fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant)
+            h = fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant);
+            h = fnv1a_mix(h, &(args.len() as u64).to_le_bytes());
+            for a in args {
+                h = hash_expr_alpha(h, a, env, depth + 1);
+                h = fnv1a_mix(h, b",");
+            }
+            h
         }
         ExprKind::Try(inner) => hash_expr_alpha(fnv1a_mix(h, b"?"), inner, env, depth + 1),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
@@ -557,9 +572,13 @@ fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>, depth: us
                 for arm in arms {
                     let mark = env.len();
                     match &arm.pattern {
-                        MatchPattern::EnumVariant { enum_name, variant } => {
+                        MatchPattern::EnumVariant { enum_name, variant, bindings } => {
                             h = fnv1a_mix_len_str(fnv1a_mix(h, b"ARM:"), enum_name);
                             h = fnv1a_mix_len_str(fnv1a_mix(h, b"::"), variant);
+                            h = fnv1a_mix(h, &(bindings.len() as u64).to_le_bytes());
+                            for b in bindings {
+                                env.push(b.clone());
+                            }
                         }
                         MatchPattern::OptionSome(binding) => {
                             h = fnv1a_mix(h, b"ARM:SOME");

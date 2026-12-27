@@ -564,7 +564,7 @@ enum ReplVal {
     Bool(bool),
     Str(String),
     List(Vec<ReplVal>),
-    Enum(String, String),
+    Enum(String, String, Vec<ReplVal>),
     Struct(String, BTreeMap<String, ReplVal>),
     Option(Option<Box<ReplVal>>),
     Result(Result<Box<ReplVal>, Box<ReplVal>>),
@@ -582,7 +582,14 @@ impl ReplVal {
                 let parts: Vec<String> = xs.iter().map(|x| x.display()).collect();
                 format!("[{}]", parts.join(", "))
             }
-            ReplVal::Enum(e, v) => format!("{}::{}", e, v),
+            ReplVal::Enum(e, v, args) => {
+                if args.is_empty() {
+                    format!("{}::{}", e, v)
+                } else {
+                    let s: Vec<String> = args.iter().map(|a| a.display()).collect();
+                    format!("{}::{}({})", e, v, s.join(", "))
+                }
+            }
             ReplVal::Struct(name, fields) => {
                 let parts: Vec<String> = fields
                     .iter()
@@ -642,8 +649,12 @@ fn eval_expr_rt(
                     .ok_or_else(|| EvalErr::Runtime(format!("unbound variable `{}`", n)))
             }
         }
-        ExprKind::EnumVariant { enum_name, variant } => {
-            Ok(ReplVal::Enum(enum_name.clone(), variant.clone()))
+        ExprKind::EnumVariant { enum_name, variant, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr_rt(m, a, env, fuel, printed)?);
+            }
+            Ok(ReplVal::Enum(enum_name.clone(), variant.clone(), vals))
         }
         ExprKind::StructInit { ty_name, fields } => {
             let mut map = BTreeMap::new();
@@ -657,7 +668,7 @@ fn eval_expr_rt(
             let rv = eval_expr_rt(m, receiver, env, fuel, printed)?;
             let ty_name = match &rv {
                 ReplVal::Struct(n, _) => n.clone(),
-                ReplVal::Enum(n, _) => n.clone(),
+                ReplVal::Enum(n, _, _) => n.clone(),
                 _ => return Err(EvalErr::Runtime(format!("method `.{}` called on non-nominal value", method))),
             };
             let mangled = format!("{}__{}", ty_name, method);
@@ -775,11 +786,11 @@ fn eval_expr_rt(
                 (BinOp::Ne, ReplVal::Bool(a), ReplVal::Bool(b)) => Ok(ReplVal::Bool(a != b)),
                 (BinOp::Eq, ReplVal::Str(a), ReplVal::Str(b)) => Ok(ReplVal::Bool(a == b)),
                 (BinOp::Ne, ReplVal::Str(a), ReplVal::Str(b)) => Ok(ReplVal::Bool(a != b)),
-                (BinOp::Eq, ReplVal::Enum(e1, v1), ReplVal::Enum(e2, v2)) => {
-                    Ok(ReplVal::Bool(e1 == e2 && v1 == v2))
+                (BinOp::Eq, ReplVal::Enum(e1, v1, a1), ReplVal::Enum(e2, v2, a2)) => {
+                    Ok(ReplVal::Bool(e1 == e2 && v1 == v2 && a1 == a2))
                 }
-                (BinOp::Ne, ReplVal::Enum(e1, v1), ReplVal::Enum(e2, v2)) => {
-                    Ok(ReplVal::Bool(e1 != e2 || v1 != v2))
+                (BinOp::Ne, ReplVal::Enum(e1, v1, a1), ReplVal::Enum(e2, v2, a2)) => {
+                    Ok(ReplVal::Bool(e1 != e2 || v1 != v2 || a1 != a2))
                 }
                 _ => Err(EvalErr::Unsupported),
             }
@@ -1105,29 +1116,36 @@ fn eval_stmts_rt(
             } => {
                 let sv = eval_expr_rt(m, scrutinee, env, fuel, printed)?;
                 for arm in arms {
-                    let mut bound: Option<(String, ReplVal)> = None;
+                    let mut bounds: Vec<(String, ReplVal)> = Vec::new();
                     let matched = match (&sv, &arm.pattern) {
                         (_, MatchPattern::Wildcard) => true,
-                        (ReplVal::Enum(se, svar), MatchPattern::EnumVariant { enum_name, variant }) => {
-                            enum_name == se && variant == svar
+                        (ReplVal::Enum(se, svar, svals), MatchPattern::EnumVariant { enum_name, variant, bindings }) => {
+                            if enum_name == se && variant == svar {
+                                for (b, v) in bindings.iter().zip(svals.iter()) {
+                                    if b != "_" { bounds.push((b.clone(), v.clone())); }
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         }
                         (ReplVal::Option(Some(v)), MatchPattern::OptionSome(name)) => {
-                            if name != "_" { bound = Some((name.clone(), (**v).clone())); }
+                            if name != "_" { bounds.push((name.clone(), (**v).clone())); }
                             true
                         }
                         (ReplVal::Option(None), MatchPattern::OptionNone) => true,
                         (ReplVal::Result(Ok(v)), MatchPattern::ResultOk(name)) => {
-                            if name != "_" { bound = Some((name.clone(), (**v).clone())); }
+                            if name != "_" { bounds.push((name.clone(), (**v).clone())); }
                             true
                         }
                         (ReplVal::Result(Err(e)), MatchPattern::ResultErr(name)) => {
-                            if name != "_" { bound = Some((name.clone(), (**e).clone())); }
+                            if name != "_" { bounds.push((name.clone(), (**e).clone())); }
                             true
                         }
                         _ => false,
                     };
                     if matched {
-                        if let Some((k, v)) = bound {
+                        for (k, v) in bounds {
                             env.insert(k, v);
                         }
                         match eval_stmts_rt(m, &arm.body, env, fuel, printed)? {

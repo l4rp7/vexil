@@ -220,8 +220,8 @@ fn is_pure_expr(e: &Expr) -> bool {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::Var(_)
-        | ExprKind::EnumVariant { .. } => true,
+        | ExprKind::Var(_) => true,
+        ExprKind::EnumVariant { args, .. } => args.iter().all(is_pure_expr),
         ExprKind::Unary { expr, .. } | ExprKind::Field { target: expr, .. } => is_pure_expr(expr),
         ExprKind::Binary { op, lhs, rhs } => {
             !matches!(op, BinOp::Div | BinOp::Mod) && is_pure_expr(lhs) && is_pure_expr(rhs)

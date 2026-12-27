@@ -114,6 +114,8 @@ impl StructLayout {
 #[derive(Clone, Debug)]
 struct EnumLayout {
     variants: Vec<String>,
+    has_payloads: bool,
+    payloads: Vec<Vec<WasmVal>>,
 }
 
 impl EnumLayout {
@@ -134,12 +136,14 @@ impl TypeTables {
     fn build(m: &Module) -> Self {
         let mut tables = TypeTables::default();
 
-        // 1. Register unit enums
+        // 1. Register enums
         for ed in &m.enums {
             let id = tables.enums.len() as u32;
             tables.enum_by_name.insert(ed.name.clone(), id);
             tables.enums.push(EnumLayout {
                 variants: ed.variants.clone(),
+                has_payloads: ed.has_payloads(),
+                payloads: vec![Vec::new(); ed.variants.len()],
             });
         }
 
@@ -189,6 +193,23 @@ impl TypeTables {
             }
             let total_size = ((fields.len() as u32) * 8).max(8);
             tables.structs.push(StructLayout { fields, total_size });
+        }
+
+        // 3. Resolve algebraic enum payload WasmVals now that structs & enums are registered
+        for ed in &m.enums {
+            if let Some(&eid) = tables.enum_by_name.get(&ed.name) {
+                let mut resolved = Vec::with_capacity(ed.variants.len());
+                for vi in 0..ed.variants.len() {
+                    let mut vals = Vec::new();
+                    if let Some(p_tys) = ed.variant_payloads.get(vi) {
+                        for ty in p_tys {
+                            vals.push(wasm_param_ty(ty, &tables).unwrap_or(WasmVal::Any));
+                        }
+                    }
+                    resolved.push(vals);
+                }
+                tables.enums[eid as usize].payloads = resolved;
+            }
         }
 
         tables
@@ -735,7 +756,7 @@ fn infer_expr_val(
                 None
             }
         }
-        ExprKind::EnumVariant { enum_name, variant } => {
+        ExprKind::EnumVariant { enum_name, variant, .. } => {
             tables
                 .lookup_enum_variant(enum_name, variant)
                 .map(|(eid, _)| WasmVal::Enum(eid))
@@ -881,8 +902,15 @@ fn expr_supported(
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
         ExprKind::Var(n) => scopes.get(n).is_some() || n == "None",
-        ExprKind::EnumVariant { enum_name, variant } => {
-            tables.lookup_enum_variant(enum_name, variant).is_some()
+        ExprKind::EnumVariant { enum_name, variant, args } => {
+            if let Some((eid, tag)) = tables.lookup_enum_variant(enum_name, variant) {
+                let p_vals = &tables.enums[eid as usize].payloads[tag as usize];
+                args.len() == p_vals.len()
+                    && !p_vals.iter().any(|v| matches!(v, WasmVal::Any))
+                    && args.iter().all(|a| expr_supported(a, scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io))
+            } else {
+                false
+            }
         }
         ExprKind::StructInit { ty_name, fields } => {
             let sid = match tables.struct_id(ty_name) {
@@ -1097,7 +1125,8 @@ fn expr_supported(
                 ) => true,
                 (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, WasmVal::F64) => true,
                 (BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or, WasmVal::I32) => true,
-                (BinOp::Eq | BinOp::Ne, WasmVal::Str | WasmVal::Enum(_)) => true,
+                (BinOp::Eq | BinOp::Ne, WasmVal::Str) => true,
+                (BinOp::Eq | BinOp::Ne, WasmVal::Enum(eid)) => !tables.enums[eid as usize].has_payloads,
                 _ => false,
             }
         }
@@ -1447,22 +1476,33 @@ fn stmts_supported(
                         Some(WasmVal::Enum(eid)) => {
                             let mut all_ok = true;
                             for arm in arms {
+                                scopes.push();
                                 let pat_ok = match &arm.pattern {
                                     MatchPattern::Wildcard => true,
-                                    MatchPattern::EnumVariant { enum_name, variant } => {
-                                        matches!(
-                                            tables.lookup_enum_variant(enum_name, variant),
-                                            Some((peid, _)) if peid == eid
-                                        )
+                                    MatchPattern::EnumVariant { enum_name, variant, bindings } => {
+                                        if let Some((peid, tag)) = tables.lookup_enum_variant(enum_name, variant) {
+                                            if peid == eid {
+                                                let p_vals = &tables.enums[eid as usize].payloads[tag as usize];
+                                                if bindings.len() == p_vals.len() && !p_vals.iter().any(|v| matches!(v, WasmVal::Any)) {
+                                                    for (b, ty) in bindings.iter().zip(p_vals.iter()) {
+                                                        if b != "_" {
+                                                            scopes.bind(b.clone(), ty.clone());
+                                                        }
+                                                    }
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
                                     }
                                     _ => false,
                                 };
-                                if !pat_ok {
-                                    all_ok = false;
-                                    break;
-                                }
-                                scopes.push();
-                                let b_ok = stmts_supported(
+                                let b_ok = pat_ok && stmts_supported(
                                     &arm.body,
                                     scopes,
                                     allowed_fns,
@@ -1678,6 +1718,16 @@ fn scan_expr_needs(
                     pool,
                     needs,
                 );
+            }
+        }
+        ExprKind::EnumVariant { enum_name, args, .. } => {
+            if let Some(eid) = tables.enum_id(enum_name) {
+                if tables.enums[eid as usize].has_payloads {
+                    needs.uses_heap = true;
+                }
+            }
+            for a in args {
+                scan_expr_needs(a, scopes, fn_ret_tys, tables, effective_target, pool, needs);
             }
         }
         ExprKind::Field { target, .. } => {
@@ -2153,6 +2203,18 @@ fn scan_stmts_needs(
                             if b != "_" =>
                         {
                             scopes.bind(b.clone(), (**err).clone());
+                        }
+                        (Some(WasmVal::Enum(eid)), MatchPattern::EnumVariant { enum_name, variant, bindings }) => {
+                            if let Some((peid, tag)) = tables.lookup_enum_variant(enum_name, variant) {
+                                if peid == *eid {
+                                    let p_vals = &tables.enums[*eid as usize].payloads[tag as usize];
+                                    for (b, ty) in bindings.iter().zip(p_vals.iter()) {
+                                        if b != "_" {
+                                            scopes.bind(b.clone(), ty.clone());
+                                        }
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -5381,7 +5443,7 @@ impl FuncEmitter {
                     WasmVal::I64
                 }
             }
-            ExprKind::EnumVariant { enum_name, variant } => tables
+            ExprKind::EnumVariant { enum_name, variant, .. } => tables
                 .lookup_enum_variant(enum_name, variant)
                 .map(|(eid, _)| WasmVal::Enum(eid))
                 .unwrap_or(WasmVal::I32),
@@ -5883,15 +5945,31 @@ impl FuncEmitter {
                 self.pop_scope();
                 Ok(())
             }
-            MatchPattern::EnumVariant { enum_name, variant } => {
-                let (_, tag) = tables
+            MatchPattern::EnumVariant { enum_name, variant, bindings } => {
+                let (eid, tag) = tables
                     .lookup_enum_variant(enum_name, variant)
                     .ok_or_else(|| format!("unknown enum variant `{}::{}`", enum_name, variant))?;
+                let layout = &tables.enums[eid as usize];
                 emit_local_get(scrut_idx, &mut self.ops);
+                if layout.has_payloads {
+                    self.ops.push(0x28);
+                    emit_memarg(2, 0, &mut self.ops);
+                }
                 emit_i32_const(tag, &mut self.ops);
                 self.ops.push(0x46); // i32.eq
                 self.push_if(0x40);
                 self.push_scope();
+                if layout.has_payloads {
+                    let p_vals = &layout.payloads[tag as usize];
+                    for (i, b) in bindings.iter().enumerate() {
+                        if b != "_" {
+                            let b_idx = self.bind_local(b, p_vals[i].clone());
+                            emit_local_get(scrut_idx, &mut self.ops);
+                            emit_field_load(&p_vals[i], (8 + i * 8) as u32, &mut self.ops);
+                            emit_local_set(b_idx, &mut self.ops);
+                        }
+                    }
+                }
                 self.emit_stmts(
                     &first.body,
                     fn_indices,
@@ -6098,11 +6176,31 @@ impl FuncEmitter {
                     return Err(format!("unknown var `{}`", n));
                 }
             }
-            ExprKind::EnumVariant { enum_name, variant } => {
-                let (_, tag) = tables
+            ExprKind::EnumVariant { enum_name, variant, args } => {
+                let (eid, tag) = tables
                     .lookup_enum_variant(enum_name, variant)
                     .ok_or_else(|| format!("unknown enum variant `{}::{}`", enum_name, variant))?;
-                emit_i32_const(tag, &mut self.ops);
+                let layout = &tables.enums[eid as usize];
+                if !layout.has_payloads {
+                    emit_i32_const(tag, &mut self.ops);
+                } else {
+                    let alloc_idx = helpers.alloc.ok_or("missing __vexil_alloc helper")?;
+                    let p_vals = &layout.payloads[tag as usize];
+                    let ptr_local = self.alloc_local(WasmVal::I32);
+                    emit_i32_const((8 + p_vals.len() * 8) as i32, &mut self.ops);
+                    emit_call(alloc_idx, &mut self.ops);
+                    emit_local_set(ptr_local, &mut self.ops);
+                    emit_local_get(ptr_local, &mut self.ops);
+                    emit_i32_const(tag, &mut self.ops);
+                    self.ops.push(0x36);
+                    emit_memarg(2, 0, &mut self.ops);
+                    for (i, (arg, ty)) in args.iter().zip(p_vals.iter()).enumerate() {
+                        emit_local_get(ptr_local, &mut self.ops);
+                        self.emit_expr(arg, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                        emit_field_store(ty, (8 + i * 8) as u32, &mut self.ops);
+                    }
+                    emit_local_get(ptr_local, &mut self.ops);
+                }
             }
             ExprKind::StructInit { ty_name, fields } => {
                 let sid = tables
@@ -7720,6 +7818,7 @@ mod tests {
             enums: vec![EnumDecl {
                 name: "Axis".into(),
                 variants: vec!["X".into(), "Y".into()],
+                variant_payloads: vec![vec![], vec![]],
                 span: sp,
             }],
             tests: vec![],
@@ -7784,8 +7883,7 @@ mod tests {
                             MatchArm {
                                 pattern: MatchPattern::EnumVariant {
                                     enum_name: "Axis".into(),
-                                    variant: "X".into(),
-                                },
+                                    variant: "X".into(), bindings: vec![] },
                                 body: vec![Stmt::Return {
                                     value: Some(ex(ExprKind::Field {
                                         target: Box::new(ex(ExprKind::Field {

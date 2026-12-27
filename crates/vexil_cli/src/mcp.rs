@@ -716,4 +716,100 @@ fn main() @[io] -> int {
         vexil_codegen_wasm::validate_wasm_binary(&wasm).expect("wasi valid");
     }
 
+
+    #[test]
+    fn b02_e2e_c11_and_wasm_algebraic_enum_payloads() {
+        let src = r#"
+type Pt { x: int; y: int; }
+enum Shape { Circle(int), Rect(int, int), At(Pt), Unit }
+
+impl Shape {
+    fn score(self) -> int {
+        match self {
+            Shape::Circle(r) => { return r * r * 3; }
+            Shape::Rect(w, h) => { return w * h; }
+            Shape::At(p) => { return p.x + p.y; }
+            Shape::Unit => { return 0; }
+        }
+    }
+}
+
+fn main() -> int @[io] {
+    let c = Shape::Circle(5);
+    let r = Shape::Rect(3, 4);
+    let a = Shape::At(new Pt { x: 10, y: 20 });
+    let u = Shape::Unit;
+    let total = c.score() + r.score() + a.score() + u.score();
+    println(int_to_str(total));
+    return 0;
+}
+"#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lex errors: {:?}", lerrs);
+        let (mut m, perrs) = vexil_parser::parse(&toks);
+        assert!(perrs.is_empty(), "parse errors: {:?}", perrs);
+        let ck = vexil_typeck::check_module(&m);
+        assert!(ck.diagnostics.is_empty(), "typeck errors: {:?}", ck.diagnostics);
+        vexil_typeck::desugar_impls_and_methods(&mut m);
+        let decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+
+        // 1. C11 compile & run with -Wall -Wextra -Werror
+        let c_code = vexil_codegen_c::emit_c(&m, &decs, false);
+        let pid = std::process::id();
+        let c_path = std::env::temp_dir().join(format!("vxl_b02_{}.c", pid));
+        let bin_path = std::env::temp_dir().join(format!("vxl_b02_{}", pid));
+        std::fs::write(&c_path, &c_code).unwrap();
+        let comp = std::process::Command::new("gcc")
+            .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-o"])
+            .arg(&bin_path)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("gcc");
+        assert!(comp.status.success(), "gcc failed:\n{}\nC:\n{}", String::from_utf8_lossy(&comp.stderr), c_code);
+        let run_c = std::process::Command::new(&bin_path).output().expect("run c");
+        assert!(run_c.status.success());
+        let out_c = String::from_utf8_lossy(&run_c.stdout).trim().to_string();
+        assert_eq!(out_c, "117", "expected 75 + 12 + 30 + 0 = 117");
+        let _ = std::fs::remove_file(&c_path);
+        let _ = std::fs::remove_file(&bin_path);
+
+        // 2. WASM/WASI compile, validate, and run with Node WASI
+        let w_bytes = vexil_codegen_wasm::emit_wasm_with_target(&m, vexil_codegen_wasm::WasmTarget::Wasi)
+            .expect("wasm emit failed");
+        let wasm_path = std::env::temp_dir().join(format!("vxl_b02_{}.wasm", pid));
+        let js_path = std::env::temp_dir().join(format!("vxl_b02_{}.mjs", pid));
+        std::fs::write(&wasm_path, &w_bytes).unwrap();
+        let js = format!(
+            "import fs from 'fs'; import {{ WASI }} from 'wasi';\nconst wasi = new WASI({{ version: 'preview1', args: [], env: {{}} }});\nconst mod = await WebAssembly.compile(fs.readFileSync({:?}));\nconst inst = await WebAssembly.instantiate(mod, {{ wasi_snapshot_preview1: wasi.wasiImport }});\nwasi.start(inst);\n",
+            wasm_path.to_string_lossy()
+        );
+        std::fs::write(&js_path, js).unwrap();
+        let run_w = std::process::Command::new("node").arg(&js_path).output().expect("node wasi");
+        assert!(run_w.status.success(), "node wasi failed: {}", String::from_utf8_lossy(&run_w.stderr));
+        let out_w = String::from_utf8_lossy(&run_w.stdout).trim().to_string();
+        assert_eq!(out_w, out_c, "C11 vs WASI stdout mismatch");
+        let _ = std::fs::remove_file(&wasm_path);
+        let _ = std::fs::remove_file(&js_path);
+
+        // 3. Negative typeck checks (arity + type mismatch)
+        let bad_src = r#"
+enum E { A(int), B }
+fn main() -> int {
+    let x = E::A("wrong");
+    let y = E::A(1, 2);
+    match x {
+        E::A(a, b) => { return 1; }
+        E::B => { return 0; }
+    }
+    return 0;
+}
+"#;
+        let (bt, _) = vexil_lexer::tokenize(bad_src);
+        let (bm, _) = vexil_parser::parse(&bt);
+        let bck = vexil_typeck::check_module(&bm);
+        assert!(bck.diagnostics.iter().any(|d| d.code == "VXL-T012"), "expected VXL-T012: {:?}", bck.diagnostics);
+        assert!(bck.diagnostics.iter().filter(|d| d.code == "VXL-T011").count() >= 2, "expected 2x VXL-T011: {:?}", bck.diagnostics);
+    }
+
 }
