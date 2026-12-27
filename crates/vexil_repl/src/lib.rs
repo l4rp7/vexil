@@ -944,6 +944,38 @@ fn eval_expr_rt(
                 return Err(EvalErr::Unsupported);
             }
 
+            if callee == "now_ms" && args.is_empty() {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                return Ok(ReplVal::Int(ms));
+            }
+            if callee == "env_get" && args.len() == 1 {
+                if let ReplVal::Str(key) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return match std::env::var(&key) {
+                        Ok(val) => Ok(ReplVal::Option(Some(Box::new(ReplVal::Str(val))))),
+                        Err(_) => Ok(ReplVal::Option(None)),
+                    };
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "list_push" && args.len() == 2 {
+                let target = eval_expr_rt(m, &args[0], env, fuel, printed)?;
+                let item = eval_expr_rt(m, &args[1], env, fuel, printed)?;
+                if let ReplVal::List(mut xs) = target {
+                    xs.push(item);
+                    return Ok(ReplVal::List(xs));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "list_pop" && args.len() == 1 {
+                if let ReplVal::List(mut xs) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return Ok(ReplVal::Option(xs.pop().map(Box::new)));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+
             let f = match m.functions.iter().find(|x| x.name == *callee) {
                 Some(f) => f,
                 None => return Err(EvalErr::Unsupported),

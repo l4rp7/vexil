@@ -1146,4 +1146,58 @@ fn main() @[io, clock] -> int {
         assert_eq!(w_out, c_out, "WASI vs C11 mismatch for W14");
     }
 
+    #[test]
+    fn w15_ir_inline_unroll_and_repl_parity() {
+        let src = r#"
+fn sq(x: int) -> int { return x * x; }
+fn fact(n: int) -> int { if n <= 1 { return 1; } return n * fact(n - 1); }
+fn main() -> int {
+    mut s = 0;
+    for i in 0..8 {
+        s = s + sq(i);
+    }
+    return s + fact(4);
+}
+"#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty());
+        let (mut m, perrs) = vexil_parser::parse(&toks);
+        assert!(perrs.is_empty());
+        let ck = vexil_typeck::check_module(&m);
+        assert!(ck.diagnostics.is_empty(), "{:?}", ck.diagnostics);
+
+        let decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+        let sq = decs.iter().find(|d| d.fn_name == "sq").unwrap();
+        let fact = decs.iter().find(|d| d.fn_name == "fact").unwrap();
+        assert!(sq.inline_hint);
+        assert!(!fact.inline_hint);
+
+        let c_src = vexil_codegen_c::emit_c(&m, &decs, false);
+        assert!(c_src.contains("VXL_INLINE") && c_src.contains("vxl_sq("));
+        assert!(c_src.contains("GCC unroll 16"));
+
+        let dir = std::env::temp_dir().join("vexil_w15_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let (c_path, bin) = (dir.join("w15.c"), dir.join("w15_bin"));
+        std::fs::write(&c_path, &c_src).unwrap();
+        let st = std::process::Command::new("gcc")
+            .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"])
+            .arg(&c_path).arg("-o").arg(&bin).status().unwrap();
+        assert!(st.success());
+
+        let mut repl = vexil_repl::ReplSession::new();
+        for (expr, want) in [
+            ("now_ms() >= 0", "true"),
+            ("is_some(env_get(\"PATH\"))", "true"),
+            ("is_none(env_get(\"VXL_NO_SUCH_VAR\"))", "true"),
+            ("~0 == -1", "true"),
+            ("1 << 66 == 4", "true"),
+            ("len(list_push([1, 2], 3)) == 3", "true"),
+        ] {
+            let out = repl.eval_line(expr);
+            assert_eq!(out.kind, vexil_repl::ReplOutputKind::Value, "{}: {:?}", expr, out);
+            assert!(out.text.contains(want), "{} -> {}", expr, out.text);
+        }
+    }
+
 }

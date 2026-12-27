@@ -323,6 +323,14 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
             opt_expr(then_expr, folds, rewrites);
             opt_expr(else_expr, folds, rewrites);
         }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            opt_expr(receiver, folds, rewrites);
+            for a in args { opt_expr(a, folds, rewrites); }
+        }
+        ExprKind::EnumVariant { args, .. } => {
+            for a in args { opt_expr(a, folds, rewrites); }
+        }
+        ExprKind::Closure { body, .. } => opt_expr(body, folds, rewrites),
         _ => {}
     }
 }
@@ -388,6 +396,17 @@ pub fn optimize_module(m: &mut Module, mode: OptPolicyMode) -> Vec<OptDecision> 
         dec.const_folds = folds;
         dec.algebraic_rewrites = rewrites;
         decisions.push(dec);
+    }
+    for imp in &mut m.impls {
+        for f in &mut imp.methods {
+            let mut dec = decide_passes(f, mode);
+            let mut folds = 0usize;
+            let mut rewrites = 0usize;
+            opt_stmts(&mut f.body, &mut folds, &mut rewrites);
+            dec.const_folds = folds;
+            dec.algebraic_rewrites = rewrites;
+            decisions.push(dec);
+        }
     }
     decisions
 }
