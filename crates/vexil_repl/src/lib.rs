@@ -728,6 +728,7 @@ fn eval_expr_rt(
                 (UnOp::Neg, ReplVal::Int(x)) => Ok(ReplVal::Int(x.wrapping_neg())),
                 (UnOp::Neg, ReplVal::Float(x)) => Ok(ReplVal::Float(-x)),
                 (UnOp::Not, ReplVal::Bool(b)) => Ok(ReplVal::Bool(!b)),
+                (UnOp::BitNot, ReplVal::Int(x)) => Ok(ReplVal::Int(!x)),
                 _ => Err(EvalErr::Unsupported),
             }
         }
@@ -758,6 +759,11 @@ fn eval_expr_rt(
                         Ok(ReplVal::Int(a / b))
                     }
                 }
+                (BinOp::BitAnd, ReplVal::Int(a), ReplVal::Int(b)) => Ok(ReplVal::Int(a & b)),
+                (BinOp::BitOr, ReplVal::Int(a), ReplVal::Int(b)) => Ok(ReplVal::Int(a | b)),
+                (BinOp::BitXor, ReplVal::Int(a), ReplVal::Int(b)) => Ok(ReplVal::Int(a ^ b)),
+                (BinOp::Shl, ReplVal::Int(a), ReplVal::Int(b)) => Ok(ReplVal::Int(a.wrapping_shl((b as u64 & 63) as u32))),
+                (BinOp::Shr, ReplVal::Int(a), ReplVal::Int(b)) => Ok(ReplVal::Int(a.wrapping_shr((b as u64 & 63) as u32))),
                 (BinOp::Mod, ReplVal::Int(a), ReplVal::Int(b)) => {
                     if b == 0 {
                         Err(EvalErr::Runtime("modulo by zero".into()))

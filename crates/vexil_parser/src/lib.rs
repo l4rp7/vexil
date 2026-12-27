@@ -476,6 +476,21 @@ impl<'a> Parser<'a> {
     fn parse_fn_in_impl(&mut self, impl_target: Option<&str>) -> Option<FnDecl> {
         let start = self.bump().span; // `fn`
         let (name, _) = self.expect_ident("function name");
+        let mut type_params = Vec::new();
+        if self.eat(&TokenKind::LBracket) {
+            while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                let b = self.pos;
+                let (tp, _) = self.expect_ident("type parameter");
+                type_params.push(tp);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                if self.pos == b {
+                    self.bump();
+                }
+            }
+            self.expect(&TokenKind::RBracket, "expected `]` after generic type parameters");
+        }
         self.expect(&TokenKind::LParen, "expected `(` after function name");
         let mut params = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
@@ -561,6 +576,7 @@ impl<'a> Parser<'a> {
         let (body, end) = self.parse_block();
         Some(FnDecl {
             name,
+            type_params,
             params,
             effects,
             ret_ty,
@@ -1061,17 +1077,22 @@ impl<'a> Parser<'a> {
             let (op, l_bp, r_bp) = match self.peek().kind {
                 TokenKind::Or => (BinOp::Or, 1, 2),
                 TokenKind::And => (BinOp::And, 3, 4),
-                TokenKind::EqEq => (BinOp::Eq, 5, 6),
-                TokenKind::BangEq => (BinOp::Ne, 5, 6),
-                TokenKind::Lt => (BinOp::Lt, 7, 8),
-                TokenKind::LtEq => (BinOp::Le, 7, 8),
-                TokenKind::Gt => (BinOp::Gt, 7, 8),
-                TokenKind::GtEq => (BinOp::Ge, 7, 8),
-                TokenKind::Plus => (BinOp::Add, 9, 10),
-                TokenKind::Minus => (BinOp::Sub, 9, 10),
-                TokenKind::Star => (BinOp::Mul, 11, 12),
-                TokenKind::Slash => (BinOp::Div, 11, 12),
-                TokenKind::Percent => (BinOp::Mod, 11, 12),
+                TokenKind::Pipe => (BinOp::BitOr, 5, 6),
+                TokenKind::Caret => (BinOp::BitXor, 7, 8),
+                TokenKind::Amp => (BinOp::BitAnd, 9, 10),
+                TokenKind::EqEq => (BinOp::Eq, 11, 12),
+                TokenKind::BangEq => (BinOp::Ne, 11, 12),
+                TokenKind::Lt => (BinOp::Lt, 13, 14),
+                TokenKind::LtEq => (BinOp::Le, 13, 14),
+                TokenKind::Gt => (BinOp::Gt, 13, 14),
+                TokenKind::GtEq => (BinOp::Ge, 13, 14),
+                TokenKind::Shl => (BinOp::Shl, 15, 16),
+                TokenKind::Shr => (BinOp::Shr, 15, 16),
+                TokenKind::Plus => (BinOp::Add, 17, 18),
+                TokenKind::Minus => (BinOp::Sub, 17, 18),
+                TokenKind::Star => (BinOp::Mul, 19, 20),
+                TokenKind::Slash => (BinOp::Div, 19, 20),
+                TokenKind::Percent => (BinOp::Mod, 19, 20),
                 _ => break,
             };
             if l_bp < min_bp {
@@ -1118,15 +1139,20 @@ impl<'a> Parser<'a> {
                     let min_tok = self.bump();
                     Expr { kind: ExprKind::Int(i64::MIN), span: tok.span.merge(min_tok.span) }
                 } else {
-                    let inner = self.parse_expr(13);
+                    let inner = self.parse_expr(21);
                     let sp = tok.span.merge(inner.span);
                     Expr { kind: ExprKind::Unary { op: UnOp::Neg, expr: Box::new(inner) }, span: sp }
                 }
             }
             TokenKind::Not | TokenKind::Bang => {
-                let inner = self.parse_expr(13);
+                let inner = self.parse_expr(21);
                 let sp = tok.span.merge(inner.span);
                 Expr { kind: ExprKind::Unary { op: UnOp::Not, expr: Box::new(inner) }, span: sp }
+            }
+            TokenKind::Tilde => {
+                let inner = self.parse_expr(21);
+                let sp = tok.span.merge(inner.span);
+                Expr { kind: ExprKind::Unary { op: UnOp::BitNot, expr: Box::new(inner) }, span: sp }
             }
             TokenKind::LParen => {
                 let inner = self.parse_expr(0);
@@ -1654,6 +1680,7 @@ fn fmt_expr(e: &Expr, wire: bool) -> String {
         ExprKind::Unary { op, expr } => match op {
             UnOp::Neg => format!("-{}", fmt_expr(expr, wire)),
             UnOp::Not => format!("not {}", fmt_expr(expr, wire)),
+            UnOp::BitNot => format!("~{}", fmt_postfix_target(expr, wire)),
         },
         ExprKind::Binary { op, lhs, rhs } => {
             let op_s = op.as_str();

@@ -800,7 +800,7 @@ fn infer_expr_val(
             tt.unify(&et)
         }
         ExprKind::Unary { op: UnOp::Not, .. } => Some(WasmVal::I32),
-        ExprKind::Unary { op: UnOp::Neg, expr } => infer_expr_val(expr, scopes, fn_ret_tys, tables),
+        ExprKind::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => infer_expr_val(expr, scopes, fn_ret_tys, tables),
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinOp::Eq
             | BinOp::Ne
@@ -810,7 +810,16 @@ fn infer_expr_val(
             | BinOp::Ge
             | BinOp::And
             | BinOp::Or => Some(WasmVal::I32),
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr => {
                 let lt = infer_expr_val(lhs, scopes, fn_ret_tys, tables)?;
                 let rt = infer_expr_val(rhs, scopes, fn_ret_tys, tables)?;
                 lt.unify(&rt)
@@ -1079,6 +1088,7 @@ fn expr_supported(
             match (op, infer_expr_val(expr, scopes, fn_ret_tys, tables)) {
                 (UnOp::Neg, Some(WasmVal::I64) | Some(WasmVal::F64)) => true,
                 (UnOp::Not, Some(WasmVal::I32)) => true,
+                (UnOp::BitNot, Some(WasmVal::I64) | Some(WasmVal::U64)) => true,
                 _ => false,
             }
         }
@@ -1116,7 +1126,16 @@ fn expr_supported(
             };
             match (op, unified) {
                 (
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr,
                     WasmVal::I64 | WasmVal::U64,
                 ) => true,
                 (
@@ -5490,7 +5509,7 @@ impl FuncEmitter {
                 tt.unify(&et).unwrap_or(tt)
             }
             ExprKind::Unary { op: UnOp::Not, .. } => WasmVal::I32,
-            ExprKind::Unary { op: UnOp::Neg, expr } => self.infer_expr(expr, fn_ret_tys, tables),
+            ExprKind::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => self.infer_expr(expr, fn_ret_tys, tables),
             ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq
                 | BinOp::Ne
@@ -6388,6 +6407,11 @@ impl FuncEmitter {
                 self.emit_expr(expr, fn_indices, fn_ret_tys, tables, helpers, pool)?;
                 self.ops.push(0x45); // i32.eqz
             }
+            ExprKind::Unary { op: UnOp::BitNot, expr } => {
+                self.emit_expr(expr, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                emit_i64_const(-1, &mut self.ops);
+                self.ops.push(0x85); // i64.xor
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 // Short-circuit logical `and` / `or` matching C11 `&&` / `||`
                 if matches!(op, BinOp::And) {
@@ -6443,6 +6467,11 @@ impl FuncEmitter {
                     (BinOp::Mul, WasmVal::U64) => 0x7e,
                     (BinOp::Div, WasmVal::U64) => 0x80, // i64.div_u
                     (BinOp::Mod, WasmVal::U64) => 0x82, // i64.rem_u
+                    (BinOp::BitAnd, WasmVal::U64) => 0x83,
+                    (BinOp::BitOr, WasmVal::U64) => 0x84,
+                    (BinOp::BitXor, WasmVal::U64) => 0x85,
+                    (BinOp::Shl, WasmVal::U64) => 0x86,
+                    (BinOp::Shr, WasmVal::U64) => 0x88,
                     (BinOp::Eq, WasmVal::U64) => 0x51,
                     (BinOp::Ne, WasmVal::U64) => 0x52,
                     (BinOp::Lt, WasmVal::U64) => 0x54, // i64.lt_u
@@ -6455,6 +6484,11 @@ impl FuncEmitter {
                     (BinOp::Mul, WasmVal::I64) => 0x7e,
                     (BinOp::Div, WasmVal::I64) => 0x7f,
                     (BinOp::Mod, WasmVal::I64) => 0x81,
+                    (BinOp::BitAnd, WasmVal::I64) => 0x83,
+                    (BinOp::BitOr, WasmVal::I64) => 0x84,
+                    (BinOp::BitXor, WasmVal::I64) => 0x85,
+                    (BinOp::Shl, WasmVal::I64) => 0x86,
+                    (BinOp::Shr, WasmVal::I64) => 0x87,
                     (BinOp::Eq, WasmVal::I64) => 0x51,
                     (BinOp::Ne, WasmVal::I64) => 0x52,
                     (BinOp::Lt, WasmVal::I64) => 0x53,
@@ -7486,7 +7520,7 @@ mod tests {
     fn emit_wasm_for_range_function() {
         let sp = sp();
         let m = empty_mod(vec![FnDecl {
-            name: "sum_to".into(),
+            name: "sum_to".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "n".into(),
                 ownership: Ownership::Let,
@@ -7536,7 +7570,7 @@ mod tests {
     fn emit_wasm_bool_predicate_function() {
         let sp = sp();
         let m = empty_mod(vec![FnDecl {
-            name: "is_even".into(),
+            name: "is_even".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "n".into(),
                 ownership: Ownership::Let,
@@ -7569,7 +7603,7 @@ mod tests {
     fn emit_wasm_strings_and_linear_memory_standalone() {
         let sp = sp();
         let m = empty_mod(vec![FnDecl {
-            name: "greet".into(),
+            name: "greet".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "who".into(),
                 ownership: Ownership::Let,
@@ -7602,7 +7636,7 @@ mod tests {
     fn emit_wasm_wasi_fd_write_and_start() {
         let sp = sp();
         let m = empty_mod(vec![FnDecl {
-            name: "main".into(),
+            name: "main".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec!["io".into()],
             ret_ty: TypeExpr::Void,
@@ -7666,7 +7700,7 @@ mod tests {
         let sp = sp();
         let m = empty_mod(vec![
             FnDecl {
-                name: "fmath".into(),
+                name: "fmath".into(), type_params: Vec::new(),
                 params: vec![
                     Param {
                         name: "a".into(),
@@ -7715,7 +7749,7 @@ mod tests {
                 span: sp,
             },
             FnDecl {
-                name: "trunc_and_fmt".into(),
+                name: "trunc_and_fmt".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "x".into(),
                     ownership: Ownership::Let,
@@ -7824,7 +7858,7 @@ mod tests {
             tests: vec![],
             functions: vec![
                 FnDecl {
-                    name: "make_body".into(),
+                    name: "make_body".into(), type_params: Vec::new(),
                     params: vec![Param {
                         name: "t".into(),
                         ownership: Ownership::Let,
@@ -7858,7 +7892,7 @@ mod tests {
                     span: sp,
                 },
                 FnDecl {
-                    name: "pick_axis".into(),
+                    name: "pick_axis".into(), type_params: Vec::new(),
                     params: vec![
                         Param {
                             name: "b".into(),
@@ -7927,7 +7961,7 @@ mod tests {
     fn emit_wasm_scoped_shadowing_different_types_and_short_circuit() {
         let sp = sp();
         let m = empty_mod(vec![FnDecl {
-            name: "shadow_test".into(),
+            name: "shadow_test".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "flag".into(),
                 ownership: Ownership::Let,
@@ -8001,7 +8035,7 @@ mod tests {
     fn emit_wasm_wasi_stderr_assert_and_main_exit_code() {
         let sp = sp();
         let m = empty_mod(vec![FnDecl {
-            name: "main".into(),
+            name: "main".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec!["io".into()],
             ret_ty: TypeExpr::Int,
@@ -8064,7 +8098,7 @@ mod tests {
             }];
         }
         let m = empty_mod(vec![FnDecl {
-            name: "deep_big".into(),
+            name: "deep_big".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec![],
             ret_ty: TypeExpr::Int,
@@ -8121,7 +8155,7 @@ mod tests {
     fn emit_wasm_v1_if_expr_all_types_and_else_if() {
         let mut m = empty_mod(vec![
             FnDecl {
-                name: "classify".into(),
+                name: "classify".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "x".into(),
                     ownership: Ownership::Let,
@@ -8147,7 +8181,7 @@ mod tests {
                 span: sp(),
             },
             FnDecl {
-                name: "opt_if".into(),
+                name: "opt_if".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "flag".into(),
                     ownership: Ownership::Let,
@@ -8169,7 +8203,7 @@ mod tests {
                 span: sp(),
             },
             FnDecl {
-                name: "res_if".into(),
+                name: "res_if".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "ok".into(),
                     ownership: Ownership::Let,
@@ -8200,7 +8234,7 @@ mod tests {
             span: sp(),
         });
         m.functions.push(FnDecl {
-            name: "struct_if".into(),
+            name: "struct_if".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "flag".into(),
                 ownership: Ownership::Let,
@@ -8241,7 +8275,7 @@ mod tests {
     fn emit_wasm_v1_break_continue_nested_loops_and_outside_rejected() {
         let m = empty_mod(vec![
             FnDecl {
-                name: "loop_mix".into(),
+                name: "loop_mix".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "n".into(),
                     ownership: Ownership::Let,
@@ -8328,7 +8362,7 @@ mod tests {
             },
             // Illegal break outside loop must be filtered out by select_functions
             FnDecl {
-                name: "bad_break".into(),
+                name: "bad_break".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -8360,7 +8394,7 @@ mod tests {
             span: sp(),
         });
         m.functions.push(FnDecl {
-            name: "list_all_types".into(),
+            name: "list_all_types".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec![],
             ret_ty: TypeExpr::Float,
@@ -8527,7 +8561,7 @@ mod tests {
     fn emit_wasm_v1_option_result_match_and_try() {
         let m = empty_mod(vec![
             FnDecl {
-                name: "opt_try".into(),
+                name: "opt_try".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "o".into(),
                     ownership: Ownership::Let,
@@ -8554,7 +8588,7 @@ mod tests {
                 span: sp(),
             },
             FnDecl {
-                name: "res_match".into(),
+                name: "res_match".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "r".into(),
                     ownership: Ownership::Let,
@@ -8590,7 +8624,7 @@ mod tests {
                 span: sp(),
             },
             FnDecl {
-                name: "opt_match".into(),
+                name: "opt_match".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "o".into(),
                     ownership: Ownership::Let,
@@ -8631,7 +8665,7 @@ mod tests {
     #[test]
     fn emit_wasm_v1_string_builtins_and_str_to_int() {
         let m = empty_mod(vec![FnDecl {
-            name: "str_ops".into(),
+            name: "str_ops".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "s".into(),
                 ownership: Ownership::Let,
@@ -8693,7 +8727,7 @@ mod tests {
         let m = empty_mod(vec![
             // Polymorphic List[float] sum/min/max (empty + populated)
             FnDecl {
-                name: "flt_stats".into(),
+                name: "flt_stats".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "empty".into(),
                     ownership: Ownership::Let,
@@ -8750,7 +8784,7 @@ mod tests {
             },
             // Bounds-checked index
             FnDecl {
-                name: "get_at".into(),
+                name: "get_at".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "i".into(),
                     ownership: Ownership::Let,
@@ -8781,7 +8815,7 @@ mod tests {
             },
             // str_to_int boundary test (unwrap_or)
             FnDecl {
-                name: "parse_or".into(),
+                name: "parse_or".into(), type_params: Vec::new(),
                 params: vec![
                     Param { name: "s".into(), ownership: Ownership::Let, ty: TypeExpr::Str, span: sp() },
                     Param { name: "def".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp() },

@@ -217,6 +217,7 @@ fn const_eval_int(e: &Expr) -> Option<i64> {
     match &e.kind {
         ExprKind::Int(n) => Some(*n),
         ExprKind::Unary { op: UnOp::Neg, expr } => const_eval_int(expr)?.checked_neg(),
+        ExprKind::Unary { op: UnOp::BitNot, expr } => Some(!const_eval_int(expr)?),
         ExprKind::Binary { op, lhs, rhs } => {
             let l = const_eval_int(lhs)?;
             let r = const_eval_int(rhs)?;
@@ -621,6 +622,15 @@ fn builtin_fn_sigs() -> HashMap<String, FnSig> {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
+    let owned_mono;
+    let m = if m.functions.iter().any(|f| !f.type_params.is_empty()) {
+        let mut c = m.clone();
+        monomorphize_generics(&mut c);
+        owned_mono = c;
+        &owned_mono
+    } else {
+        m
+    };
     let mut structs_set = HashSet::new();
     let mut enums_set = HashSet::new();
     let mut enum_variants: HashMap<String, Vec<String>> = HashMap::new();
@@ -1982,6 +1992,7 @@ impl Checker {
                 match op {
                     UnOp::Neg if t == Ty::Int || t == Ty::Float => t,
                     UnOp::Not if t == Ty::Bool => Ty::Bool,
+                    UnOp::BitNot if t == Ty::Int || t == Ty::Uint => t,
                     _ => {
                         let id = self.emit("VXL-T007", format!("invalid unary operand `{}`", t.display_str()), expr.span);
                         Ty::Poison(id)
@@ -2065,6 +2076,22 @@ impl Checker {
                             let id = self.emit(
                                 "VXL-T009",
                                 format!("comparison type mismatch: `{}` {} `{}`", lt.display_str(), op.as_str(), rt.display_str()),
+                                expr.span,
+                            );
+                            Ty::Poison(id)
+                        }
+                    }
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                        if lt == rt && (lt == Ty::Int || lt == Ty::Uint) {
+                            lt
+                        } else if lt == Ty::Uint && rt == Ty::Int && is_non_neg_int_lit(rhs) {
+                            Ty::Uint
+                        } else if lt == Ty::Int && rt == Ty::Uint && is_non_neg_int_lit(lhs) && !matches!(op, BinOp::Shl | BinOp::Shr) {
+                            Ty::Uint
+                        } else {
+                            let id = self.emit(
+                                "VXL-T008",
+                                format!("bitwise type mismatch: `{}` {} `{}`", lt.display_str(), op.as_str(), rt.display_str()),
                                 expr.span,
                             );
                             Ty::Poison(id)
@@ -3091,6 +3118,338 @@ fn find_fn_body_brace_offset(toks: &[vexil_lexer::Token], f_span: Span) -> Optio
 }
 
 
+
+pub fn monomorphize_generics(module: &mut Module) {
+    if !module.functions.iter().any(|f| !f.type_params.is_empty()) {
+        return;
+    }
+    let mut templates: HashMap<String, FnDecl> = HashMap::new();
+    let mut concrete: Vec<FnDecl> = Vec::new();
+    for f in std::mem::take(&mut module.functions) {
+        if !f.type_params.is_empty() {
+            templates.insert(f.name.clone(), f);
+        } else {
+            concrete.push(f);
+        }
+    }
+
+    let mut struct_fields: HashMap<String, HashMap<String, TypeExpr>> = HashMap::new();
+    for s in &module.structs {
+        let mut fm = HashMap::new();
+        for f in &s.fields { fm.insert(f.name.clone(), f.ty.clone()); }
+        struct_fields.insert(s.name.clone(), fm);
+    }
+    let mut enum_payloads_ast: HashMap<(String, String), Vec<TypeExpr>> = HashMap::new();
+    for e in &module.enums {
+        for (vi, v) in e.variants.iter().enumerate() {
+            if let Some(pts) = e.variant_payloads.get(vi) {
+                enum_payloads_ast.insert((e.name.clone(), v.clone()), pts.clone());
+            }
+        }
+    }
+
+    fn mangle_ty(ty: &TypeExpr) -> String {
+        match ty {
+            TypeExpr::Int => "int".into(),
+            TypeExpr::Uint => "uint".into(),
+            TypeExpr::Float => "float".into(),
+            TypeExpr::Bool => "bool".into(),
+            TypeExpr::Str => "str".into(),
+            TypeExpr::Void => "void".into(),
+            TypeExpr::Named(n, args) => {
+                if args.is_empty() { n.clone() }
+                else {
+                    let s: Vec<String> = args.iter().map(mangle_ty).collect();
+                    format!("{}_{}", n, s.join("_"))
+                }
+            }
+            TypeExpr::Result(o, e) => format!("Res_{}_{}", mangle_ty(o), mangle_ty(e)),
+        }
+    }
+
+    fn subst_ty(ty: &TypeExpr, map: &HashMap<String, TypeExpr>) -> TypeExpr {
+        match ty {
+            TypeExpr::Named(n, args) if args.is_empty() => {
+                if let Some(c) = map.get(n) { c.clone() } else { ty.clone() }
+            }
+            TypeExpr::Named(n, args) => {
+                TypeExpr::Named(n.clone(), args.iter().map(|a| subst_ty(a, map)).collect())
+            }
+            TypeExpr::Result(o, e) => {
+                TypeExpr::Result(Box::new(subst_ty(o, map)), Box::new(subst_ty(e, map)))
+            }
+            _ => ty.clone(),
+        }
+    }
+
+    fn subst_stmts(stmts: &mut [Stmt], map: &HashMap<String, TypeExpr>) {
+        for s in stmts.iter_mut() {
+            match s {
+                Stmt::Let { ty: Some(t), .. } => { *t = subst_ty(t, map); }
+                Stmt::If { then_body, else_body, .. } => {
+                    subst_stmts(then_body, map);
+                    subst_stmts(else_body, map);
+                }
+                Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                    subst_stmts(body, map);
+                }
+                Stmt::Guard { else_stmt, .. } => {
+                    subst_stmts(std::slice::from_mut(else_stmt.as_mut()), map);
+                }
+                Stmt::Match { arms, .. } => {
+                    for a in arms { subst_stmts(&mut a.body, map); }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn unify_ty(pat: &TypeExpr, arg: &TypeExpr, tps: &[String], map: &mut HashMap<String, TypeExpr>) {
+        match pat {
+            TypeExpr::Named(n, args) if args.is_empty() && tps.iter().any(|t| t == n) => {
+                map.entry(n.clone()).or_insert_with(|| arg.clone());
+            }
+            TypeExpr::Named(n, pargs) => {
+                if let TypeExpr::Named(an, aargs) = arg {
+                    if n == an && pargs.len() == aargs.len() {
+                        for (p, a) in pargs.iter().zip(aargs.iter()) {
+                            unify_ty(p, a, tps, map);
+                        }
+                    }
+                }
+            }
+            TypeExpr::Result(po, pe) => {
+                if let TypeExpr::Result(ao, ae) = arg {
+                    unify_ty(po, ao, tps, map);
+                    unify_ty(pe, ae, tps, map);
+                } else if let TypeExpr::Named(an, aargs) = arg {
+                    if an == "Result" && aargs.len() == 2 {
+                        unify_ty(po, &aargs[0], tps, map);
+                        unify_ty(pe, &aargs[1], tps, map);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn infer_expr_t(
+        e: &Expr,
+        env: &HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &HashMap<String, TypeExpr>,
+    ) -> Option<TypeExpr> {
+        match &e.kind {
+            ExprKind::Int(_) => Some(TypeExpr::Int),
+            ExprKind::Float(_) => Some(TypeExpr::Float),
+            ExprKind::Bool(_) => Some(TypeExpr::Bool),
+            ExprKind::Str(_) => Some(TypeExpr::Str),
+            ExprKind::Var(n) => env.get(n).cloned(),
+            ExprKind::StructInit { ty_name, .. } => Some(TypeExpr::Named(ty_name.clone(), Vec::new())),
+            ExprKind::EnumVariant { enum_name, .. } => Some(TypeExpr::Named(enum_name.clone(), Vec::new())),
+            ExprKind::ListLit(xs) => {
+                xs.first().and_then(|x| infer_expr_t(x, env, struct_fields, fn_rets))
+                    .map(|t| TypeExpr::Named("List".into(), vec![t]))
+            }
+            ExprKind::Field { target, field } => {
+                if let Some(TypeExpr::Named(sn, _)) = infer_expr_t(target, env, struct_fields, fn_rets) {
+                    struct_fields.get(&sn)?.get(field).cloned()
+                } else { None }
+            }
+            ExprKind::Index { target, .. } => {
+                if let Some(TypeExpr::Named(n, args)) = infer_expr_t(target, env, struct_fields, fn_rets) {
+                    if n == "List" && !args.is_empty() { return Some(args[0].clone()); }
+                }
+                None
+            }
+            ExprKind::Call { callee, .. } => fn_rets.get(callee).cloned(),
+            ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeExpr::Bool),
+            ExprKind::Unary { expr, .. } => infer_expr_t(expr, env, struct_fields, fn_rets),
+            ExprKind::Binary { op, lhs, .. } => {
+                match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::And | BinOp::Or => Some(TypeExpr::Bool),
+                    _ => infer_expr_t(lhs, env, struct_fields, fn_rets),
+                }
+            }
+            ExprKind::IfExpr { then_expr, .. } => infer_expr_t(then_expr, env, struct_fields, fn_rets),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mono_expr(
+        e: &mut Expr,
+        env: &HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &mut HashMap<String, TypeExpr>,
+        templates: &HashMap<String, FnDecl>,
+        instantiated: &mut HashSet<String>,
+        new_fns: &mut Vec<FnDecl>,
+    ) {
+        match &mut e.kind {
+            ExprKind::Call { callee, args } => {
+                for a in args.iter_mut() {
+                    mono_expr(a, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                }
+                if let Some(tmpl) = templates.get(callee.as_str()) {
+                    if args.len() == tmpl.params.len() {
+                        let mut map: HashMap<String, TypeExpr> = HashMap::new();
+                        for (p, a) in tmpl.params.iter().zip(args.iter()) {
+                            if let Some(at) = infer_expr_t(a, env, struct_fields, fn_rets) {
+                                unify_ty(&p.ty, &at, &tmpl.type_params, &mut map);
+                            }
+                        }
+                        if tmpl.type_params.iter().all(|tp| map.contains_key(tp)) {
+                            let suffix: Vec<String> = tmpl.type_params.iter().map(|tp| mangle_ty(&map[tp])).collect();
+                            let mangled = format!("{}__{}", tmpl.name, suffix.join("__"));
+                            if instantiated.insert(mangled.clone()) {
+                                let mut inst = tmpl.clone();
+                                inst.name = mangled.clone();
+                                inst.type_params.clear();
+                                for p in &mut inst.params { p.ty = subst_ty(&p.ty, &map); }
+                                inst.ret_ty = subst_ty(&inst.ret_ty, &map);
+                                subst_stmts(&mut inst.body, &map);
+                                fn_rets.insert(mangled.clone(), inst.ret_ty.clone());
+                                new_fns.push(inst);
+                            }
+                            *callee = mangled;
+                        }
+                    }
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                mono_expr(receiver, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                for a in args.iter_mut() { mono_expr(a, env, struct_fields, fn_rets, templates, instantiated, new_fns); }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                mono_expr(lhs, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                mono_expr(rhs, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+            }
+            ExprKind::Unary { expr, .. } => mono_expr(expr, env, struct_fields, fn_rets, templates, instantiated, new_fns),
+            ExprKind::Field { target, .. } => mono_expr(target, env, struct_fields, fn_rets, templates, instantiated, new_fns),
+            ExprKind::Index { target, index } => {
+                mono_expr(target, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                mono_expr(index, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fe) in fields { mono_expr(fe, env, struct_fields, fn_rets, templates, instantiated, new_fns); }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for a in args { mono_expr(a, env, struct_fields, fn_rets, templates, instantiated, new_fns); }
+            }
+            ExprKind::ListLit(xs) => {
+                for x in xs { mono_expr(x, env, struct_fields, fn_rets, templates, instantiated, new_fns); }
+            }
+            ExprKind::Try(inner) => mono_expr(inner, env, struct_fields, fn_rets, templates, instantiated, new_fns),
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                mono_expr(cond, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                mono_expr(then_expr, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                mono_expr(else_expr, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mono_stmts(
+        stmts: &mut [Stmt],
+        env: &mut HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        enum_payloads_ast: &HashMap<(String, String), Vec<TypeExpr>>,
+        fn_rets: &mut HashMap<String, TypeExpr>,
+        templates: &HashMap<String, FnDecl>,
+        instantiated: &mut HashSet<String>,
+        new_fns: &mut Vec<FnDecl>,
+    ) {
+        for st in stmts.iter_mut() {
+            match st {
+                Stmt::Let { name, ty, value, .. } => {
+                    mono_expr(value, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let inferred = ty.clone().or_else(|| infer_expr_t(value, env, struct_fields, fn_rets));
+                    if let Some(t) = inferred { env.insert(name.clone(), t); }
+                }
+                Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
+                    mono_expr(value, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    mono_expr(index, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    mono_expr(value, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::Return { value: Some(v), .. } | Stmt::Fail { value: v, .. } | Stmt::ExprStmt { expr: v, .. } => {
+                    mono_expr(v, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    mono_expr(cond, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let mut te = env.clone();
+                    mono_stmts(then_body, &mut te, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                    let mut ee = env.clone();
+                    mono_stmts(else_body, &mut ee, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::While { cond, body, .. } => {
+                    mono_expr(cond, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let mut be = env.clone();
+                    mono_stmts(body, &mut be, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::ForRange { var, start, end, body, .. } => {
+                    mono_expr(start, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    mono_expr(end, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let mut be = env.clone();
+                    be.insert(var.clone(), TypeExpr::Int);
+                    mono_stmts(body, &mut be, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::ForIn { var, iter, body, .. } => {
+                    mono_expr(iter, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let mut be = env.clone();
+                    if let Some(TypeExpr::Named(ref n, ref args)) = infer_expr_t(iter, env, struct_fields, fn_rets) {
+                        if n == "List" && !args.is_empty() { be.insert(var.clone(), args[0].clone()); }
+                    }
+                    mono_stmts(body, &mut be, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::Guard { cond, else_stmt, .. } => {
+                    mono_expr(cond, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let mut ge = env.clone();
+                    mono_stmts(std::slice::from_mut(else_stmt.as_mut()), &mut ge, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    mono_expr(scrutinee, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    for arm in arms {
+                        let mut ae = env.clone();
+                        if let MatchPattern::EnumVariant { enum_name, variant, bindings } = &arm.pattern {
+                            if let Some(pts) = enum_payloads_ast.get(&(enum_name.clone(), variant.clone())) {
+                                for (b, ty) in bindings.iter().zip(pts.iter()) {
+                                    if b != "_" { ae.insert(b.clone(), ty.clone()); }
+                                }
+                            }
+                        }
+                        mono_stmts(&mut arm.body, &mut ae, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fn_rets: HashMap<String, TypeExpr> = HashMap::new();
+    for f in &concrete { fn_rets.insert(f.name.clone(), f.ret_ty.clone()); }
+    let mut instantiated: HashSet<String> = HashSet::new();
+
+    for _pass in 0..8 {
+        let mut new_fns: Vec<FnDecl> = Vec::new();
+        for f in &mut concrete {
+            let mut env = HashMap::new();
+            for p in &f.params { env.insert(p.name.clone(), p.ty.clone()); }
+            mono_stmts(&mut f.body, &mut env, &struct_fields, &enum_payloads_ast, &mut fn_rets, &templates, &mut instantiated, &mut new_fns);
+        }
+        for t in &mut module.tests {
+            let mut env = HashMap::new();
+            mono_stmts(&mut t.body, &mut env, &struct_fields, &enum_payloads_ast, &mut fn_rets, &templates, &mut instantiated, &mut new_fns);
+        }
+        if new_fns.is_empty() { break; }
+        concrete.extend(new_fns);
+    }
+    module.functions = concrete;
+}
+
 pub fn desugar_impls_and_methods(module: &mut Module) {
     let impls = std::mem::take(&mut module.impls);
     for imp in impls {
@@ -3295,6 +3654,7 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
         let mut env = HashMap::new();
         rewrite_stmts(&mut t.body, &mut env, &struct_fields, &fn_rets, &enum_payloads_ast);
     }
+    monomorphize_generics(module);
 }
 
 pub fn check_with_speculative_patches(src: &str) -> (Module, CheckResult, Vec<String>) {

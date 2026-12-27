@@ -108,6 +108,10 @@ pub enum TokenKind {
     Percent,     // %
     Pipe,        // |
     Amp,         // &
+    Caret,      // ^
+    Shl,        // <<
+    Shr,        // >>
+    Tilde,      // ~
 
     Eof,
 }
@@ -420,6 +424,8 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
             (b'!', Some(b'=')) => Some(TokenKind::BangEq),
             (b'<', Some(b'=')) => Some(TokenKind::LtEq),
             (b'>', Some(b'=')) => Some(TokenKind::GtEq),
+            (b'<', Some(b'<')) => Some(TokenKind::Shl),
+            (b'>', Some(b'>')) => Some(TokenKind::Shr),
             (b':', Some(b':')) => Some(TokenKind::ColonColon),
             (b'.', Some(b'.')) => Some(TokenKind::DotDot),
             (b'&', Some(b'&')) => Some(TokenKind::And),
@@ -461,6 +467,8 @@ pub fn tokenize(src: &str) -> (Vec<Token>, Vec<LexError>) {
             b'%' => Some(TokenKind::Percent),
             b'|' => Some(TokenKind::Pipe),
             b'&' => Some(TokenKind::Amp),
+            b'^' => Some(TokenKind::Caret),
+            b'~' => Some(TokenKind::Tilde),
             _ => None,
         };
         if let Some(kind) = one {

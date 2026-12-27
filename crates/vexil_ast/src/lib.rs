@@ -83,6 +83,7 @@ impl EnumDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub effects: Vec<String>,
     pub ret_ty: TypeExpr,
@@ -232,6 +233,11 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 impl BinOp {
@@ -250,6 +256,11 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "and",
             BinOp::Or => "or",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
         }
     }
 }
@@ -258,6 +269,7 @@ impl BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -372,7 +384,7 @@ fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String], depth: usize) -> u64
             }
         }
         ExprKind::Unary { op, expr } => {
-            h = fnv1a_mix(h, match op { UnOp::Neg => b"U-", UnOp::Not => b"U!" });
+            h = fnv1a_mix(h, match op { UnOp::Neg => b"U-", UnOp::Not => b"U!", UnOp::BitNot => b"U~" });
             hash_expr_alpha(h, expr, env, depth + 1)
         }
         ExprKind::Binary { op, lhs, rhs } => {
@@ -630,6 +642,10 @@ fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>, depth: us
 pub fn split_hash_fn(f: &FnDecl) -> SplitHash {
     let mut sh = fnv1a_init();
     sh = fnv1a_mix_len_str(sh, &f.name);
+    sh = fnv1a_mix(sh, &(f.type_params.len() as u64).to_le_bytes());
+    for tp in &f.type_params {
+        sh = fnv1a_mix_len_str(fnv1a_mix(sh, b"TP:"), tp);
+    }
     let mut env = Vec::new();
     sh = fnv1a_mix(sh, &(f.params.len() as u64).to_le_bytes());
     for p in &f.params {
@@ -670,7 +686,7 @@ mod tests {
     fn split_hash_alpha_invariant_for_range_and_list() {
         let sp = dummy_span();
         let make_fn = |var_name: &str| FnDecl {
-            name: "sum".into(),
+            name: "sum".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "xs".into(),
                 ownership: Ownership::Let,
@@ -722,7 +738,7 @@ mod tests {
         assert_eq!(map_ty.display_str(), "Map[str, int]");
 
         let make_fn = |var_name: &str| FnDecl {
-            name: "lookup".into(),
+            name: "lookup".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "m".into(),
                 ownership: Ownership::Let,
@@ -777,7 +793,7 @@ mod tests {
         let sp = dummy_span();
         // f(g(1), 2) vs f(g(1, 2))
         let f1 = FnDecl {
-            name: "t".into(),
+            name: "t".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec![],
             ret_ty: TypeExpr::Int,
@@ -805,7 +821,7 @@ mod tests {
             span: sp,
         };
         let f2 = FnDecl {
-            name: "t".into(),
+            name: "t".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec![],
             ret_ty: TypeExpr::Int,
@@ -841,7 +857,7 @@ mod tests {
         let a = Stmt::ExprStmt { expr: Expr { kind: ExprKind::Int(1), span: sp }, span: sp };
         let b = Stmt::ExprStmt { expr: Expr { kind: ExprKind::Int(2), span: sp }, span: sp };
         let make = |then_body: Vec<Stmt>, else_body: Vec<Stmt>| FnDecl {
-            name: "t".into(),
+            name: "t".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec![],
             ret_ty: TypeExpr::Void,
@@ -867,7 +883,7 @@ mod tests {
     fn split_hash_normalizes_duplicate_effects_and_neg_zero() {
         let sp = dummy_span();
         let make = |effects: Vec<String>, val: f64| FnDecl {
-            name: "f".into(),
+            name: "f".into(), type_params: Vec::new(),
             params: vec![],
             effects,
             ret_ty: TypeExpr::Float,
@@ -896,7 +912,7 @@ mod tests {
             };
         }
         let f = FnDecl {
-            name: "deep".into(),
+            name: "deep".into(), type_params: Vec::new(),
             params: vec![],
             effects: vec![],
             ret_ty: TypeExpr::Int,
@@ -913,7 +929,7 @@ mod tests {
         let sp = dummy_span();
         // 1. Alpha-invariance for ForIn + Break vs Continue distinction
         let make_for_in = |var_name: &str, use_break: bool| FnDecl {
-            name: "scan".into(),
+            name: "scan".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "xs".into(),
                 ownership: Ownership::Let,
@@ -970,7 +986,7 @@ mod tests {
 
         // 2. Alpha-invariance for Option/Result match patterns
         let make_match = |ok_var: &str, err_var: &str| FnDecl {
-            name: "unwrap_res".into(),
+            name: "unwrap_res".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "r".into(),
                 ownership: Ownership::Let,
@@ -1018,7 +1034,7 @@ mod tests {
 
         // 3. OptionSome vs OptionNone distinct hashes
         let make_opt_match = |some_var: &str| FnDecl {
-            name: "opt_val".into(),
+            name: "opt_val".into(), type_params: Vec::new(),
             params: vec![Param {
                 name: "o".into(),
                 ownership: Ownership::Let,

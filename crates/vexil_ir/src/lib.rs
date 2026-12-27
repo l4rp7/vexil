@@ -249,6 +249,10 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
                     e.kind = ExprKind::Bool(!*b);
                     *folds += 1;
                 }
+                (UnOp::BitNot, ExprKind::Int(v)) => {
+                    e.kind = ExprKind::Int(!*v);
+                    *folds += 1;
+                }
                 _ => {}
             }
         }
@@ -269,6 +273,11 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
                     BinOp::Le => Some(ExprKind::Bool(a <= b)),
                     BinOp::Gt => Some(ExprKind::Bool(a > b)),
                     BinOp::Ge => Some(ExprKind::Bool(a >= b)),
+                    BinOp::BitAnd => Some(ExprKind::Int(a & b)),
+                    BinOp::BitOr => Some(ExprKind::Int(a | b)),
+                    BinOp::BitXor => Some(ExprKind::Int(a ^ b)),
+                    BinOp::Shl => Some(ExprKind::Int(a.wrapping_shl((*b as u64 & 63) as u32))),
+                    BinOp::Shr => Some(ExprKind::Int(a.wrapping_shr((*b as u64 & 63) as u32))),
                     _ => None,
                 };
                 if let Some(k) = folded {
@@ -417,7 +426,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "small_add".into(),
+                name: "small_add".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -460,7 +469,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "huge_ood_fn".into(),
+                name: "huge_ood_fn".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -489,7 +498,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "f".into(),
+                name: "f".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -556,7 +565,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "f".into(),
+                name: "f".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec![],
                 ret_ty: TypeExpr::Named("Option".into(), vec![TypeExpr::Int]),
@@ -616,7 +625,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "alg".into(),
+                name: "alg".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -682,7 +691,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "edge_div_mod".into(),
+                name: "edge_div_mod".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -733,7 +742,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "impure_mul0".into(),
+                name: "impure_mul0".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec!["io".into()],
                 ret_ty: TypeExpr::Int,
@@ -810,7 +819,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "v1_ir_features".into(),
+                name: "v1_ir_features".into(), type_params: Vec::new(),
                 params: vec![
                     Param {
                         name: "xs".into(),

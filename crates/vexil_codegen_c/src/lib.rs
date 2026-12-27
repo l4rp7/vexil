@@ -387,7 +387,7 @@ impl CodegenCtx {
                 vars.get(n).cloned()
             }
             ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeExpr::Bool),
-            ExprKind::Unary { op: UnOp::Neg, expr } => self.infer_expr_ty(expr, vars),
+            ExprKind::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => self.infer_expr_ty(expr, vars),
             ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
                     Some(TypeExpr::Bool)
@@ -2006,6 +2006,18 @@ VXL_MAYBE_UNUSED static inline uint64_t vxl_div_u64(uint64_t a, uint64_t b) {
 VXL_MAYBE_UNUSED static inline uint64_t vxl_mod_u64(uint64_t a, uint64_t b) {
   if (b == 0ULL) { fprintf(stderr, "VEXIL MODULO BY ZERO\n"); exit(1); }
   return a % b;
+}
+VXL_MAYBE_UNUSED static inline int64_t vxl_shl_i64(int64_t a, int64_t b) {
+  return (int64_t)((uint64_t)a << ((uint64_t)b & 63ULL));
+}
+VXL_MAYBE_UNUSED static inline int64_t vxl_shr_i64(int64_t a, int64_t b) {
+  return (a >> ((uint64_t)b & 63ULL));
+}
+VXL_MAYBE_UNUSED static inline uint64_t vxl_shl_u64(uint64_t a, uint64_t b) {
+  return (a << (b & 63ULL));
+}
+VXL_MAYBE_UNUSED static inline uint64_t vxl_shr_u64(uint64_t a, uint64_t b) {
+  return (a >> (b & 63ULL));
 }
 VXL_MAYBE_UNUSED static inline double vxl_bits_to_f64(uint64_t bits) {
   double d = 0.0;
@@ -3649,6 +3661,13 @@ fn emit_expr_with_tries(
                     }
                 }
                 UnOp::Not => format!("(!({}))", inner_c),
+                UnOp::BitNot => {
+                    if matches!(inner_ty, Some(TypeExpr::Uint)) {
+                        format!("(~(uint64_t)({}))", inner_c)
+                    } else {
+                        format!("(~(int64_t)({}))", inner_c)
+                    }
+                }
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
@@ -3719,7 +3738,7 @@ fn emit_expr_with_tries(
             }
 
             if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod) {
-                let op_ty = lhs_ty.or(rhs_ty).or_else(|| expected_ty.cloned());
+                let op_ty = lhs_ty.as_ref().or(rhs_ty.as_ref()).or(expected_ty);
                 match op_ty {
                     Some(TypeExpr::Float) => {
                         if *op == BinOp::Mod {
@@ -3743,6 +3762,15 @@ fn emit_expr_with_tries(
                 }
             }
 
+            if matches!(op, BinOp::Shl | BinOp::Shr) {
+                let op_ty = lhs_ty.as_ref().or(rhs_ty.as_ref()).or(expected_ty);
+                return match (matches!(op_ty, Some(TypeExpr::Uint)), op) {
+                    (true, BinOp::Shl) => format!("vxl_shl_u64({}, {})", lc, rc),
+                    (true, BinOp::Shr) => format!("vxl_shr_u64({}, {})", lc, rc),
+                    (false, BinOp::Shl) => format!("vxl_shl_i64({}, {})", lc, rc),
+                    _ => format!("vxl_shr_i64({}, {})", lc, rc),
+                };
+            }
             let cop = match op {
                 BinOp::And => "&&",
                 BinOp::Or => "||",
@@ -4198,7 +4226,7 @@ mod tests {
             }],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "color_val".into(),
+                name: "color_val".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "c".into(),
                     ownership: Ownership::Let,
@@ -4286,7 +4314,7 @@ mod tests {
             tests: vec![],
             functions: vec![
                 FnDecl {
-                    name: "safe_div".into(),
+                    name: "safe_div".into(), type_params: Vec::new(),
                     params: vec![
                         Param { name: "a".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp },
                         Param { name: "b".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp },
@@ -4339,7 +4367,7 @@ mod tests {
                     span: sp,
                 },
                 FnDecl {
-                    name: "chain".into(),
+                    name: "chain".into(), type_params: Vec::new(),
                     params: vec![
                         Param { name: "a".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp },
                         Param { name: "b".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp },
@@ -4382,7 +4410,7 @@ mod tests {
                     span: sp,
                 },
                 FnDecl {
-                    name: "lookup".into(),
+                    name: "lookup".into(), type_params: Vec::new(),
                     params: vec![Param { name: "m".into(), ownership: Ownership::Let, ty: map_ty, span: sp }],
                     effects: vec![],
                     ret_ty: opt_ty,
@@ -4444,7 +4472,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "demo".into(),
+                name: "demo".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec!["clock".into()],
                 ret_ty: TypeExpr::Int,
@@ -4594,7 +4622,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "save_and_load".into(),
+                name: "save_and_load".into(), type_params: Vec::new(),
                 params: vec![Param {
                     name: "path".into(),
                     ownership: Ownership::Let,
@@ -4805,7 +4833,7 @@ mod tests {
                 span: sp,
             }],
             functions: vec![FnDecl {
-                name: "main".into(),
+                name: "main".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec!["io".into()],
                 ret_ty: TypeExpr::Int,
@@ -4928,7 +4956,7 @@ mod tests {
             tests: vec![],
             functions: vec![
                 FnDecl {
-                    name: "probe".into(),
+                    name: "probe".into(), type_params: Vec::new(),
                     params: vec![],
                     effects: vec![],
                     ret_ty: res_bool,
@@ -4947,7 +4975,7 @@ mod tests {
                     span: sp,
                 },
                 FnDecl {
-                    name: "runner".into(),
+                    name: "runner".into(), type_params: Vec::new(),
                     params: vec![Param { name: "flag".into(), ownership: Ownership::Let, ty: TypeExpr::Bool, span: sp }],
                     effects: vec![],
                     ret_ty: res_int,
@@ -5026,7 +5054,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "main".into(),
+                name: "main".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec!["io".into()],
                 ret_ty: TypeExpr::Int,
@@ -5228,7 +5256,7 @@ mod tests {
             functions: vec![
                 // Function exercising IfExpr with `?` short-circuiting
                 FnDecl {
-                    name: "cond_try".into(),
+                    name: "cond_try".into(), type_params: Vec::new(),
                     params: vec![Param {
                         name: "use_ok".into(),
                         ownership: Ownership::Let,
@@ -5268,7 +5296,7 @@ mod tests {
                     span: sp,
                 },
                 FnDecl {
-                    name: "main".into(),
+                    name: "main".into(), type_params: Vec::new(),
                     params: vec![],
                     effects: vec!["io".into()],
                     ret_ty: TypeExpr::Int,
@@ -5697,7 +5725,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "main".into(),
+                name: "main".into(), type_params: Vec::new(),
                 params: vec![],
                 effects: vec!["io".into(), "fs".into()],
                 ret_ty: TypeExpr::Int,

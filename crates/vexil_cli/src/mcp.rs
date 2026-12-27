@@ -812,4 +812,80 @@ fn main() -> int {
         assert!(bck.diagnostics.iter().filter(|d| d.code == "VXL-T011").count() >= 2, "expected 2x VXL-T011: {:?}", bck.diagnostics);
     }
 
+
+    #[test]
+    fn b03a_e2e_c11_and_wasm_generics_and_bitwise() {
+        let src = r#"
+type Pair { a: int; b: int; }
+
+fn id[T](x: T) -> T {
+    return x;
+}
+
+fn pick_first[A, B](x: A, y: B) -> A {
+    return x;
+}
+
+fn main() -> int @[io] {
+    let n = id(42);
+    let p = id(new Pair { a: 10, b: 20 });
+    let s = pick_first("ok", 99);
+    let bits = ((240 & 60) | (1 << 4)) ^ ((~0) & 7);
+    let shifted = (1 << 66) + (32 >> 2);
+    let total = n + p.a + p.b + bits + shifted;
+    println(s);
+    println(int_to_str(total));
+    return 0;
+}
+"#;
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lex errors: {:?}", lerrs);
+        let (mut m, perrs) = vexil_parser::parse(&toks);
+        assert!(perrs.is_empty(), "parse errors: {:?}", perrs);
+        let ck = vexil_typeck::check_module(&m);
+        assert!(ck.diagnostics.is_empty(), "typeck errors: {:?}", ck.diagnostics);
+        vexil_typeck::desugar_impls_and_methods(&mut m);
+        let decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+
+        // 1. C11 compile & run with -Wall -Wextra -Werror
+        let c_code = vexil_codegen_c::emit_c(&m, &decs, false);
+        let pid = std::process::id();
+        let c_path = std::env::temp_dir().join(format!("vxl_b03a_{}.c", pid));
+        let bin_path = std::env::temp_dir().join(format!("vxl_b03a_{}", pid));
+        std::fs::write(&c_path, &c_code).unwrap();
+        let comp = std::process::Command::new("gcc")
+            .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-o"])
+            .arg(&bin_path)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("gcc");
+        assert!(comp.status.success(), "gcc failed:\n{}\nC:\n{}", String::from_utf8_lossy(&comp.stderr), c_code);
+        let run_c = std::process::Command::new(&bin_path).output().expect("run c");
+        assert!(run_c.status.success());
+        let out_c = String::from_utf8_lossy(&run_c.stdout).trim().to_string();
+        // bits = ((48 | 16) ^ 7) = 48 ^ 7 = 55; shifted = (1 << 2) + 8 = 12; total = 42 + 10 + 20 + 55 + 12 = 139
+        assert_eq!(out_c, "ok\n139", "unexpected C11 output: {}", out_c);
+        let _ = std::fs::remove_file(&c_path);
+        let _ = std::fs::remove_file(&bin_path);
+
+        // 2. WASM/WASI compile, validate, and run with Node WASI
+        let w_bytes = vexil_codegen_wasm::emit_wasm_with_target(&m, vexil_codegen_wasm::WasmTarget::Wasi)
+            .expect("wasm emit failed");
+        let wasm_path = std::env::temp_dir().join(format!("vxl_b03a_{}.wasm", pid));
+        let js_path = std::env::temp_dir().join(format!("vxl_b03a_{}.mjs", pid));
+        std::fs::write(&wasm_path, &w_bytes).unwrap();
+        let js = format!(
+            "import fs from 'fs'; import {{ WASI }} from 'wasi';\nconst wasi = new WASI({{ version: 'preview1', args: [], env: {{}} }});\nconst mod = await WebAssembly.compile(fs.readFileSync({:?}));\nconst inst = await WebAssembly.instantiate(mod, {{ wasi_snapshot_preview1: wasi.wasiImport }});\nwasi.start(inst);\n",
+            wasm_path.to_string_lossy()
+        );
+        std::fs::write(&js_path, js).unwrap();
+        let run_w = std::process::Command::new("node").arg(&js_path).output().expect("node wasi");
+        assert!(run_w.status.success(), "node wasi failed: {}", String::from_utf8_lossy(&run_w.stderr));
+        let out_w = String::from_utf8_lossy(&run_w.stdout).trim().to_string();
+        assert_eq!(out_w, out_c, "C11 vs WASI stdout mismatch");
+        let _ = std::fs::remove_file(&wasm_path);
+        let _ = std::fs::remove_file(&js_path);
+    }
+
 }

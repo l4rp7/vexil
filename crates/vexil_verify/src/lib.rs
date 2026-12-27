@@ -276,6 +276,7 @@ fn eval_expr_rt(m: &Module, e: &Expr, env: &HashMap<String, Val>, fuel: &mut usi
         ExprKind::Unary { op, expr } => match (op, eval_expr_rt(m, expr, env, fuel)?) {
             (UnOp::Neg, Val::Int(v)) => Some(Val::Int(v.wrapping_neg())),
             (UnOp::Not, Val::Bool(b)) => Some(Val::Bool(!b)),
+            (UnOp::BitNot, Val::Int(v)) => Some(Val::Int(!v)),
             _ => None,
         },
         ExprKind::Binary { op, lhs, rhs } => {
@@ -287,6 +288,11 @@ fn eval_expr_rt(m: &Module, e: &Expr, env: &HashMap<String, Val>, fuel: &mut usi
                 (BinOp::Mul, Val::Int(a), Val::Int(b)) => Some(Val::Int(a.wrapping_mul(b))),
                 (BinOp::Div, Val::Int(a), Val::Int(b)) if b != 0 => a.checked_div(b).map(Val::Int),
                 (BinOp::Mod, Val::Int(a), Val::Int(b)) if b != 0 => a.checked_rem(b).map(Val::Int),
+                (BinOp::BitAnd, Val::Int(a), Val::Int(b)) => Some(Val::Int(a & b)),
+                (BinOp::BitOr, Val::Int(a), Val::Int(b)) => Some(Val::Int(a | b)),
+                (BinOp::BitXor, Val::Int(a), Val::Int(b)) => Some(Val::Int(a ^ b)),
+                (BinOp::Shl, Val::Int(a), Val::Int(b)) => Some(Val::Int(a.wrapping_shl((b as u64 & 63) as u32))),
+                (BinOp::Shr, Val::Int(a), Val::Int(b)) => Some(Val::Int(a.wrapping_shr((b as u64 & 63) as u32))),
                 (BinOp::Eq, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a == b)),
                 (BinOp::Ne, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a != b)),
                 (BinOp::Lt, Val::Int(a), Val::Int(b)) => Some(Val::Bool(a < b)),
@@ -617,7 +623,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "sum_recip".into(),
+                name: "sum_recip".into(), type_params: Vec::new(),
                 params: vec![Param { name: "n".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -692,7 +698,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "div_wrap".into(),
+                name: "div_wrap".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -747,7 +753,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "push_sum".into(),
+                name: "push_sum".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -825,7 +831,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "safe_div_flipped".into(),
+                name: "safe_div_flipped".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
@@ -881,7 +887,7 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions: vec![FnDecl {
-                name: "bad_abs".into(),
+                name: "bad_abs".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
                 effects: vec![],
                 ret_ty: TypeExpr::Int,
