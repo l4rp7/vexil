@@ -619,6 +619,7 @@ impl CodegenCtx {
                     }
                 }
             }
+            ExprKind::Closure { .. } => None,
         }
     }
 
@@ -1204,7 +1205,7 @@ fn emit_list_helper(elem_ty: &TypeExpr, ctx: &CodegenCtx, out: &mut String) {
         ct = ct
     ));
     out.push_str(&format!(
-        "VXL_MAYBE_UNUSED static inline {lname} {lname}_push({lname} xs, {ct} val) {{\n  if (xs.len < 0LL || xs.len >= INT64_MAX) {{ fprintf(stderr, \"VEXIL LIST LENGTH OVERFLOW\\n\"); exit(1); }}\n  size_t len = (size_t)xs.len;\n  if (xs.data) {{\n    VxlListHdrAligned* h = ((VxlListHdrAligned*)xs.data) - 1;\n    if (h->hdr.magic == 0x56584C4C49535432ULL && h->hdr.cap > 0u && len == h->hdr.len_hwm && len < h->hdr.cap) {{\n      size_t expected = len;\n      if (__atomic_compare_exchange_n(&h->hdr.len_hwm, &expected, len + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {{\n        xs.data[len] = val;\n        return ({lname}){{ .data = xs.data, .len = xs.len + 1LL }};\n      }}\n    }}\n  }}\n  size_t old_cap = 0u;\n  if (xs.data) {{\n    VxlListHdrAligned* h = ((VxlListHdrAligned*)xs.data) - 1;\n    if (h->hdr.magic == 0x56584C4C49535432ULL) {{ old_cap = h->hdr.cap; }}\n  }}\n  size_t new_cap = (old_cap >= 4u) ? (old_cap * 2u) : 8u;\n  if (new_cap < len + 1u) {{ new_cap = len + 1u; }}\n  {ct}* buf = ({ct}*)vxl_list_alloc_buf(len + 1u, sizeof({ct}), new_cap);\n  if (len > 0u && xs.data) {{ memcpy(buf, xs.data, len * sizeof({ct})); }}\n  buf[len] = val;\n  return ({lname}){{ .data = buf, .len = xs.len + 1LL }};\n}}\n",
+        "VXL_MAYBE_UNUSED static inline {lname} {lname}_push({lname} xs, {ct} val) {{\n  if (xs.len < 0LL || xs.len >= INT64_MAX) {{ fprintf(stderr, \"VEXIL LIST LENGTH OVERFLOW\\n\"); exit(1); }}\n  size_t len = (size_t)xs.len;\n  if (xs.data) {{\n    VxlListHdrAligned* h = ((VxlListHdrAligned*)xs.data) - 1;\n    if (h->hdr.magic == 0x56584C4C49535432ULL && h->hdr.cap > 0u && len == __atomic_load_n(&h->hdr.len_hwm, __ATOMIC_ACQUIRE) && len < h->hdr.cap) {{\n      size_t expected = len;\n      if (__atomic_compare_exchange_n(&h->hdr.len_hwm, &expected, len + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {{\n        xs.data[len] = val;\n        return ({lname}){{ .data = xs.data, .len = xs.len + 1LL }};\n      }}\n    }}\n  }}\n  size_t old_cap = 0u;\n  if (xs.data) {{\n    VxlListHdrAligned* h = ((VxlListHdrAligned*)xs.data) - 1;\n    if (h->hdr.magic == 0x56584C4C49535432ULL) {{ old_cap = h->hdr.cap; }}\n  }}\n  size_t new_cap = (old_cap >= 4u && old_cap <= SIZE_MAX / 2u) ? (old_cap * 2u) : (old_cap >= 4u ? SIZE_MAX : 8u);\n  if (new_cap < len + 1u) {{ new_cap = len + 1u; }}\n  {ct}* buf = ({ct}*)vxl_list_alloc_buf(len + 1u, sizeof({ct}), new_cap);\n  if (len > 0u && xs.data) {{ memcpy(buf, xs.data, len * sizeof({ct})); }}\n  buf[len] = val;\n  return ({lname}){{ .data = buf, .len = xs.len + 1LL }};\n}}\n",
         lname = lname,
         ct = ct
     ));
@@ -4143,6 +4144,7 @@ fn emit_expr_with_tries(
             ));
             format!("(_vxl_arr{}.data[_vxl_idx{}])", tid, tid)
         }
+        ExprKind::Closure { .. } => "0LL".into(),
         ExprKind::EnumVariant { enum_name, variant, args } => {
             if ctx.enum_has_payloads(enum_name) {
                 let rendered: Vec<String> = args.iter().enumerate().map(|(i, a)| {

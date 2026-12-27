@@ -888,4 +888,119 @@ fn main() -> int @[io] {
         let _ = std::fs::remove_file(&js_path);
     }
 
+    #[test]
+    fn w12_e2e_c11_asan_wasm_hof_and_fixes() {
+        // 1. Verify W11 payload-enum == rejection (VXL-T009)
+        let bad_eq = r#"
+enum Boxed { Val(int), Empty }
+fn main() -> int {
+    let a = Boxed::Val(1);
+    let b = Boxed::Val(1);
+    if a == b { return 1; }
+    return 0;
+}
+"#;
+        let (t1, l1) = vexil_lexer::tokenize(bad_eq);
+        assert!(l1.is_empty());
+        let (m1, p1) = vexil_parser::parse(&t1);
+        assert!(p1.is_empty());
+        let c1 = vexil_typeck::check_module(&m1);
+        assert!(c1.diagnostics.iter().any(|e| e.code == "VXL-T009"), "expected VXL-T009 on payload enum ==, got: {:?}", c1.diagnostics);
+
+        // 2. Verify standalone closure rejection (VXL-T020)
+        let bad_clo = "fn main() -> int { let f = |x| x + 1; return 0; }";
+        let (t2, _) = vexil_lexer::tokenize(bad_clo);
+        let (m2, _) = vexil_parser::parse(&t2);
+        let c2 = vexil_typeck::check_module(&m2);
+        assert!(c2.diagnostics.iter().any(|e| e.code == "VXL-T020"), "expected VXL-T020 on standalone closure, got: {:?}", c2.diagnostics);
+
+        // 3. Full E2E C11 (ASan+UBSan) + WASM/WASI parity for [B03b] HOFs + [F08] non-Po2 list stress + generics + impl methods
+        let src = r#"
+type Pt { x: int; y: int; }
+impl Pt {
+    fn norm(self) -> int { return self.x * self.x + self.y * self.y; }
+}
+fn id[T](x: T) -> T { return x; }
+
+fn main() @[io] -> int {
+    let xs = [1, 2, 3, 4, 5];
+    let doubled = list_map(xs, |x| id(x) * 2);
+    let big = list_filter(doubled, |y| y > 4);
+    let total = list_reduce(big, 0, |acc, v| acc + v);
+    let nested = list_reduce(list_filter(list_map(xs, |x| x + 1), |y| y % 2 == 0), 10, |a, b| a + b);
+
+    let pts = [new Pt { x: 3, y: 4 }, new Pt { x: 5, y: 12 }];
+    let norms = list_map(pts, |p| p.norm());
+    let norm_sum = list_reduce(norms, 0, |a, b| a + b);
+
+    // [F08] CRITICAL non-Po2 ListLit (len=3 -> 24B) push + 32B alloc stress
+    mut non_po2 = [10, 20, 30];
+    non_po2 = list_push(non_po2, 40);
+    let sentinel = [100, 200, 300, 400];
+    let po2_check = non_po2[0] + non_po2[3] + sentinel[0] + sentinel[3];
+
+    println(int_to_str(total));
+    println(int_to_str(nested));
+    println(int_to_str(norm_sum));
+    println(int_to_str(po2_check));
+    return 0;
+}
+"#;
+        // Formatter round-trip check for generic fn + closure
+        let (toks, lerrs) = vexil_lexer::tokenize(src);
+        assert!(lerrs.is_empty(), "lex errors: {:?}", lerrs);
+        let (mut m, perrs) = vexil_parser::parse(&toks);
+        assert!(perrs.is_empty(), "parse errors: {:?}", perrs);
+        let formatted = vexil_parser::format_module(&m, false);
+        assert!(formatted.contains("fn id[T]"), "formatter dropped type_params: {}", formatted);
+        assert!(formatted.contains("|x|"), "formatter dropped closure: {}", formatted);
+
+        let chk = vexil_typeck::check_module(&m);
+        assert!(chk.diagnostics.is_empty(), "typeck errors: {:?}", chk.diagnostics);
+        vexil_typeck::desugar_impls_and_methods(&mut m);
+
+        let decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+        let c_code = vexil_codegen_c::emit_c(&m, &decs, false);
+        let dir = std::env::temp_dir().join("vexil_w12_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let c_path = dir.join("w12.c");
+        let bin_path = dir.join("w12_bin");
+        std::fs::write(&c_path, &c_code).unwrap();
+        let cc = std::process::Command::new("gcc")
+            .args(&["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", c_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap(), "-lm"])
+            .output()
+            .expect("gcc failed");
+        assert!(cc.status.success(), "gcc ASan+UBSan failed:
+{}", String::from_utf8_lossy(&cc.stderr));
+        let run = std::process::Command::new(&bin_path).output().expect("run c bin");
+        assert!(run.status.success(), "c bin ASan/UBSan failed:
+{}", String::from_utf8_lossy(&run.stderr));
+        let c_out = String::from_utf8_lossy(&run.stdout).to_string();
+        // total = 6+8+10 = 24; nested = 10 + (2+4+6) = 22; norm_sum = 25 + 169 = 194; po2_check = 10+40+100+400 = 550
+        assert_eq!(c_out, "24
+22
+194
+550
+");
+
+        let wasm = vexil_codegen_wasm::emit_wasm_with_target(&m, vexil_codegen_wasm::WasmTarget::Wasi).expect("emit_wasm_wasi");
+        let wasm_path = dir.join("w12.wasm");
+        let runner = dir.join("run_w12.mjs");
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&runner, format!(
+            "import fs from 'fs'; import {{ WASI }} from 'wasi';
+const wasi = new WASI({{ version: 'preview1' }});
+const mod = await WebAssembly.compile(fs.readFileSync({:?}));
+const inst = await WebAssembly.instantiate(mod, {{ wasi_snapshot_preview1: wasi.wasiImport }});
+wasi.start(inst);
+",
+            wasm_path.to_str().unwrap()
+        )).unwrap();
+        let node = std::process::Command::new("node").arg(&runner).output().expect("node wasi");
+        assert!(node.status.success(), "WASI failed:
+{}", String::from_utf8_lossy(&node.stderr));
+        let wasi_out = String::from_utf8_lossy(&node.stdout).to_string();
+        assert_eq!(wasi_out, c_out, "WASM/WASI vs C11 parity mismatch for W12");
+    }
+
 }

@@ -916,5 +916,8 @@ fn collect_expr_calls(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_calls(receiver, out);
             for a in args { collect_expr_calls(a, out); }
         }
+        ExprKind::Closure { body, .. } => {
+            collect_expr_calls(body, out);
+        }
     }
 }

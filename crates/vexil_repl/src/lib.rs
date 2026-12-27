@@ -987,6 +987,7 @@ fn eval_expr_rt(
                 _ => Err(EvalErr::Unsupported),
             }
         }
+        ExprKind::Closure { .. } => Err(EvalErr::Unsupported),
     }
 }
 

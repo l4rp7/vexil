@@ -231,7 +231,7 @@ fn is_pure_expr(e: &Expr) -> bool {
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             is_pure_expr(cond) && is_pure_expr(then_expr) && is_pure_expr(else_expr)
         }
-        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Index { .. } | ExprKind::Try(_) => false,
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Index { .. } | ExprKind::Try(_) | ExprKind::Closure { .. } => false,
     }
 }
 

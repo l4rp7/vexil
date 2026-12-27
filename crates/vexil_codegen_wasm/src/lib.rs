@@ -894,7 +894,7 @@ fn infer_expr_val(
                 }
             }
         },
-        ExprKind::MethodCall { .. } => None,
+        ExprKind::MethodCall { .. } | ExprKind::Closure { .. } => None,
     }
 }
 
@@ -1244,7 +1244,7 @@ fn expr_supported(
                 other => allowed_fns.contains(other),
             }
         }
-        ExprKind::MethodCall { .. } => false,
+        ExprKind::MethodCall { .. } | ExprKind::Closure { .. } => false,
     }
 }
 
@@ -2329,6 +2329,7 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
         match &rty {
             WasmVal::Str => needs.uses_strings = true,
             WasmVal::Struct(_) => needs.uses_structs = true,
+            WasmVal::Enum(eid) if tables.enums[*eid as usize].has_payloads => needs.uses_heap = true,
             v if v.uses_heap() => needs.uses_heap = true,
             _ => {}
         }
@@ -2338,6 +2339,7 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
             match &pty {
                 WasmVal::Str => needs.uses_strings = true,
                 WasmVal::Struct(_) => needs.uses_structs = true,
+                WasmVal::Enum(eid) if tables.enums[*eid as usize].has_payloads => needs.uses_heap = true,
                 v if v.uses_heap() => needs.uses_heap = true,
                 _ => {}
             }
@@ -4712,6 +4714,16 @@ fn build_helper_free_buf() -> Vec<u8> {
     b.push(0x0f); // return
     b.push(0x0b);
 
+    // [F08] guard: if (size & (size - 1)) != 0 -> return (reject non-power-of-two buffers)
+    emit_local_get(1, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b); // i32.sub
+    b.push(0x71); // i32.and
+    b.push(0x04); b.push(0x40);
+    b.push(0x0f); // return
+    b.push(0x0b);
+
     // head_addr = 24 + ((29 - clz(size - 1)) << 2)
     emit_i32_const(24, &mut b);
     emit_i32_const(29, &mut b);
@@ -5590,7 +5602,7 @@ impl FuncEmitter {
                     }
                 }
             },
-            ExprKind::MethodCall { .. } => WasmVal::Void,
+            ExprKind::MethodCall { .. } | ExprKind::Closure { .. } => WasmVal::Void,
         }
     }
 
@@ -6883,7 +6895,7 @@ impl FuncEmitter {
                     emit_call(fidx, &mut self.ops);
                 }
             },
-            ExprKind::MethodCall { .. } => return Err("MethodCall must be desugared before WASM codegen".into()),
+            ExprKind::MethodCall { .. } | ExprKind::Closure { .. } => return Err("MethodCall/Closure must be desugared before WASM codegen".into()),
         }
         Ok(())
     }

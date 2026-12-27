@@ -13,6 +13,9 @@ const POLYMORPHIC_BUILTINS: &[&str] = &[
     "len",
     "list_push",
     "list_pop",
+    "list_map",
+    "list_filter",
+    "list_reduce",
     "list_sum",
     "list_min",
     "list_max",
@@ -2061,8 +2064,12 @@ impl Checker {
                         }
                     }
                     BinOp::Eq | BinOp::Ne => {
+                        let lt_payload_enum = matches!(&lt, Ty::Enum(n) if self.enum_payloads.iter().any(|((en, _), pts)| en == n && !pts.is_empty()));
+                        let rt_payload_enum = matches!(&rt, Ty::Enum(n) if self.enum_payloads.iter().any(|((en, _), pts)| en == n && !pts.is_empty()));
                         let non_comparable = matches!(lt, Ty::Void | Ty::Channel(_) | Ty::Task(_))
-                            || matches!(rt, Ty::Void | Ty::Channel(_) | Ty::Task(_));
+                            || matches!(rt, Ty::Void | Ty::Channel(_) | Ty::Task(_))
+                            || lt_payload_enum
+                            || rt_payload_enum;
                         if non_comparable {
                             let id = self.emit(
                                 "VXL-T009",
@@ -2137,6 +2144,65 @@ impl Checker {
                             return Ty::Poison(id);
                         }
                     }
+                }
+                if matches!(callee.as_str(), "list_map" | "list_filter" | "list_reduce") {
+                    let want = if callee == "list_reduce" { 3 } else { 2 };
+                    if args.len() != want {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        let id = self.emit("VXL-T011", format!("`{}` expects {} args, found {}", callee, want, args.len()), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let elem_ty = match self.check_expr(&args[0], env, ret_ty, allowed_effects) {
+                        Ty::List(t) => *t,
+                        Ty::Poison(r) => {
+                            self.suppress_cascade(r);
+                            return Ty::Poison(r);
+                        }
+                        other => {
+                            let id = self.emit("VXL-T012", format!("arg 1 to `{}`: expected `List[T]`, found `{}`", callee, other.display_str()), args[0].span);
+                            return Ty::Poison(id);
+                        }
+                    };
+                    let clo_idx = want - 1;
+                    let (params, body) = match &args[clo_idx].kind {
+                        ExprKind::Closure { params, body } => (params, body),
+                        _ => {
+                            let id = self.emit("VXL-T020", format!("arg {} to `{}` must be a closure `|...| expr`", want, callee), args[clo_idx].span);
+                            return Ty::Poison(id);
+                        }
+                    };
+                    let want_p = if callee == "list_reduce" { 2 } else { 1 };
+                    if params.len() != want_p {
+                        let id = self.emit("VXL-T011", format!("closure in `{}` expects {} param(s), found {}", callee, want_p, params.len()), args[clo_idx].span);
+                        return Ty::Poison(id);
+                    }
+                    let mut cenv = env.clone();
+                    if callee == "list_reduce" {
+                        let acc_ty = self.check_expr(&args[1], env, ret_ty, allowed_effects);
+                        if let Ty::Poison(r) = acc_ty {
+                            self.suppress_cascade(r);
+                            return Ty::Poison(r);
+                        }
+                        cenv.insert(params[0].clone(), VarInfo { ty: acc_ty.clone(), ownership: Ownership::Let, moved: false, closed: false, joined: false, decl_span: args[clo_idx].span });
+                        cenv.insert(params[1].clone(), VarInfo { ty: elem_ty, ownership: Ownership::Let, moved: false, closed: false, joined: false, decl_span: args[clo_idx].span });
+                        let bt = self.check_expr(body, &mut cenv, ret_ty, allowed_effects);
+                        if !bt.is_poison() && !matches_with_lit(&bt, &acc_ty, body) {
+                            self.emit("VXL-T012", format!("`list_reduce` body must match accumulator `{}`, found `{}`", acc_ty.display_str(), bt.display_str()), body.span);
+                        }
+                        return acc_ty;
+                    }
+                    cenv.insert(params[0].clone(), VarInfo { ty: elem_ty.clone(), ownership: Ownership::Let, moved: false, closed: false, joined: false, decl_span: args[clo_idx].span });
+                    let bt = self.check_expr(body, &mut cenv, ret_ty, allowed_effects);
+                    if bt.is_poison() {
+                        return bt;
+                    }
+                    if callee == "list_filter" {
+                        if bt != Ty::Bool {
+                            self.emit("VXL-T012", format!("`list_filter` predicate must be `bool`, found `{}`", bt.display_str()), body.span);
+                        }
+                        return Ty::List(Box::new(elem_ty));
+                    }
+                    return Ty::List(Box::new(bt));
                 }
                 if callee == "list_push" {
                     if args.len() != 2 {
@@ -2911,6 +2977,13 @@ impl Checker {
                                         arg.span,
                                     );
                                 }
+                                if let ExprKind::Var(ref vname) = arg.kind {
+                                    if let Some(info) = env.get_mut(vname) {
+                                        if info.ownership == Ownership::Own || matches!(info.ty, Ty::Task(_)) {
+                                            info.moved = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Ty::Enum(enum_name.clone())
@@ -2973,6 +3046,14 @@ impl Checker {
                         Ty::Poison(id)
                     }
                 }
+            }
+            ExprKind::Closure { .. } => {
+                let id = self.emit(
+                    "VXL-T020",
+                    "closures are only supported as arguments to `list_map`, `list_filter`, or `list_reduce`".into(),
+                    expr.span,
+                );
+                Ty::Poison(id)
             }
             ExprKind::IfExpr { cond, then_expr, else_expr } => {
                 let ct = self.check_expr(cond, env, ret_ty, allowed_effects);
@@ -3288,6 +3369,36 @@ pub fn monomorphize_generics(module: &mut Module) {
     ) {
         match &mut e.kind {
             ExprKind::Call { callee, args } => {
+                if matches!(callee.as_str(), "list_map" | "list_filter" | "list_reduce") {
+                    let want = if callee == "list_reduce" { 3 } else { 2 };
+                    if args.len() == want {
+                        mono_expr(&mut args[0], env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                        if callee == "list_reduce" {
+                            mono_expr(&mut args[1], env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                        }
+                        let elem_ty = match infer_expr_t(&args[0], env, struct_fields, fn_rets) {
+                            Some(TypeExpr::Named(ref n, ref targs)) if n == "List" && !targs.is_empty() => Some(targs[0].clone()),
+                            _ => None,
+                        };
+                        let acc_ty = if callee == "list_reduce" {
+                            infer_expr_t(&args[1], env, struct_fields, fn_rets)
+                        } else {
+                            None
+                        };
+                        let clo_idx = want - 1;
+                        if let ExprKind::Closure { ref params, ref mut body } = args[clo_idx].kind {
+                            let mut cenv = env.clone();
+                            if callee == "list_reduce" && params.len() == 2 {
+                                if let Some(at) = acc_ty { cenv.insert(params[0].clone(), at); }
+                                if let Some(et) = elem_ty { cenv.insert(params[1].clone(), et); }
+                            } else if params.len() == 1 {
+                                if let Some(et) = elem_ty { cenv.insert(params[0].clone(), et); }
+                            }
+                            mono_expr(body, &cenv, struct_fields, fn_rets, templates, instantiated, new_fns);
+                        }
+                        return;
+                    }
+                }
                 for a in args.iter_mut() {
                     mono_expr(a, env, struct_fields, fn_rets, templates, instantiated, new_fns);
                 }
@@ -3413,6 +3524,7 @@ pub fn monomorphize_generics(module: &mut Module) {
                 }
                 Stmt::Match { scrutinee, arms, .. } => {
                     mono_expr(scrutinee, env, struct_fields, fn_rets, templates, instantiated, new_fns);
+                    let scr_ty = infer_expr_t(scrutinee, env, struct_fields, fn_rets);
                     for arm in arms {
                         let mut ae = env.clone();
                         if let MatchPattern::EnumVariant { enum_name, variant, bindings } = &arm.pattern {
@@ -3420,6 +3532,19 @@ pub fn monomorphize_generics(module: &mut Module) {
                                 for (b, ty) in bindings.iter().zip(pts.iter()) {
                                     if b != "_" { ae.insert(b.clone(), ty.clone()); }
                                 }
+                            }
+                        } else if let Some(TypeExpr::Named(ref n, ref targs)) = scr_ty {
+                            match &arm.pattern {
+                                MatchPattern::OptionSome(v) if n == "Option" && !targs.is_empty() && v != "_" => {
+                                    ae.insert(v.clone(), targs[0].clone());
+                                }
+                                MatchPattern::ResultOk(v) if n == "Result" && !targs.is_empty() && v != "_" => {
+                                    ae.insert(v.clone(), targs[0].clone());
+                                }
+                                MatchPattern::ResultErr(v) if n == "Result" && targs.len() >= 2 && v != "_" => {
+                                    ae.insert(v.clone(), targs[1].clone());
+                                }
+                                _ => {}
                             }
                         }
                         mono_stmts(&mut arm.body, &mut ae, struct_fields, enum_payloads_ast, fn_rets, templates, instantiated, new_fns);
@@ -3509,8 +3634,328 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
                 None
             }
             ExprKind::IfExpr { then_expr, .. } => infer_ty(then_expr, env, struct_fields, fn_rets),
+
+            ExprKind::Unary { op, expr } => match op {
+                UnOp::Not => Some(TypeExpr::Bool),
+                UnOp::Neg | UnOp::BitNot => infer_ty(expr, env, struct_fields, fn_rets),
+            },
+            ExprKind::Binary { op, lhs, .. } => match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
+                    Some(TypeExpr::Bool)
+                }
+                _ => infer_ty(lhs, env, struct_fields, fn_rets),
+            },
+            ExprKind::ListLit(elems) => {
+                if let Some(first) = elems.first() {
+                    infer_ty(first, env, struct_fields, fn_rets)
+                        .map(|et| TypeExpr::Named("List".into(), vec![et]))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
+    }
+
+    fn subst_var_expr(e: &mut Expr, repl: &HashMap<String, String>) {
+        match &mut e.kind {
+            ExprKind::Var(n) => {
+                if let Some(r) = repl.get(n) {
+                    *n = r.clone();
+                }
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => subst_var_expr(expr, repl),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                subst_var_expr(lhs, repl);
+                subst_var_expr(rhs, repl);
+            }
+            ExprKind::Call { args, .. } | ExprKind::EnumVariant { args, .. } | ExprKind::ListLit(args) => {
+                for a in args { subst_var_expr(a, repl); }
+            }
+            ExprKind::Field { target, .. } => subst_var_expr(target, repl),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                subst_var_expr(receiver, repl);
+                for a in args { subst_var_expr(a, repl); }
+            }
+            ExprKind::Index { target, index } => {
+                subst_var_expr(target, repl);
+                subst_var_expr(index, repl);
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fe) in fields { subst_var_expr(fe, repl); }
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                subst_var_expr(cond, repl);
+                subst_var_expr(then_expr, repl);
+                subst_var_expr(else_expr, repl);
+            }
+            ExprKind::Closure { params, body } => {
+                let mut inner = repl.clone();
+                for p in params.iter() { inner.remove(p); }
+                subst_var_expr(body, &inner);
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => {}
+        }
+    }
+
+    fn desugar_hof_expr(
+        e: &mut Expr,
+        hoist: &mut Vec<Stmt>,
+        env: &mut HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &HashMap<String, TypeExpr>,
+        counter: &mut usize,
+    ) {
+        let sp = e.span;
+        match &mut e.kind {
+            ExprKind::Call { callee, args } if matches!(callee.as_str(), "list_map" | "list_filter" | "list_reduce") => {
+                let kind = callee.clone();
+                let want = if kind == "list_reduce" { 3 } else { 2 };
+                if args.len() != want { return; }
+                desugar_hof_expr(&mut args[0], hoist, env, struct_fields, fn_rets, counter);
+                if kind == "list_reduce" {
+                    desugar_hof_expr(&mut args[1], hoist, env, struct_fields, fn_rets, counter);
+                }
+                let elem_ty = match infer_ty(&args[0], env, struct_fields, fn_rets) {
+                    Some(TypeExpr::Named(ref n, ref targs)) if n == "List" && !targs.is_empty() => targs[0].clone(),
+                    _ => TypeExpr::Int,
+                };
+                let clo_idx = want - 1;
+                let (params, mut body_expr) = match &args[clo_idx].kind {
+                    ExprKind::Closure { params, body } => (params.clone(), (**body).clone()),
+                    _ => return,
+                };
+                let id = *counter;
+                *counter += 1;
+                let acc_name = format!("__hof_{}", id);
+                let it_name = format!("__hof_it_{}", id);
+                let xs_expr = args[0].clone();
+                let mut body_hoist = Vec::new();
+                if kind == "list_reduce" {
+                    if params.len() != 2 { return; }
+                    let init_expr = args[1].clone();
+                    let acc_ty = infer_ty(&init_expr, env, struct_fields, fn_rets).unwrap_or(TypeExpr::Int);
+                    let mut repl = HashMap::new();
+                    repl.insert(params[0].clone(), acc_name.clone());
+                    repl.insert(params[1].clone(), it_name.clone());
+                    subst_var_expr(&mut body_expr, &repl);
+                    let mut benv = env.clone();
+                    benv.insert(acc_name.clone(), acc_ty.clone());
+                    benv.insert(it_name.clone(), elem_ty.clone());
+                    desugar_hof_expr(&mut body_expr, &mut body_hoist, &mut benv, struct_fields, fn_rets, counter);
+                    hoist.push(Stmt::Let {
+                        name: acc_name.clone(),
+                        ownership: Ownership::Mut,
+                        ty: Some(acc_ty.clone()),
+                        value: init_expr,
+                        span: sp,
+                    });
+                    body_hoist.push(Stmt::Assign {
+                        name: acc_name.clone(),
+                        value: body_expr,
+                        span: sp,
+                    });
+                    hoist.push(Stmt::ForIn {
+                        var: it_name,
+                        iter: xs_expr,
+                        body: body_hoist,
+                        span: sp,
+                    });
+                    env.insert(acc_name.clone(), acc_ty);
+                    e.kind = ExprKind::Var(acc_name);
+                    return;
+                }
+                if params.len() != 1 { return; }
+                let mut repl = HashMap::new();
+                repl.insert(params[0].clone(), it_name.clone());
+                subst_var_expr(&mut body_expr, &repl);
+                let mut benv = env.clone();
+                benv.insert(it_name.clone(), elem_ty.clone());
+                desugar_hof_expr(&mut body_expr, &mut body_hoist, &mut benv, struct_fields, fn_rets, counter);
+                let out_elem_ty = if kind == "list_filter" {
+                    elem_ty.clone()
+                } else {
+                    infer_ty(&body_expr, &benv, struct_fields, fn_rets).unwrap_or(elem_ty.clone())
+                };
+                let out_list_ty = TypeExpr::Named("List".into(), vec![out_elem_ty]);
+                hoist.push(Stmt::Let {
+                    name: acc_name.clone(),
+                    ownership: Ownership::Mut,
+                    ty: Some(out_list_ty.clone()),
+                    value: Expr { kind: ExprKind::ListLit(Vec::new()), span: sp },
+                    span: sp,
+                });
+                let push_stmt = Stmt::Assign {
+                    name: acc_name.clone(),
+                    value: Expr {
+                        kind: ExprKind::Call {
+                            callee: "list_push".into(),
+                            args: vec![
+                                Expr { kind: ExprKind::Var(acc_name.clone()), span: sp },
+                                if kind == "list_filter" {
+                                    Expr { kind: ExprKind::Var(it_name.clone()), span: sp }
+                                } else {
+                                    body_expr.clone()
+                                },
+                            ],
+                        },
+                        span: sp,
+                    },
+                    span: sp,
+                };
+                if kind == "list_filter" {
+                    body_hoist.push(Stmt::If {
+                        cond: body_expr,
+                        then_body: vec![push_stmt],
+                        else_body: Vec::new(),
+                        span: sp,
+                    });
+                } else {
+                    body_hoist.push(push_stmt);
+                }
+                hoist.push(Stmt::ForIn {
+                    var: it_name,
+                    iter: xs_expr,
+                    body: body_hoist,
+                    span: sp,
+                });
+                env.insert(acc_name.clone(), out_list_ty);
+                e.kind = ExprKind::Var(acc_name);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => {
+                desugar_hof_expr(expr, hoist, env, struct_fields, fn_rets, counter);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                desugar_hof_expr(lhs, hoist, env, struct_fields, fn_rets, counter);
+                desugar_hof_expr(rhs, hoist, env, struct_fields, fn_rets, counter);
+            }
+            ExprKind::Call { args, .. } | ExprKind::EnumVariant { args, .. } | ExprKind::ListLit(args) => {
+                for a in args { desugar_hof_expr(a, hoist, env, struct_fields, fn_rets, counter); }
+            }
+            ExprKind::Field { target, .. } => {
+                desugar_hof_expr(target, hoist, env, struct_fields, fn_rets, counter);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                desugar_hof_expr(receiver, hoist, env, struct_fields, fn_rets, counter);
+                for a in args { desugar_hof_expr(a, hoist, env, struct_fields, fn_rets, counter); }
+            }
+            ExprKind::Index { target, index } => {
+                desugar_hof_expr(target, hoist, env, struct_fields, fn_rets, counter);
+                desugar_hof_expr(index, hoist, env, struct_fields, fn_rets, counter);
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fe) in fields { desugar_hof_expr(fe, hoist, env, struct_fields, fn_rets, counter); }
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                desugar_hof_expr(cond, hoist, env, struct_fields, fn_rets, counter);
+                desugar_hof_expr(then_expr, hoist, env, struct_fields, fn_rets, counter);
+                desugar_hof_expr(else_expr, hoist, env, struct_fields, fn_rets, counter);
+            }
+            ExprKind::Closure { .. }
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => {}
+        }
+    }
+
+    fn desugar_hof_stmts(
+        stmts: &mut Vec<Stmt>,
+        env: &mut HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &HashMap<String, TypeExpr>,
+        enum_payloads_ast: &HashMap<(String, String), Vec<TypeExpr>>,
+        counter: &mut usize,
+    ) {
+        let old = std::mem::take(stmts);
+        let mut out = Vec::with_capacity(old.len());
+        for mut s in old {
+            let mut hoist = Vec::new();
+            match &mut s {
+                Stmt::Let { name, ty, value, .. } => {
+                    desugar_hof_expr(value, &mut hoist, env, struct_fields, fn_rets, counter);
+                    let t = ty.clone().or_else(|| infer_ty(value, env, struct_fields, fn_rets));
+                    if let Some(t) = t { env.insert(name.clone(), t); }
+                }
+                Stmt::Assign { value, .. }
+                | Stmt::FieldAssign { value, .. }
+                | Stmt::Return { value: Some(value), .. }
+                | Stmt::Fail { value, .. }
+                | Stmt::ExprStmt { expr: value, .. } => {
+                    desugar_hof_expr(value, &mut hoist, env, struct_fields, fn_rets, counter);
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    desugar_hof_expr(index, &mut hoist, env, struct_fields, fn_rets, counter);
+                    desugar_hof_expr(value, &mut hoist, env, struct_fields, fn_rets, counter);
+                }
+                Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    desugar_hof_expr(cond, &mut hoist, env, struct_fields, fn_rets, counter);
+                    let mut te = env.clone();
+                    desugar_hof_stmts(then_body, &mut te, struct_fields, fn_rets, enum_payloads_ast, counter);
+                    let mut ee = env.clone();
+                    desugar_hof_stmts(else_body, &mut ee, struct_fields, fn_rets, enum_payloads_ast, counter);
+                }
+                Stmt::While { body, .. } => {
+                    let mut be = env.clone();
+                    desugar_hof_stmts(body, &mut be, struct_fields, fn_rets, enum_payloads_ast, counter);
+                }
+                Stmt::ForRange { var, start, end, body, .. } => {
+                    desugar_hof_expr(start, &mut hoist, env, struct_fields, fn_rets, counter);
+                    desugar_hof_expr(end, &mut hoist, env, struct_fields, fn_rets, counter);
+                    let mut be = env.clone();
+                    be.insert(var.clone(), TypeExpr::Int);
+                    desugar_hof_stmts(body, &mut be, struct_fields, fn_rets, enum_payloads_ast, counter);
+                }
+                Stmt::ForIn { var, iter, body, .. } => {
+                    desugar_hof_expr(iter, &mut hoist, env, struct_fields, fn_rets, counter);
+                    let mut be = env.clone();
+                    if let Some(TypeExpr::Named(ref n, ref args)) = infer_ty(iter, env, struct_fields, fn_rets) {
+                        if n == "List" && !args.is_empty() { be.insert(var.clone(), args[0].clone()); }
+                    }
+                    desugar_hof_stmts(body, &mut be, struct_fields, fn_rets, enum_payloads_ast, counter);
+                }
+                Stmt::Guard { cond, else_stmt, .. } => {
+                    desugar_hof_expr(cond, &mut hoist, env, struct_fields, fn_rets, counter);
+                    let mut ge = env.clone();
+                    let mut tmp = vec![(**else_stmt).clone()];
+                    desugar_hof_stmts(&mut tmp, &mut ge, struct_fields, fn_rets, enum_payloads_ast, counter);
+                    if tmp.len() == 1 { **else_stmt = tmp.remove(0); }
+                }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    desugar_hof_expr(scrutinee, &mut hoist, env, struct_fields, fn_rets, counter);
+                    let scr_ty = infer_ty(scrutinee, env, struct_fields, fn_rets);
+                    for arm in arms {
+                        let mut ae = env.clone();
+                        if let MatchPattern::EnumVariant { enum_name, variant, bindings } = &arm.pattern {
+                            if let Some(pts) = enum_payloads_ast.get(&(enum_name.clone(), variant.clone())) {
+                                for (b, ty) in bindings.iter().zip(pts.iter()) {
+                                    if b != "_" { ae.insert(b.clone(), ty.clone()); }
+                                }
+                            }
+                        } else if let Some(TypeExpr::Named(ref n, ref targs)) = scr_ty {
+                            match &arm.pattern {
+                                MatchPattern::OptionSome(v) if n == "Option" && !targs.is_empty() && v != "_" => {
+                                    ae.insert(v.clone(), targs[0].clone());
+                                }
+                                MatchPattern::ResultOk(v) if n == "Result" && !targs.is_empty() && v != "_" => {
+                                    ae.insert(v.clone(), targs[0].clone());
+                                }
+                                MatchPattern::ResultErr(v) if n == "Result" && targs.len() >= 2 && v != "_" => {
+                                    ae.insert(v.clone(), targs[1].clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        desugar_hof_stmts(&mut arm.body, &mut ae, struct_fields, fn_rets, enum_payloads_ast, counter);
+                    }
+                }
+            }
+            out.extend(hoist);
+            out.push(s);
+        }
+        *stmts = out;
     }
 
     fn rewrite_expr(
@@ -3643,7 +4088,15 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
         }
     }
 
+    monomorphize_generics(module);
+    for f in &module.functions {
+        fn_rets.insert(f.name.clone(), f.ret_ty.clone());
+    }
+    let mut hof_counter: usize = 0;
     for f in &mut module.functions {
+        let mut hof_env = HashMap::new();
+        for p in &f.params { hof_env.insert(p.name.clone(), p.ty.clone()); }
+        desugar_hof_stmts(&mut f.body, &mut hof_env, &struct_fields, &fn_rets, &enum_payloads_ast, &mut hof_counter);
         let mut env = HashMap::new();
         for p in &f.params { env.insert(p.name.clone(), p.ty.clone()); }
         for c in &mut f.pre_conds { rewrite_expr(c, &env, &struct_fields, &fn_rets); }
@@ -3651,6 +4104,8 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
         rewrite_stmts(&mut f.body, &mut env, &struct_fields, &fn_rets, &enum_payloads_ast);
     }
     for t in &mut module.tests {
+        let mut hof_env = HashMap::new();
+        desugar_hof_stmts(&mut t.body, &mut hof_env, &struct_fields, &fn_rets, &enum_payloads_ast, &mut hof_counter);
         let mut env = HashMap::new();
         rewrite_stmts(&mut t.body, &mut env, &struct_fields, &fn_rets, &enum_payloads_ast);
     }

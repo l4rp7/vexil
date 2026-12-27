@@ -327,6 +327,10 @@ pub enum ExprKind {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
+    Closure {
+        params: Vec<String>,
+        body: Box<Expr>,
+    },
 }
 
 // ============================================================================
@@ -466,6 +470,16 @@ fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String], depth: usize) -> u64
             h = hash_expr_alpha(h, then_expr, env, depth + 1);
             h = fnv1a_mix(h, b":");
             h = hash_expr_alpha(h, else_expr, env, depth + 1);
+            fnv1a_mix(h, b")")
+        }
+        ExprKind::Closure { params, body } => {
+            h = fnv1a_mix(h, b"CL(");
+            h = fnv1a_mix(h, &(params.len() as u64).to_le_bytes());
+            let mut inner_env = env.to_vec();
+            for p in params {
+                inner_env.push(p.clone());
+            }
+            h = hash_expr_alpha(h, body, &inner_env, depth + 1);
             fnv1a_mix(h, b")")
         }
     }

@@ -1175,6 +1175,31 @@ impl<'a> Parser<'a> {
                 Expr { kind: ExprKind::ListLit(elems), span: tok.span.merge(end) }
             }
             TokenKind::If => self.parse_if_expr(tok.span),
+            TokenKind::Pipe => {
+                let mut params = Vec::new();
+                if !self.eat(&TokenKind::Pipe) {
+                    while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
+                        let before = self.pos;
+                        let (p, _) = self.expect_ident("closure parameter");
+                        params.push(p);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.pos == before {
+                            self.bump();
+                        }
+                    }
+                    self.expect(&TokenKind::Pipe, "expected `|` after closure parameters");
+                }
+                let body = self.parse_expr(0);
+                let sp = tok.span.merge(body.span);
+                Expr { kind: ExprKind::Closure { params, body: Box::new(body) }, span: sp }
+            }
+            TokenKind::Or if tok.span.end.saturating_sub(tok.span.start) == 2 => {
+                let body = self.parse_expr(0);
+                let sp = tok.span.merge(body.span);
+                Expr { kind: ExprKind::Closure { params: Vec::new(), body: Box::new(body) }, span: sp }
+            }
             TokenKind::New => {
                 // `new StructName { field: expr, ... }` — strictly LL(1), zero `if x { ... }` ambiguity!
                 let (ty_name, _) = self.expect_ident("struct type name after `new`");
@@ -1290,8 +1315,9 @@ import-decl ::= "import" ws str-lit ";"
 top-item    ::= struct-decl | enum-decl | fn-decl | test-decl
 struct-decl ::= "type" ws ident ws "{" ws (field-decl ws)* "}"
 field-decl  ::= ident ws ":" ws type-expr ";"
-enum-decl   ::= "enum" ws ident ws "{" ws (ident (ws "," ws ident)* (ws ",")?)? ws "}"
-fn-decl     ::= "fn" ws ident "(" ws param-list? ws ")" (ws "@[" ws eff-list? ws "]")? (ws "->" ws type-expr)? (ws "@[" ws eff-list? ws "]")? (ws contract)* ws block
+enum-decl   ::= "enum" ws ident ws "{" ws (variant-def (ws "," ws variant-def)* (ws ",")?)? ws "}"
+variant-def ::= ident ("(" ws type-expr (ws "," ws type-expr)* ws ")")?
+fn-decl     ::= "fn" ws ident ("[" ws ident (ws "," ws ident)* ws "]")? "(" ws param-list? ws ")" (ws "@[" ws eff-list? ws "]")? (ws "->" ws type-expr)? (ws "@[" ws eff-list? ws "]")? (ws contract)* ws block
 param-list  ::= param (ws "," ws param)*
 param       ::= (("own" | "ref" | "mut") ws)? ident ws ":" ws type-expr
 eff-list    ::= ident (ws "," ws ident)* (ws ",")?
@@ -1311,19 +1337,24 @@ break-stmt  ::= "break" ";"
 continue-stmt ::= "continue" ";"
 match-stmt  ::= "match" ws expr ws "{" ws (match-arm ws)* "}"
 match-arm   ::= match-pat ws "=>" ws (block | stmt) (ws ",")?
-match-pat   ::= ("Option::")? "Some" "(" ws ident ws ")" | ("Option::")? "None" | ("Result::")? "Ok" "(" ws ident ws ")" | ("Result::")? "Err" "(" ws ident ws ")" | ident "::" ident | "_"
+match-pat   ::= ("Option::")? "Some" "(" ws ident ws ")" | ("Option::")? "None" | ("Result::")? "Ok" "(" ws ident ws ")" | ("Result::")? "Err" "(" ws ident ws ")" | ident "::" ident ("(" ws ident (ws "," ws ident)* ws ")")? | "_"
 ret-stmt    ::= "return" (ws expr)? ";"
 fail-stmt   ::= "fail" ws expr ";"
 expr        ::= or-expr
 or-expr     ::= and-expr (ws ("or" | "||") ws and-expr)*
-and-expr    ::= eq-expr (ws ("and" | "&&") ws eq-expr)*
+and-expr    ::= bitor-expr (ws ("and" | "&&") ws bitor-expr)*
+bitor-expr  ::= bitxor-expr (ws "|" ws bitxor-expr)*
+bitxor-expr ::= bitand-expr (ws "^" ws bitand-expr)*
+bitand-expr ::= eq-expr (ws "&" ws eq-expr)*
 eq-expr     ::= cmp-expr (ws ("==" | "!=") ws cmp-expr)*
-cmp-expr    ::= add-expr (ws ("<=" | ">=" | "<" | ">") ws add-expr)*
+cmp-expr    ::= shift-expr (ws ("<=" | ">=" | "<" | ">") ws shift-expr)*
+shift-expr  ::= add-expr (ws ("<<" | ">>") ws add-expr)*
 add-expr    ::= mul-expr (ws ("+" | "-") ws mul-expr)*
 mul-expr    ::= unary (ws ("*" | "/" | "%") ws unary)*
-unary       ::= ("-" | "not" | "!") ws unary | postfix
-postfix     ::= primary ("?" | "." ident | "[" ws expr ws "]")*
-primary     ::= float-lit | int-lit | str-lit | "true" | "false" | "(" ws expr ws ")" | if-expr | list-lit | struct-init | ident ("::" ident | "(" ws (expr (ws "," ws expr)*)? ws ")")?
+unary       ::= ("-" | "not" | "!" | "~") ws unary | postfix
+postfix     ::= primary ("?" | "." ident ("(" ws (expr (ws "," ws expr)*)? ws ")")? | "[" ws expr ws "]")*
+primary     ::= float-lit | int-lit | str-lit | "true" | "false" | "(" ws expr ws ")" | closure-expr | if-expr | list-lit | struct-init | ident ("::" ident ("(" ws (expr (ws "," ws expr)*)? ws ")")? | "(" ws (expr (ws "," ws expr)*)? ws ")")?
+closure-expr ::= ("||" | "|" ws (ident (ws "," ws ident)*)? ws "|") ws expr
 if-expr     ::= "if" ws expr ws "{" ws expr ws "}" ws "else" ws ("{" ws expr ws "}" | if-expr)
 list-lit    ::= "[" ws (expr (ws "," ws expr)*)? ws "]"
 struct-init ::= "new" ws ident ws "{" ws (ident ws ":" ws expr (ws "," ws ident ws ":" ws expr)*)? ws "}"
@@ -1342,8 +1373,9 @@ import_decl: "import" STRING ";"
 top_item: struct_decl | enum_decl | fn_decl | test_decl
 struct_decl: "type" IDENT "{" field_decl* "}"
 field_decl: IDENT ":" type_expr ";"
-enum_decl: "enum" IDENT "{" [IDENT ("," IDENT)* ","?] "}"
-fn_decl: "fn" IDENT "(" [param ("," param)*] ")" ("@[" [IDENT ("," IDENT)* ","?] "]")? ("->" type_expr)? ("@[" [IDENT ("," IDENT)* ","?] "]")? contract* block
+enum_decl: "enum" IDENT "{" [variant_def ("," variant_def)* ","?] "}"
+variant_def: IDENT ("(" type_expr ("," type_expr)* ")")?
+fn_decl: "fn" IDENT ("[" IDENT ("," IDENT)* "]")? "(" [param ("," param)*] ")" ("@[" [IDENT ("," IDENT)* ","?] "]")? ("->" type_expr)? ("@[" [IDENT ("," IDENT)* ","?] "]")? contract* block
 param: ("own" | "ref" | "mut")? IDENT ":" type_expr
 contract: ("pre" | "post") "(" expr ")"
 test_decl: "test" (STRING | IDENT) block
@@ -1361,19 +1393,24 @@ break_stmt: "break" ";"
 continue_stmt: "continue" ";"
 match_stmt: "match" expr "{" match_arm* "}"
 match_arm: match_pat "=>" (block | stmt) ","?
-match_pat: "Option::"? "Some" "(" IDENT ")" | "Option::"? "None" | "Result::"? "Ok" "(" IDENT ")" | "Result::"? "Err" "(" IDENT ")" | IDENT "::" IDENT | "_"
+match_pat: "Option::"? "Some" "(" IDENT ")" | "Option::"? "None" | "Result::"? "Ok" "(" IDENT ")" | "Result::"? "Err" "(" IDENT ")" | IDENT "::" IDENT ("(" IDENT ("," IDENT)* ")")? | "_"
 ret_stmt: "return" expr? ";"
 fail_stmt: "fail" expr ";"
 expr: or_expr
 or_expr: and_expr (("or" | "||") and_expr)*
-and_expr: eq_expr (("and" | "&&") eq_expr)*
+and_expr: bitor_expr (("and" | "&&") bitor_expr)*
+bitor_expr: bitxor_expr ("|" bitxor_expr)*
+bitxor_expr: bitand_expr ("^" bitand_expr)*
+bitand_expr: eq_expr ("&" eq_expr)*
 eq_expr: cmp_expr (("==" | "!=") cmp_expr)*
-cmp_expr: add_expr (("<=" | ">=" | "<" | ">") add_expr)*
+cmp_expr: shift_expr (("<=" | ">=" | "<" | ">") shift_expr)*
+shift_expr: add_expr (("<<" | ">>") add_expr)*
 add_expr: mul_expr (("+" | "-") mul_expr)*
 mul_expr: unary (("*" | "/" | "%") unary)*
-unary: ("-" | "not" | "!") unary | postfix
-postfix: primary ("?" | "." IDENT ("(" args? ")")? | "[" expr "]")*
-primary: FLOAT | INT | STRING | "true" | "false" | "(" expr ")" | if_expr | list_lit | struct_init | IDENT ("::" IDENT | "(" [expr ("," expr)*] ")")?
+unary: ("-" | "not" | "!" | "~") unary | postfix
+postfix: primary ("?" | "." IDENT ("(" [expr ("," expr)*] ")")? | "[" expr "]")*
+primary: FLOAT | INT | STRING | "true" | "false" | "(" expr ")" | closure_expr | if_expr | list_lit | struct_init | IDENT ("::" IDENT ("(" [expr ("," expr)*] ")")? | "(" [expr ("," expr)*] ")")?
+closure_expr: ("||" | "|" [IDENT ("," IDENT)*] "|") expr
 if_expr: "if" expr "{" expr "}" "else" ("{" expr "}" | if_expr)
 list_lit: "[" [expr ("," expr)*] "]"
 struct_init: "new" IDENT "{" [IDENT ":" expr ("," IDENT ":" expr)*] "}"
@@ -1460,17 +1497,22 @@ pub fn format_module_with_imports(m: &Module, imports: &[String], wire: bool) ->
             }).collect();
             let eff = if f.effects.is_empty() { String::new() } else { format!(" @[{}]", f.effects.join(",")) };
             let sep = if wire { "," } else { ", " };
+            let tp = if f.type_params.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", f.type_params.join(sep))
+            };
             if wire {
-                out.push_str(&format!("fn {}({}){}->{}", f.name, params.join(sep), eff, f.ret_ty.display_str()));
-                for c in &f.pre_conds { out.push_str(&format!(" pre {}", fmt_expr(c, true))); }
-                for c in &f.post_conds { out.push_str(&format!(" post {}", fmt_expr(c, true))); }
+                out.push_str(&format!("fn {}{}({}){}->{}", f.name, tp, params.join(sep), eff, f.ret_ty.display_str()));
+                for c in &f.pre_conds { out.push_str(&format!(" pre({})", fmt_expr(c, true))); }
+                for c in &f.post_conds { out.push_str(&format!(" post({})", fmt_expr(c, true))); }
                 out.push('{');
                 for st in &f.body { fmt_stmt(st, 0, true, &mut out); }
                 out.push('}');
             } else {
-                out.push_str(&format!("\tfn {}({}){} -> {}", f.name, params.join(sep), eff, f.ret_ty.display_str()));
-                for c in &f.pre_conds { out.push_str(&format!(" pre {}", fmt_expr(c, false))); }
-                for c in &f.post_conds { out.push_str(&format!(" post {}", fmt_expr(c, false))); }
+                out.push_str(&format!("\tfn {}{}({}){} -> {}", f.name, tp, params.join(sep), eff, f.ret_ty.display_str()));
+                for c in &f.pre_conds { out.push_str(&format!(" pre({})", fmt_expr(c, false))); }
+                for c in &f.post_conds { out.push_str(&format!(" post({})", fmt_expr(c, false))); }
                 out.push_str(" {\n");
                 for st in &f.body { fmt_stmt(st, 2, false, &mut out); }
                 out.push_str("\t}\n");
@@ -1498,7 +1540,12 @@ pub fn format_module_with_imports(m: &Module, imports: &[String], wire: bool) ->
             format!(" @[{}]", f.effects.join(","))
         };
         let sep = if wire { "," } else { ", " };
-        out.push_str(&format!("fn {}({}){} -> {}", f.name, params.join(sep), eff, f.ret_ty.display_str()));
+        let tp = if f.type_params.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", f.type_params.join(sep))
+        };
+        out.push_str(&format!("fn {}{}({}){} -> {}", f.name, tp, params.join(sep), eff, f.ret_ty.display_str()));
         for pre in &f.pre_conds {
             out.push_str(&format!(" pre({})", fmt_expr(pre, wire)));
         }
@@ -1656,7 +1703,10 @@ fn fmt_stmt(st: &Stmt, depth: usize, wire: bool, out: &mut String) {
 
 pub fn fmt_postfix_target(e: &Expr, wire: bool) -> String {
     match &e.kind {
-        ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::IfExpr { .. } => {
+        ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::Closure { .. } => {
             format!("({})", fmt_expr(e, wire))
         }
         _ => fmt_expr(e, wire),
@@ -1678,8 +1728,8 @@ fn fmt_expr(e: &Expr, wire: bool) -> String {
         ExprKind::Str(s) => format!("\"{}\"", escape_vxl_string(s)),
         ExprKind::Var(n) => n.clone(),
         ExprKind::Unary { op, expr } => match op {
-            UnOp::Neg => format!("-{}", fmt_expr(expr, wire)),
-            UnOp::Not => format!("not {}", fmt_expr(expr, wire)),
+            UnOp::Neg => format!("-{}", fmt_postfix_target(expr, wire)),
+            UnOp::Not => format!("not {}", fmt_postfix_target(expr, wire)),
             UnOp::BitNot => format!("~{}", fmt_postfix_target(expr, wire)),
         },
         ExprKind::Binary { op, lhs, rhs } => {
@@ -1724,6 +1774,10 @@ fn fmt_expr(e: &Expr, wire: bool) -> String {
             }
         }
         ExprKind::Try(inner) => format!("{}?", fmt_postfix_target(inner, wire)),
+        ExprKind::Closure { params, body } => {
+            let sep = if wire { "," } else { ", " };
+            format!("|{}| {}", params.join(sep), fmt_expr(body, wire))
+        }
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             let else_str = match &else_expr.kind {
                 ExprKind::IfExpr { .. } => fmt_expr(else_expr, wire),
