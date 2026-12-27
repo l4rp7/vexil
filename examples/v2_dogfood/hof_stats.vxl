@@ -1,0 +1,14 @@
+fn identity[T](x: T) -> T {
+    return x;
+}
+
+fn main() @[io] -> int {
+    let xs = [1, 2, 3, 4, 5];
+    let mapped = list_map(xs, |x| identity(x) * 3);
+    let filtered = list_filter(mapped, |v| v >= 9);
+    let total = list_reduce(filtered, 0, |acc, v| acc + v);
+    println(int_to_str(len(mapped)));
+    println(int_to_str(len(filtered)));
+    println(int_to_str(total));
+    return 0;
+}

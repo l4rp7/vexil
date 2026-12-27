@@ -81,6 +81,15 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
                 walk_expr(then_expr, fname, feat);
                 walk_expr(else_expr, fname, feat);
             }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                feat.call_count = feat.call_count.saturating_add(1);
+                walk_expr(receiver, fname, feat);
+                for a in args { walk_expr(a, fname, feat); }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for a in args { walk_expr(a, fname, feat); }
+            }
+            ExprKind::Closure { body, .. } => walk_expr(body, fname, feat),
             _ => {}
         }
     }

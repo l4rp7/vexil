@@ -1,9 +1,9 @@
 ---
 name: vexil-lang
-description: Write, verify, bundle, format, serve, and compile Vexil v1.0.0 (.vxl) programs using the 13-crate zero-dependency compiler, pure-Vexil std/ library, 100% Pass@1 causal JSON oracle, RFC 8259 MCP server (vexil mcp), @[io]/@[async]/@[net]/@[fs]/@[clock] effects, native C11 & WASM/WASI backends, dual-theme spatial UI IR, REPL, and vexild LSP 3.17.
+description: Write, verify, bundle, format, serve, and compile Vexil v2.0.0 (.vxl) programs using the 13-crate zero-dependency compiler, pure-Vexil std/ library, 100% Pass@1 causal JSON oracle, RFC 8259 MCP server (vexil mcp), @[io]/@[async]/@[net]/@[fs]/@[clock] effects, native C11 & WASM/WASI backends, dual-theme spatial UI IR, REPL, and vexild LSP 3.17.
 ---
 
-# Vexil v1.0.0 (.vxl) Agent Skill
+# Vexil v2.0.0 (.vxl) Agent Skill
 
 Vexil is a tokenizer-aligned, effect-verified systems, WebAssembly/WASI, and spatial-UI language (`0.00%` LL(1)+Pratt ambiguity, 1-token BPE keywords).
 

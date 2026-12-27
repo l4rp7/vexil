@@ -155,7 +155,24 @@ fn is_c_reserved_ident(name: &str) -> bool {
             | "INT64_MAX"
             | "UINT64_MAX"
             | "SIZE_MAX"
+            | "argc"
+            | "argv"
     )
+}
+
+fn c_fn_name(name: &str) -> String {
+    if name.starts_with("opt_")
+        || name.starts_with("res_")
+        || name.starts_with("list_")
+        || name.starts_with("map_")
+        || name.starts_with("chan_")
+        || name.starts_with("task_")
+        || matches!(name, "alloc" | "free" | "calloc" | "realloc" | "spawn")
+    {
+        format!("vxl_fn_{}", name)
+    } else {
+        format!("vxl_{}", name)
+    }
 }
 
 fn c_var_name(name: &str) -> String {
@@ -2902,7 +2919,7 @@ VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_str_to_int(const char* s) {
         } else {
             "VXL_MAYBE_UNUSED static "
         };
-        out.push_str(&format!("{}{} vxl_{}({});\n", inline_kw, c_type(&f.ret_ty), f.name, params));
+        out.push_str(&format!("{}{} {}({});\n", inline_kw, c_type(&f.ret_ty), c_fn_name(&f.name), params));
     }
     out.push('\n');
 
@@ -2921,13 +2938,15 @@ VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_str_to_int(const char* s) {
                 ));
                 if matches!(ret_ty, TypeExpr::Void) {
                     out.push_str(&format!(
-                        "VXL_MAYBE_UNUSED static void* vxl_spawn_trampoline_{w}(void* raw) {{\n  vxl_spawn_ctx_{w}* ctx = (vxl_spawn_ctx_{w}*)raw;\n  vxl_{w}(ctx->arg);\n  vxl_free(ctx);\n  return NULL;\n}}\n",
-                        w = w
+                        "VXL_MAYBE_UNUSED static void* vxl_spawn_trampoline_{w}(void* raw) {{\n  vxl_spawn_ctx_{w}* ctx = (vxl_spawn_ctx_{w}*)raw;\n  {cfn}(ctx->arg);\n  vxl_free(ctx);\n  return NULL;\n}}\n",
+                        w = w,
+                        cfn = c_fn_name(w)
                     ));
                 } else {
                     out.push_str(&format!(
-                        "VXL_MAYBE_UNUSED static void* vxl_spawn_trampoline_{w}(void* raw) {{\n  vxl_spawn_ctx_{w}* ctx = (vxl_spawn_ctx_{w}*)raw;\n  ctx->state->result = vxl_{w}(ctx->arg);\n  vxl_free(ctx);\n  return NULL;\n}}\n",
-                        w = w
+                        "VXL_MAYBE_UNUSED static void* vxl_spawn_trampoline_{w}(void* raw) {{\n  vxl_spawn_ctx_{w}* ctx = (vxl_spawn_ctx_{w}*)raw;\n  ctx->state->result = {cfn}(ctx->arg);\n  vxl_free(ctx);\n  return NULL;\n}}\n",
+                        w = w,
+                        cfn = c_fn_name(w)
                     ));
                 }
                 out.push_str(&format!(
@@ -2955,7 +2974,7 @@ VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_str_to_int(const char* s) {
             } else {
                 "VXL_MAYBE_UNUSED static "
             };
-            out.push_str(&format!("{}{} vxl_{}({}) {{\n", inline_kw, c_type(&f.ret_ty), f.name, params));
+            out.push_str(&format!("{}{} {}({}) {{\n", inline_kw, c_type(&f.ret_ty), c_fn_name(&f.name), params));
         }
         let mut vars: HashMap<String, TypeExpr> = HashMap::new();
         for p in &f.params {
@@ -4072,7 +4091,7 @@ fn emit_expr_with_tries(
                         emit_expr_with_tries(x, pexp, ret_ty, ind, tmp_id, ctx, vars, pre_out)
                     })
                     .collect();
-                format!("vxl_{}({})", callee, a.join(", "))
+                format!("{}({})", c_fn_name(callee), a.join(", "))
             }
         },
         ExprKind::MethodCall { receiver, method, args } => {

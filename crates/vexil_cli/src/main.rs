@@ -37,6 +37,8 @@ USAGE:
   vexil emit    --human <file.vxl>
   vexil grammar --format gbnf|lark
   vexil hash    <file.vxl>
+  vexil doc     --json <file.vxl>
+  vexil repair  <file.vxl> [--apply]
   vexil --version",
         ver = VERSION
     );
@@ -601,6 +603,45 @@ fn main() {
                 let h = split_hash_fn(f);
                 println!("{}: sig={:016x} body={:016x}", f.name, h.sig_hash, h.body_hash);
             }
+        }
+        "doc" => {
+            if !args.iter().any(|a| a == "--json") {
+                eprintln!("usage: vexil doc --json <file.vxl>");
+                process::exit(1);
+            }
+            let path = match find_positional_file(&args) {
+                Some(p) => p,
+                None => { eprintln!("error: missing <file.vxl>"); process::exit(1); }
+            };
+            let src = load_vxl_source(&path);
+            let (ok, json) = mcp::run_vexil_doc_json(&src);
+            println!("{}", json);
+            if !ok { process::exit(1); }
+        }
+        "repair" => {
+            let apply = args.iter().any(|a| a == "--apply");
+            let path = match find_positional_file(&args) {
+                Some(p) => p,
+                None => { eprintln!("error: missing <file.vxl>"); process::exit(1); }
+            };
+            let src = load_vxl_source(&path);
+            let (_m, init_res, init_pre) = vexil_typeck::check_with_speculative_patches(&src);
+            let orig_total = (init_pre.len() + init_res.diagnostics.len()) as i64;
+            let val = mcp::run_vexil_repair(&src, 5);
+            println!("{}", val.to_json_string());
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rem = val.get("remaining_errors").and_then(|v| v.as_i64()).unwrap_or(orig_total);
+            if apply && rem < orig_total {
+                if let Some(repaired) = val.get("repaired_source").and_then(|v| v.as_str()) {
+                    let tmp = format!("{}.vxl.tmp.{}", path, process::id());
+                    if let Err(e) = fs::write(&tmp, repaired).and_then(|_| fs::rename(&tmp, &path)) {
+                        let _ = fs::remove_file(&tmp);
+                        eprintln!("error: failed to write `{}`: {}", path, e);
+                        process::exit(1);
+                    }
+                }
+            }
+            if !ok { process::exit(1); }
         }
         "build" | "run" | "test" => {
             let subcmd = args[1].as_str();

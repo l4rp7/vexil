@@ -3171,6 +3171,7 @@ pub fn apply_patches_atomic(
                 && p.end <= src.len()
                 && src.is_char_boundary(p.start)
                 && src.is_char_boundary(p.end)
+                && &src[p.start..p.end] != p.replacement.as_str()
         })
         .collect();
     valid.sort_by_key(|p| (p.start, p.end));

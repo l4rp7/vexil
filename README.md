@@ -1,4 +1,4 @@
-# Vexil (`.vxl`) — v1.0.0
+# Vexil (`.vxl`) — v2.0.0
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25121139.svg)](https://doi.org/10.5281/zenodo.25121139) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/)
 
@@ -86,9 +86,9 @@ Exposed MCP tools (8 tools over RFC 8259 JSON-RPC 2.0):
 
 ---
 
-## What Works Today (v1.0.0 Verified Scope)
+## What Works Today (v2.0.0 Verified Scope)
 
-| Subsystem | Status (`v1.0.0`) | Verified In CI |
+| Subsystem | Status (`v2.0.0`) | Verified In CI |
 | :--- | :--- | :--- |
 | **Core Language & Native C11 Backend** (`vexil build` / `run` / `test`) | Full language: `int`/`uint`/`float` (`f64`)/`bool`/`str`, `break`/`continue`, `for item in list`, `if`/`else if` expressions, structs, enums, exhaustive `match` on enums/`Option[T]`/`Result[T, E]` (with single-statement arms), `?`, `List[T]` (polymorphic `list_sum`/`list_min`/`list_max`, `list_pop`), `Map[K, V]` (`map_keys`, `map_remove`), CLI args/env/stdin (`arg_count`/`arg_get`/`env_get`/`read_line`), `fs_append`, full string/parsing builtins (`str_split`/`str_join`/`str_replace`/`str_trim`/`str_starts_with`/`str_ends_with`/`str_to_int`/`str_to_float`), `@[async]` pthreads/channels, `@[net]` HTTP/JSON, `std/` (7 modules), `--target c`, `-- <args>` forwarding, tracked arena cleanup | 15 E2E suites (**38/38** live Vexil tests), **21/21** GCC (`-Wall -Wextra -Werror -fsanitize=address,undefined`, LSan) & Clang `-O2` clean (**0** warnings, **0** UB, **0** leaks) |
 | **Self-Repair JSON Oracle & MCP Server** (`vexil check --json`, `vexil ui --diff-json`, `vexil mcp`) | Root-cause cascade suppression, speculatively verified byte-span patches (immutability, identifier & callee typos, missing effects), unified spatial + WCAG contrast `vexil.render_diff.v1`, zero-dep RFC 8259 MCP stdio server (8 tools) | **60-case adversarial eval**: **60/60 (100.0%)** JSON & CLI hit rate, **21/21 (100.0%)** fully-patchable Pass@1 (**24/24** all-patched), **43** cascades suppressed, **1.11 ms** median (`350 B` / `120` `o200k_base` tokens) + **10/10** MCP E2E |
@@ -117,7 +117,7 @@ python3 benchmarks/run_benchmarks.py --require-tiktoken
 ## Documentation
 
 - **Interactive Showcase**: [l4rp7.github.io/vexil](https://l4rp7.github.io/vexil/)
-- **Language Specification (v1.0.0)**: [`docs/SPEC.md`](docs/SPEC.md)
+- **Language Specification (v2.0.0)**: [`docs/SPEC.md`](docs/SPEC.md)
 - **Language Tour**: [`docs/TOUR.md`](docs/TOUR.md)
 - **MCP & AI Agent Guide**: [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md)
 - **Empirical `tiktoken` & Runtime Benchmark Report**: [`benchmarks/REPORT.md`](benchmarks/REPORT.md)
@@ -127,3 +127,14 @@ python3 benchmarks/run_benchmarks.py --require-tiktoken
 ## Author
 
 **Shlok Bendkule** (`l4rp7`) — ORCID [`0009-0004-8376-4387`](https://orcid.org/0009-0004-8376-4387) · Portfolio [`l4rp7.github.io`](https://l4rp7.github.io/)
+
+## What's New in v2.0.0
+
+- **Algebraic Enum Payloads & Exhaustive Payload Matching** across C11, WASI Preview 1, REPL, and verifier.
+- **Monomorphized Generic Functions (`fn id[T](x: T) -> T`) & UB-Safe Bitwise Ops (`&`, `|`, `^`, `<<`, `>>`, `~`)**.
+- **Inline Lambdas & Higher-Order List Ops** (`list_map`, `list_filter`, `list_reduce`).
+- **Sound Interval Prover & Tamper-Evident Proof Certificates** (`vexil verify --cert-json`, schema `vexil.proof_cert.v1`).
+- **WASI Preview 1 Parity**: demand-gated `clock_time_get` (`now_ms`), `args_sizes_get`/`args_get` (`arg_count`/`arg_get`), and `environ_sizes_get`/`environ_get` (`env_get`).
+- **C11 & WASM Runtime Upgrades**: CoW O(1)-amortized C11 lists, `VXL_INLINE` + guarded loop unroll pragmas, C11 `argc`/`argv` & `vxl_fn_*` collision guards, and 16-class WASM free-list recycling.
+- **AI-Native Tooling v2**: `vexil doc --json`, `vexil repair [--apply]` (multi-hunk atomic patching), LSP `quickfix.all`, and generic/enum/impl hover signatures.
+- **Author**: Shlok Bendkule (`ORCID 0009-0004-8376-4387`, GitHub `l4rp7`). Zero external Rust dependencies.

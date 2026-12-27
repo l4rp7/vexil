@@ -1713,7 +1713,7 @@ pub fn fmt_postfix_target(e: &Expr, wire: bool) -> String {
     }
 }
 
-fn fmt_expr(e: &Expr, wire: bool) -> String {
+pub fn fmt_expr(e: &Expr, wire: bool) -> String {
     let sp = if wire { "" } else { " " };
     match &e.kind {
         ExprKind::Int(v) => v.to_string(),

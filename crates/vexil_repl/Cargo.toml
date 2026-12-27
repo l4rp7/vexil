@@ -1,6 +1,6 @@
 [package]
 name = "vexil_repl"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Vexil Interactive REPL & Live Self-Repair Oracle (zero-dependency pure Rust)"
@@ -21,8 +21,8 @@ name = "vexil-repl"
 path = "src/main.rs"
 
 [dependencies]
-vexil_lexer = { version = "1.0.0", path = "../vexil_lexer" }
-vexil_ast = { version = "1.0.0", path = "../vexil_ast" }
-vexil_parser = { version = "1.0.0", path = "../vexil_parser" }
-vexil_typeck = { version = "1.0.0", path = "../vexil_typeck" }
-vexil_verify = { version = "1.0.0", path = "../vexil_verify" }
+vexil_lexer = { version = "2.0.0", path = "../vexil_lexer" }
+vexil_ast = { version = "2.0.0", path = "../vexil_ast" }
+vexil_parser = { version = "2.0.0", path = "../vexil_parser" }
+vexil_typeck = { version = "2.0.0", path = "../vexil_typeck" }
+vexil_verify = { version = "2.0.0", path = "../vexil_verify" }

@@ -1,0 +1,28 @@
+mod wasi_probe;
+
+fn opt_str(o: Option[str], fallback: str) -> str {
+    mut out = fallback;
+    match o {
+        Some(v) => {
+            out = v;
+        }
+        None => {
+            out = fallback;
+        }
+    }
+    return out;
+}
+
+fn main() @[io, clock] -> void {
+    let t0 = now_ms();
+    let argc = arg_count();
+    let arg0 = if argc > 0 { opt_str(arg_get(0), "none") } else { "none" };
+    let mode = opt_str(env_get("VXL_MODE"), "default");
+    let dt = now_ms() - t0;
+    let dt_ok = if dt >= 0 { 1 } else { 0 };
+
+    println(str_concat("argc:", int_to_str(argc)));
+    println(str_concat("arg0:", arg0));
+    println(str_concat("mode:", mode));
+    println(str_concat("dt_ok:", int_to_str(dt_ok)));
+}

@@ -323,7 +323,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
 }
 
 
-fn run_vexil_repair(source: &str, max_rounds: usize) -> JsonValue {
+pub(crate) fn run_vexil_repair(source: &str, max_rounds: usize) -> JsonValue {
     let mut current = source.to_string();
     let mut rounds_applied: i64 = 0;
     for _ in 0..max_rounds.min(12) {
@@ -378,38 +378,64 @@ fn run_vexil_repair(source: &str, max_rounds: usize) -> JsonValue {
     ])
 }
 
-fn run_vexil_doc_json(source: &str) -> (bool, String) {
+fn doc_fn_json(f: &vexil_ast::FnDecl) -> JsonValue {
+    let type_params = f.type_params.iter().map(|t| JsonValue::Str(t.clone())).collect();
+    let params = f.params.iter().map(|p| JsonValue::object(vec![
+        ("name", JsonValue::Str(p.name.clone())),
+        ("type", JsonValue::Str(p.ty.display_str())),
+        ("ownership", JsonValue::Str(format!("{:?}", p.ownership))),
+    ])).collect();
+    let effects = f.effects.iter().map(|e| JsonValue::Str(e.clone())).collect();
+    let pre = f.pre_conds.iter().map(|c| JsonValue::Str(vexil_parser::fmt_expr(c, false))).collect();
+    let post = f.post_conds.iter().map(|c| JsonValue::Str(vexil_parser::fmt_expr(c, false))).collect();
+    JsonValue::object(vec![
+        ("name", JsonValue::Str(f.name.clone())),
+        ("type_params", JsonValue::Array(type_params)),
+        ("params", JsonValue::Array(params)),
+        ("ret", JsonValue::Str(f.ret_ty.display_str())),
+        ("effects", JsonValue::Array(effects)),
+        ("pre_count", JsonValue::Int(f.pre_conds.len() as i64)),
+        ("post_count", JsonValue::Int(f.post_conds.len() as i64)),
+        ("pre", JsonValue::Array(pre)),
+        ("post", JsonValue::Array(post)),
+    ])
+}
+
+pub(crate) fn run_vexil_doc_json(source: &str) -> (bool, String) {
     let (tokens, lex_errs) = vexil_lexer::tokenize(source);
     let (module, parse_errs) = vexil_parser::parse(&tokens);
     let mut funcs = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut impls = Vec::new();
     for f in &module.functions {
-        let params = f.params.iter().map(|p| JsonValue::object(vec![
-            ("name", JsonValue::Str(p.name.clone())),
-            ("type", JsonValue::Str(format!("{:?}", p.ty))),
-            ("ownership", JsonValue::Str(format!("{:?}", p.ownership))),
-        ])).collect();
-        let effects = f.effects.iter().map(|e| JsonValue::Str(e.clone())).collect();
-        funcs.push(JsonValue::object(vec![
-            ("name", JsonValue::Str(f.name.clone())),
-            ("params", JsonValue::Array(params)),
-            ("ret", JsonValue::Str(format!("{:?}", f.ret_ty))),
-            ("effects", JsonValue::Array(effects)),
-            ("pre_count", JsonValue::Int(f.pre_conds.len() as i64)),
-            ("post_count", JsonValue::Int(f.post_conds.len() as i64)),
-        ]));
+        funcs.push(doc_fn_json(f));
     }
     for st in &module.structs {
         let fields = st.fields.iter().map(|fld| JsonValue::object(vec![
             ("name", JsonValue::Str(fld.name.clone())),
-            ("type", JsonValue::Str(format!("{:?}", fld.ty))),
+            ("type", JsonValue::Str(fld.ty.display_str())),
         ])).collect();
         structs.push(JsonValue::object(vec![("name", JsonValue::Str(st.name.clone())), ("fields", JsonValue::Array(fields))]));
     }
     for e in &module.enums {
-        let variants = e.variants.iter().map(|v| JsonValue::Str(v.clone())).collect();
+        let variants = e.variants.iter().enumerate().map(|(i, v)| {
+            let payload = e.variant_payloads.get(i)
+                .map(|tys| tys.iter().map(|t| JsonValue::Str(t.display_str())).collect())
+                .unwrap_or_default();
+            JsonValue::object(vec![
+                ("name", JsonValue::Str(v.clone())),
+                ("payload", JsonValue::Array(payload)),
+            ])
+        }).collect();
         enums.push(JsonValue::object(vec![("name", JsonValue::Str(e.name.clone())), ("variants", JsonValue::Array(variants))]));
+    }
+    for ib in &module.impls {
+        let methods = ib.methods.iter().map(|m| doc_fn_json(m)).collect();
+        impls.push(JsonValue::object(vec![
+            ("target", JsonValue::Str(ib.target.clone())),
+            ("methods", JsonValue::Array(methods)),
+        ]));
     }
     let total_errs = (lex_errs.len() + parse_errs.len()) as i64;
     let out = JsonValue::object(vec![
@@ -417,6 +443,7 @@ fn run_vexil_doc_json(source: &str) -> (bool, String) {
         ("functions", JsonValue::Array(funcs)),
         ("structs", JsonValue::Array(structs)),
         ("enums", JsonValue::Array(enums)),
+        ("impls", JsonValue::Array(impls)),
     ]);
     (total_errs == 0, out.to_json_string())
 }
@@ -1200,4 +1227,72 @@ fn main() -> int {
         }
     }
 
+
+    #[test]
+    fn w16_doc_json_v2_and_repair_noop_filter() {
+        let src = r#"
+enum Msg {
+    Data(int, str),
+    Ping,
+}
+type BoxVal { val: int; }
+impl BoxVal {
+    fn get(self) -> int { return self.val; }
+}
+fn id[T](x: T) @[io, clock] -> T pre(true) post(true) {
+    return x;
+}
+fn main() -> int { return 0; }
+"#;
+        let (ok, json) = run_vexil_doc_json(src);
+        assert!(ok, "doc json failed: {}", json);
+        assert!(json.contains("\"type_params\":[\"T\"]"), "missing type_params: {}", json);
+        assert!(json.contains("\"payload\":[\"int\",\"str\"]"), "missing enum payload: {}", json);
+        assert!(json.contains("\"impls\":[{\"target\":\"BoxVal\""), "missing impls: {}", json);
+        assert!(json.contains("\"pre\":[\"true\"]"), "missing pre expr: {}", json);
+        assert!(json.contains("\"effects\":[\"io\",\"clock\"]"), "missing effects: {}", json);
+
+        // Verify repair dry-run returns ok=true with 0 remaining errors on clean source
+        let rep = run_vexil_repair(src, 3);
+        assert_eq!(rep.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(rep.get("remaining_errors").and_then(|v| v.as_i64()), Some(0));
+    }
+
+    #[test]
+    fn w19_fuzzer_25000_inputs_no_panic() {
+        let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: &[&str] = &[
+            "fn ", "let ", "mut ", "if ", "else ", "match ", "enum ", "type ", "impl ",
+            "pre(", "post(", "@[io]", "=> ", "|x| ", "return ", "for ", "in ", "0..8",
+            "(", ")", "[", "]", "{", "}", ",", ";", ":", "+", "-", "*", "/", "<<", ">>",
+            "&", "|", "^", "~", "&&", "||", "==", "!=", "<=", ">=", "\"abc", "/*unclosed",
+            "9223372036854775807", "-9223372036854775808", "1e9999", "T", "x", "A(int)",
+            "\n", " ", "é", "Ω", "\0",
+        ];
+        for i in 0..25_000usize {
+            let mut src = String::with_capacity(96);
+            if i % 500 == 0 {
+                // Deep nesting stress (up to 160 levels)
+                let d = 160;
+                for _ in 0..d { src.push('('); }
+                src.push('1');
+                for _ in 0..d { src.push(')'); }
+            } else {
+                let len = (next() % 18 + 1) as usize;
+                for _ in 0..len {
+                    let tok = alphabet[(next() as usize) % alphabet.len()];
+                    src.push_str(tok);
+                }
+            }
+            let (toks, _) = vexil_lexer::tokenize(&src);
+            let (module, _) = vexil_parser::parse(&toks);
+            let _ = vexil_typeck::check_module(&module);
+        }
+    }
 }

@@ -1,0 +1,23 @@
+enum Cmd { Add(int), Mul(int), Reset }
+type Counter { val: int; }
+
+impl Counter {
+    fn apply(self, c: Cmd) -> Counter {
+        match c {
+            Cmd::Add(n) => return new Counter { val: self.val + n };
+            Cmd::Mul(k) => return new Counter { val: self.val * k };
+            Cmd::Reset => return new Counter { val: 0 };
+        }
+        return self;
+    }
+}
+
+fn main() @[io] -> int {
+    mut c = new Counter { val: 2 };
+    c = c.apply(Cmd::Add(5));
+    c = c.apply(Cmd::Mul(6));
+    c = c.apply(Cmd::Reset);
+    c = c.apply(Cmd::Add(19));
+    println(int_to_str(c.val));
+    return 0;
+}

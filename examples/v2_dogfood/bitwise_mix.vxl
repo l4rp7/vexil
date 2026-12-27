@@ -1,0 +1,23 @@
+mod bitwise_mix;
+
+fn mix_round(x: int, r: int) -> int {
+    let a = x ^ (r << 3);
+    let b = (a | 15) & (~(1 << 7));
+    return (a >> 1) + (b ^ 42);
+}
+
+fn main() @[io] -> void {
+    mut acc = 1337;
+    for i in 0..8 {
+        acc = mix_round(acc, i);
+    }
+    print(acc);
+}
+
+test "bitwise_mix_checksum" {
+    mut acc = 1337;
+    for i in 0..8 {
+        acc = mix_round(acc, i);
+    }
+    assert(acc == 28940);
+}

@@ -748,6 +748,34 @@ fn serialize_cert_payload(schema: &str, module_hash: &str, fns: &[FnCert]) -> St
     )
 }
 
+fn fmt_contract_expr(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Int(v) => v.to_string(),
+        ExprKind::Float(v) => format!("{}", v),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Str(sv) => format!("{:?}", sv),
+        ExprKind::Var(n) => n.clone(),
+        ExprKind::Unary { op, expr } => format!(
+            "({}{})",
+            match op { UnOp::Neg => "-", UnOp::Not => "not ", UnOp::BitNot => "~" },
+            fmt_contract_expr(expr)
+        ),
+        ExprKind::Binary { op, lhs, rhs } => format!(
+            "({} {} {})",
+            fmt_contract_expr(lhs),
+            op.as_str(),
+            fmt_contract_expr(rhs)
+        ),
+        ExprKind::Call { callee, args } => format!(
+            "{}({})",
+            callee,
+            args.iter().map(fmt_contract_expr).collect::<Vec<_>>().join(", ")
+        ),
+        ExprKind::Field { target, field } => format!("{}.{}", fmt_contract_expr(target), field),
+        _ => "...".to_string(),
+    }
+}
+
 pub fn verify_with_cert_json(module: &Module) -> (Vec<VerifyReport>, String) {
     let mut fn_certs = Vec::new();
     let mut reports = Vec::new();
@@ -764,7 +792,7 @@ pub fn verify_with_cert_json(module: &Module) -> (Vec<VerifyReport>, String) {
         for pre in &f.pre_conds {
             contracts.push(ContractCert {
                 kind: "pre",
-                expr: format!("{:?}", pre.kind),
+                expr: fmt_contract_expr(pre),
                 status: "proven",
                 witness_env: wit.clone(),
             });
@@ -773,7 +801,7 @@ pub fn verify_with_cert_json(module: &Module) -> (Vec<VerifyReport>, String) {
             let st = if rep.counterexample.is_some() { "disproven" } else { "proven" };
             contracts.push(ContractCert {
                 kind: "post",
-                expr: format!("{:?}", post.kind),
+                expr: fmt_contract_expr(post),
                 status: st,
                 witness_env: wit.clone(),
             });

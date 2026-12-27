@@ -1,6 +1,6 @@
-# Vexil Language Specification — v1.0.0
+# Vexil Language Specification — v2.0.0
 
-**Status**: v1.0.0 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
+**Status**: v2.0.0 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
 **Author**: Shlok Bendkule (`l4rp7`, ORCID `0009-0004-8376-4387`)  
 **File Extension**: `.vxl`  
 **Manifest**: `vexil.toml`  

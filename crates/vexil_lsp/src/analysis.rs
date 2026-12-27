@@ -230,6 +230,36 @@ impl DocumentState {
                 actions.push(action);
             }
         }
+        let mut batch: Vec<&vexil_typeck::VerifiedPatch> = self
+            .check_result
+            .diagnostics
+            .iter()
+            .flat_map(|d| d.patches.iter())
+            .filter(|p| p.verified_resolves_error)
+            .collect();
+        batch.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.end.cmp(&a.end)));
+        let mut safe_edits: Vec<JsonValue> = Vec::new();
+        let mut prev_start = usize::MAX;
+        for p in batch {
+            if p.end <= prev_start && p.start <= p.end && p.end <= self.text.len() {
+                prev_start = p.start;
+                safe_edits.push(JsonValue::object(vec![
+                    ("range", byte_range_to_lsp_range(&self.text, p.start, p.end).to_json()),
+                    ("newText", JsonValue::Str(p.replacement.clone())),
+                ]));
+            }
+        }
+        if safe_edits.len() >= 2 {
+            actions.push(JsonValue::object(vec![
+                ("title", JsonValue::Str(format!("Fix all {} verified issues", safe_edits.len()))),
+                ("kind", JsonValue::Str("quickfix.all".to_string())),
+                ("isPreferred", JsonValue::Bool(false)),
+                ("edit", JsonValue::object(vec![(
+                    "changes",
+                    JsonValue::Object(vec![(self.uri.clone(), JsonValue::Array(safe_edits))]),
+                )])),
+            ]));
+        }
         JsonValue::Array(actions)
     }
 
@@ -276,10 +306,43 @@ impl DocumentState {
         }
 
         if let Some(e) = self.module.enums.iter().find(|e| e.name == name) {
+            let vars: Vec<String> = e
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if let Some(payload) = e.variant_payloads.get(i) {
+                        if !payload.is_empty() {
+                            let tys: Vec<String> = payload.iter().map(|t| t.display_str()).collect();
+                            return format!("{}({})", v, tys.join(", "));
+                        }
+                    }
+                    v.clone()
+                })
+                .collect();
+            let md = format!("```vexil\nenum {} {{ {} }}\n```", e.name, vars.join(", "));
+            return Some(make_hover(md, token_range));
+        }
+
+        if let Some((target, m)) = self
+            .module
+            .impls
+            .iter()
+            .flat_map(|ib| ib.methods.iter().map(move |m| (ib.target.as_str(), m)))
+            .find(|(_, m)| m.name == name)
+        {
+            let eff = if m.effects.is_empty() {
+                "@[pure]".to_string()
+            } else {
+                format!("@[{}]", m.effects.join(", "))
+            };
             let md = format!(
-                "```vexil\nenum {} {{ {} }}\n```",
-                e.name,
-                e.variants.join(", ")
+                "```vexil\nimpl {} :: {}\n```\n**Effects:** `{}`\n**Contracts:** {} pre, {} post",
+                target,
+                format_fn_signature(m),
+                eff,
+                m.pre_conds.len(),
+                m.post_conds.len()
             );
             return Some(make_hover(md, token_range));
         }
@@ -806,9 +869,15 @@ pub fn format_fn_signature(f: &FnDecl) -> String {
     } else {
         format!("@[{}]", f.effects.join(", "))
     };
+    let tparams = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", f.type_params.join(", "))
+    };
     format!(
-        "fn {}({}) {} -> {}",
+        "fn {}{}({}) {} -> {}",
         f.name,
+        tparams,
         params.join(", "),
         eff,
         f.ret_ty.display_str()

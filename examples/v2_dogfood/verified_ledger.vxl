@@ -1,0 +1,50 @@
+mod verified_ledger;
+
+fn deposit(bal: int, amt: int) -> int
+    pre(bal >= 0 and amt >= 0 and bal <= 1000000 and amt <= 1000000)
+    post(result >= 0 and result >= bal)
+{
+    return bal + amt;
+}
+
+fn apply_fee_bps(amt: int, bps: int) -> int
+    pre(amt >= 0 and bps >= 0 and bps <= 10000 and amt <= 1000000)
+    post(result >= 0)
+{
+    let fee = (amt * bps) / 10000;
+    return amt - fee;
+}
+
+fn clamp_balance(bal: int, lo: int, hi: int) -> int
+    pre(lo >= 0 and hi >= lo)
+    post(result >= 0)
+{
+    guard bal >= lo else return lo;
+    guard bal <= hi else return hi;
+    return bal;
+}
+
+fn split_share(total: int, parts: int) -> int
+    pre(total >= 0 and parts >= 1)
+    post(result >= 0)
+{
+    return total / parts;
+}
+
+fn main() @[io] -> void {
+    let b1 = deposit(1000, 2500);
+    let b2 = apply_fee_bps(b1, 250);
+    let b3 = clamp_balance(b2, 500, 5000);
+    let share = split_share(b3, 3);
+    print(b1);
+    print(b2);
+    print(b3);
+    print(share);
+}
+
+test "ledger_math" {
+    assert(deposit(1000, 2500) == 3500);
+    assert(apply_fee_bps(3500, 250) == 3413);
+    assert(clamp_balance(3413, 500, 5000) == 3413);
+    assert(split_share(3413, 3) == 1137);
+}
