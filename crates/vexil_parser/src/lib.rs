@@ -60,7 +60,7 @@ fn is_type_delimiter(k: &TokenKind) -> bool {
 fn stmt_span(st: &Stmt) -> Span {
     match st {
         Stmt::Let { span, .. }
-        | Stmt::Assign { span, .. }
+        | Stmt::Assign { span, .. } | Stmt::FieldAssign { span, .. } | Stmt::IndexAssign { span, .. }
         | Stmt::Guard { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
@@ -167,7 +167,7 @@ impl<'a> Parser<'a> {
     fn sync_top(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Fn | TokenKind::Type | TokenKind::Enum | TokenKind::Test | TokenKind::Mod | TokenKind::Eof
+            TokenKind::Fn | TokenKind::Type | TokenKind::Enum | TokenKind::Impl | TokenKind::Test | TokenKind::Mod | TokenKind::Eof
         ) {
             if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "import")
                 && matches!(self.peek_next().kind, TokenKind::StrLit(_))
@@ -249,6 +249,7 @@ impl<'a> Parser<'a> {
         let mut module_name = None;
         let mut structs = Vec::new();
         let mut enums = Vec::new();
+        let mut impls = Vec::new();
         let mut functions = Vec::new();
         let mut tests = Vec::new();
 
@@ -278,6 +279,11 @@ impl<'a> Parser<'a> {
                         enums.push(e);
                     }
                 }
+                TokenKind::Impl => {
+                    if let Some(im) = self.parse_impl() {
+                        impls.push(im);
+                    }
+                }
                 TokenKind::Fn => {
                     if let Some(f) = self.parse_fn() {
                         functions.push(f);
@@ -303,7 +309,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Module { name: module_name, structs, enums, functions, tests }
+        Module { name: module_name, structs, enums, impls, functions, tests }
     }
 
     fn parse_struct(&mut self) -> Option<StructDecl> {
@@ -433,7 +439,33 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RBracket, "expected `]` to close effect row");
     }
 
+    fn parse_impl(&mut self) -> Option<ImplBlock> {
+        let start = self.bump().span;
+        let (target, _) = self.expect_ident("impl target type");
+        self.expect(&TokenKind::LBrace, "expected `{` after impl target");
+        let mut methods = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let before = self.pos;
+            if self.peek().kind == TokenKind::Fn {
+                if let Some(m) = self.parse_fn_in_impl(Some(&target)) {
+                    methods.push(m);
+                }
+            } else {
+                let sp = self.peek().span;
+                self.errors.push(ParseError { message: "expected `fn` in `impl` block".into(), span: sp });
+                self.bump();
+            }
+            if self.pos == before { self.bump(); }
+        }
+        let end = self.expect(&TokenKind::RBrace, "expected `}` to close impl block");
+        Some(ImplBlock { target, methods, span: start.merge(end) })
+    }
+
     fn parse_fn(&mut self) -> Option<FnDecl> {
+        self.parse_fn_in_impl(None)
+    }
+
+    fn parse_fn_in_impl(&mut self, impl_target: Option<&str>) -> Option<FnDecl> {
         let start = self.bump().span; // `fn`
         let (name, _) = self.expect_ident("function name");
         self.expect(&TokenKind::LParen, "expected `(` after function name");
@@ -447,6 +479,17 @@ impl<'a> Parser<'a> {
                 _ => Ownership::Let,
             };
             let (pname, psp) = self.expect_ident("parameter name");
+            if let (Some(target), true, "self") = (impl_target, params.is_empty(), pname.as_str()) {
+                params.push(Param {
+                    name: "self".into(),
+                    ownership,
+                    ty: TypeExpr::Named(target.into(), Vec::new()),
+                    span: psp,
+                });
+                if !self.eat(&TokenKind::Comma) { break; }
+                if self.pos == before { self.bump(); }
+                continue;
+            }
             self.expect(&TokenKind::Colon, "expected `:` after parameter name");
             let ty = self.parse_type();
             params.push(Param { name: pname, ownership, ty, span: psp });
@@ -875,7 +918,40 @@ impl<'a> Parser<'a> {
                 let err_before = self.errors.len();
                 let start = self.peek().span;
                 let expr = self.parse_expr(0);
-                if self.errors.len() > err_before && self.peek().kind != TokenKind::Semi {
+                if self.eat(&TokenKind::Eq) {
+                    let value = self.parse_expr(0);
+                    let end = self.expect(&TokenKind::Semi, "expected `;` after assignment");
+                    let full_span = start.merge(end);
+                    match expr.kind {
+                        ExprKind::Index { target, index } => {
+                            if let ExprKind::Var(name) = target.kind {
+                                Some(Stmt::IndexAssign { target: name, index: *index, value, span: full_span })
+                            } else {
+                                self.errors.push(ParseError { message: "index assignment target must be a variable".into(), span: target.span });
+                                None
+                            }
+                        }
+                        ExprKind::Field { .. } => {
+                            let mut rev_fields = Vec::new();
+                            let mut cur = expr;
+                            while let ExprKind::Field { target, field } = cur.kind {
+                                rev_fields.push(field);
+                                cur = *target;
+                            }
+                            if let ExprKind::Var(name) = cur.kind {
+                                rev_fields.reverse();
+                                Some(Stmt::FieldAssign { target: name, fields: rev_fields, value, span: full_span })
+                            } else {
+                                self.errors.push(ParseError { message: "field assignment target must be a variable".into(), span: cur.span });
+                                None
+                            }
+                        }
+                        _ => {
+                            self.errors.push(ParseError { message: "invalid assignment target".into(), span: expr.span });
+                            None
+                        }
+                    }
+                } else if self.errors.len() > err_before && self.peek().kind != TokenKind::Semi {
                     if self.pos == before && !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                         self.bump();
                     }
@@ -927,8 +1003,21 @@ impl<'a> Parser<'a> {
             if self.peek().kind == TokenKind::Dot && self.peek_next().kind != TokenKind::Dot {
                 self.bump();
                 let (field, fsp) = self.expect_ident("field name");
-                let span = lhs.span.merge(fsp);
-                lhs = Expr { kind: ExprKind::Field { target: Box::new(lhs), field }, span };
+                if self.eat(&TokenKind::LParen) {
+                    let mut args = Vec::new();
+                    while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        let before = self.pos;
+                        args.push(self.parse_expr(0));
+                        if !self.eat(&TokenKind::Comma) { break; }
+                        if self.pos == before { self.bump(); }
+                    }
+                    let end = self.expect(&TokenKind::RParen, "expected `)` after method arguments");
+                    let span = lhs.span.merge(end);
+                    lhs = Expr { kind: ExprKind::MethodCall { receiver: Box::new(lhs), method: field, args }, span };
+                } else {
+                    let span = lhs.span.merge(fsp);
+                    lhs = Expr { kind: ExprKind::Field { target: Box::new(lhs), field }, span };
+                }
                 continue;
             }
             if self.peek().kind == TokenKind::LBracket {
@@ -1197,7 +1286,7 @@ base_type: "int" | "uint" | "float" | "bool" | "str" | "void" | IDENT ("[" type_
 block: "{" stmt* "}"
 stmt: let_stmt | assign_stmt | guard_stmt | if_stmt | while_stmt | for_stmt | break_stmt | continue_stmt | match_stmt | ret_stmt | fail_stmt | expr ";"
 let_stmt: ("let" | "mut" | "own") "mut"? IDENT (":" type_expr)? "=" expr ";"
-assign_stmt: IDENT "=" expr ";"
+assign_stmt: IDENT ("." IDENT | "[" expr "]")* "=" expr ";"
 guard_stmt: "guard" expr "else" (ret_stmt | fail_stmt)
 if_stmt: "if" expr block ("else" (if_stmt | block))?
 while_stmt: "while" expr block
@@ -1217,7 +1306,7 @@ cmp_expr: add_expr (("<=" | ">=" | "<" | ">") add_expr)*
 add_expr: mul_expr (("+" | "-") mul_expr)*
 mul_expr: unary (("*" | "/" | "%") unary)*
 unary: ("-" | "not" | "!") unary | postfix
-postfix: primary ("?" | "." IDENT | "[" expr "]")*
+postfix: primary ("?" | "." IDENT ("(" args? ")")? | "[" expr "]")*
 primary: FLOAT | INT | STRING | "true" | "false" | "(" expr ")" | if_expr | list_lit | struct_init | IDENT ("::" IDENT | "(" [expr ("," expr)*] ")")?
 if_expr: "if" expr "{" expr "}" "else" ("{" expr "}" | if_expr)
 list_lit: "[" [expr ("," expr)*] "]"
@@ -1275,6 +1364,44 @@ pub fn format_module_with_imports(m: &Module, imports: &[String], wire: bool) ->
     for e in &m.enums {
         let sep = if wire { "," } else { ", " };
         out.push_str(&format!("enum {}{{{}}}{}", e.name, e.variants.join(sep), nl));
+    }
+    for imp in &m.impls {
+        out.push_str(&format!("impl {}{{{}", imp.target, if wire { "" } else { "\n" }));
+        for f in &imp.methods {
+            let params: Vec<String> = f.params.iter().map(|p| {
+                let own = match p.ownership {
+                    Ownership::Let => "",
+                    Ownership::Mut => "mut ",
+                    Ownership::Own => "own ",
+                    Ownership::Ref => "ref ",
+                };
+                if p.name == "self" {
+                    format!("{}self", own)
+                } else if wire {
+                    format!("{}{}:{}", own, p.name, p.ty.display_str())
+                } else {
+                    format!("{}{}: {}", own, p.name, p.ty.display_str())
+                }
+            }).collect();
+            let eff = if f.effects.is_empty() { String::new() } else { format!(" @[{}]", f.effects.join(",")) };
+            let sep = if wire { "," } else { ", " };
+            if wire {
+                out.push_str(&format!("fn {}({}){}->{}", f.name, params.join(sep), eff, f.ret_ty.display_str()));
+                for c in &f.pre_conds { out.push_str(&format!(" pre {}", fmt_expr(c, true))); }
+                for c in &f.post_conds { out.push_str(&format!(" post {}", fmt_expr(c, true))); }
+                out.push('{');
+                for st in &f.body { fmt_stmt(st, 0, true, &mut out); }
+                out.push('}');
+            } else {
+                out.push_str(&format!("\tfn {}({}){} -> {}", f.name, params.join(sep), eff, f.ret_ty.display_str()));
+                for c in &f.pre_conds { out.push_str(&format!(" pre {}", fmt_expr(c, false))); }
+                for c in &f.post_conds { out.push_str(&format!(" post {}", fmt_expr(c, false))); }
+                out.push_str(" {\n");
+                for st in &f.body { fmt_stmt(st, 2, false, &mut out); }
+                out.push_str("\t}\n");
+            }
+        }
+        out.push_str(if wire { "}" } else { "}\n\n" });
     }
     for f in &m.functions {
         let params: Vec<String> = f.params.iter().map(|p| {
@@ -1342,6 +1469,22 @@ fn fmt_stmt(st: &Stmt, depth: usize, wire: bool, out: &mut String) {
             let kw = match ownership { Ownership::Mut => "mut", Ownership::Own => "own", _ => "let" };
             let t = ty.as_ref().map(|x| format!(":{}", x.display_str())).unwrap_or_default();
             out.push_str(&format!("{}{} {}{}={};{}", ind, kw, name, t, fmt_expr(value, wire), nl));
+        }
+        Stmt::FieldAssign { target, fields, value, .. } => {
+            let mut place = target.clone();
+            for f in fields { place.push('.'); place.push_str(f); }
+            if wire {
+                out.push_str(&format!("{}={};", place, fmt_expr(value, true)));
+            } else {
+                out.push_str(&format!("{}{} = {};\n", ind, place, fmt_expr(value, false)));
+            }
+        }
+        Stmt::IndexAssign { target, index, value, .. } => {
+            if wire {
+                out.push_str(&format!("{}[{}]={};", target, fmt_expr(index, true), fmt_expr(value, true)));
+            } else {
+                out.push_str(&format!("{}{}[{}] = {};\n", ind, target, fmt_expr(index, false), fmt_expr(value, false)));
+            }
         }
         Stmt::Assign { name, value, .. } => {
             out.push_str(&format!("{}{}={};{}", ind, name, fmt_expr(value, wire), nl));
@@ -1429,7 +1572,16 @@ fn fmt_stmt(st: &Stmt, depth: usize, wire: bool, out: &mut String) {
     }
 }
 
-pub fn fmt_expr(e: &Expr, wire: bool) -> String {
+pub fn fmt_postfix_target(e: &Expr, wire: bool) -> String {
+    match &e.kind {
+        ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::IfExpr { .. } => {
+            format!("({})", fmt_expr(e, wire))
+        }
+        _ => fmt_expr(e, wire),
+    }
+}
+
+fn fmt_expr(e: &Expr, wire: bool) -> String {
     let sp = if wire { "" } else { " " };
     match &e.kind {
         ExprKind::Int(v) => v.to_string(),
@@ -1460,7 +1612,12 @@ pub fn fmt_expr(e: &Expr, wire: bool) -> String {
             let a: Vec<String> = args.iter().map(|x| fmt_expr(x, wire)).collect();
             format!("{}({})", callee, a.join(sep))
         }
-        ExprKind::Field { target, field } => format!("{}.{}", fmt_expr(target, wire), field),
+        ExprKind::Field { target, field } => format!("{}.{}", fmt_postfix_target(target, wire), field),
+        ExprKind::MethodCall { receiver, method, args } => {
+            let sep = if wire { "," } else { ", " };
+            let rendered: Vec<String> = args.iter().map(|a| fmt_expr(a, wire)).collect();
+            format!("{}.{}({})", fmt_postfix_target(receiver, wire), method, rendered.join(sep))
+        }
         ExprKind::StructInit { ty_name, fields } => {
             let sep = if wire { "," } else { ", " };
             let f: Vec<String> = fields.iter().map(|(k, v)| format!("{}:{}", k, fmt_expr(v, wire))).collect();
@@ -1475,7 +1632,7 @@ pub fn fmt_expr(e: &Expr, wire: bool) -> String {
             format!("{}[{}]", fmt_expr(target, wire), fmt_expr(index, wire))
         }
         ExprKind::EnumVariant { enum_name, variant } => format!("{}::{}", enum_name, variant),
-        ExprKind::Try(inner) => format!("{}?", fmt_expr(inner, wire)),
+        ExprKind::Try(inner) => format!("{}?", fmt_postfix_target(inner, wire)),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             let else_str = match &else_expr.kind {
                 ExprKind::IfExpr { .. } => fmt_expr(else_expr, wire),

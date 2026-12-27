@@ -88,7 +88,11 @@ fn extract_features(f: &FnDecl) -> FnFeatures {
         for s in stmts {
             feat.stmt_count = feat.stmt_count.saturating_add(1);
             match s {
-                Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Fail { value, .. } => {
+                Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } | Stmt::Fail { value, .. } => {
+                    walk_expr(value, fname, feat);
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    walk_expr(index, fname, feat);
                     walk_expr(value, fname, feat);
                 }
                 Stmt::Guard { cond, else_stmt, .. } => {
@@ -227,7 +231,7 @@ fn is_pure_expr(e: &Expr) -> bool {
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             is_pure_expr(cond) && is_pure_expr(then_expr) && is_pure_expr(else_expr)
         }
-        ExprKind::Call { .. } | ExprKind::Index { .. } | ExprKind::Try(_) => false,
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Index { .. } | ExprKind::Try(_) => false,
     }
 }
 
@@ -316,7 +320,11 @@ fn opt_expr(e: &mut Expr, folds: &mut usize, rewrites: &mut usize) {
 
 fn opt_stmt(s: &mut Stmt, folds: &mut usize, rewrites: &mut usize) {
     match s {
-        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Fail { value, .. } => {
+        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } | Stmt::Fail { value, .. } => {
+            opt_expr(value, folds, rewrites);
+        }
+        Stmt::IndexAssign { index, value, .. } => {
+            opt_expr(index, folds, rewrites);
             opt_expr(value, folds, rewrites);
         }
         Stmt::Guard { cond, else_stmt, .. } => {
@@ -403,6 +411,7 @@ mod tests {
 
         // Normal small function -> uses trained learned-ternary-jepa-v03 policy
         let mut normal_mod = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -445,6 +454,7 @@ mod tests {
             });
         }
         let mut ood_mod = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -473,6 +483,7 @@ mod tests {
     fn optimize_folds_constants_inside_list_and_for_range() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let mut m = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -539,6 +550,7 @@ mod tests {
     fn optimize_folds_constants_inside_try_and_map_calls() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let mut m = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -598,6 +610,7 @@ mod tests {
     fn optimize_algebraic_rewrites_preserve_semantics() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let mut m = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -663,6 +676,7 @@ mod tests {
     fn const_fold_does_not_panic_on_i64_min_div_and_mod_neg_one() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let mut m = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -713,6 +727,7 @@ mod tests {
     fn mul_zero_preserves_impure_call_and_trapping_div() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let mut m = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -789,6 +804,7 @@ mod tests {
         let opt_int = TypeExpr::Named("Option".into(), vec![TypeExpr::Int]);
         let res_int = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
         let mut m = Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],

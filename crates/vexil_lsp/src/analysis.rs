@@ -865,6 +865,8 @@ fn collect_stmt_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 }
             }
             Stmt::ExprStmt { expr, .. } => collect_expr_calls(expr, out),
+            Stmt::FieldAssign { value, .. } => collect_expr_calls(value, out),
+            Stmt::IndexAssign { index, value, .. } => { collect_expr_calls(index, out); collect_expr_calls(value, out); }
         }
     }
 }
@@ -910,5 +912,9 @@ fn collect_expr_calls(expr: &Expr, out: &mut BTreeSet<String>) {
         | ExprKind::Str(_)
         | ExprKind::Var(_)
         | ExprKind::EnumVariant { .. } => {}
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_calls(receiver, out);
+            for a in args { collect_expr_calls(a, out); }
+        }
     }
 }

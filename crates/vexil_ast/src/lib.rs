@@ -93,10 +93,18 @@ pub struct TestDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ImplBlock {
+    pub target: String,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub name: Option<String>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    pub impls: Vec<ImplBlock>,
     pub functions: Vec<FnDecl>,
     pub tests: Vec<TestDecl>,
 }
@@ -132,6 +140,18 @@ pub enum Stmt {
     },
     Assign {
         name: String,
+        value: Expr,
+        span: Span,
+    },
+    FieldAssign {
+        target: String,
+        fields: Vec<String>,
+        value: Expr,
+        span: Span,
+    },
+    IndexAssign {
+        target: String,
+        index: Expr,
         value: Expr,
         span: Span,
     },
@@ -258,6 +278,11 @@ pub enum ExprKind {
         callee: String,
         args: Vec<Expr>,
     },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
     Field {
         target: Box<Expr>,
         field: String,
@@ -350,6 +375,16 @@ fn hash_expr_alpha(mut h: u64, expr: &Expr, env: &[String], depth: usize) -> u64
             h = hash_expr_alpha(h, rhs, env, depth + 1);
             fnv1a_mix(h, b")")
         }
+        ExprKind::MethodCall { receiver, method, args } => {
+            h = fnv1a_mix_len_str(fnv1a_mix(h, b"MC:"), method);
+            h = hash_expr_alpha(h, receiver, env, depth + 1);
+            h = fnv1a_mix(h, &(args.len() as u64).to_le_bytes());
+            for a in args {
+                h = hash_expr_alpha(h, a, env, depth + 1);
+                h = fnv1a_mix(h, b",");
+            }
+            h
+        }
         ExprKind::Call { callee, args } => {
             h = fnv1a_mix_len_str(fnv1a_mix(h, b"C:"), callee);
             h = fnv1a_mix(h, &(args.len() as u64).to_le_bytes());
@@ -427,6 +462,28 @@ fn hash_stmts_alpha(mut h: u64, stmts: &[Stmt], env: &mut Vec<String>, depth: us
                 }
                 h = hash_expr_alpha(h, value, env, depth + 1);
                 env.push(name.clone());
+            }
+            Stmt::FieldAssign { target, fields, value, .. } => {
+                h = fnv1a_mix(h, b"FSET");
+                if let Some(idx) = env.iter().rposition(|n| n == target) {
+                    h = fnv1a_mix(fnv1a_mix(h, b"V#"), &(idx as u32).to_le_bytes());
+                } else {
+                    h = fnv1a_mix_len_str(fnv1a_mix(h, b"G:"), target);
+                }
+                for f in fields {
+                    h = fnv1a_mix_len_str(fnv1a_mix(h, b"."), f);
+                }
+                h = hash_expr_alpha(h, value, env, depth + 1);
+            }
+            Stmt::IndexAssign { target, index, value, .. } => {
+                h = fnv1a_mix(h, b"ISET");
+                if let Some(idx) = env.iter().rposition(|n| n == target) {
+                    h = fnv1a_mix(fnv1a_mix(h, b"V#"), &(idx as u32).to_le_bytes());
+                } else {
+                    h = fnv1a_mix_len_str(fnv1a_mix(h, b"G:"), target);
+                }
+                h = hash_expr_alpha(h, index, env, depth + 1);
+                h = hash_expr_alpha(h, value, env, depth + 1);
             }
             Stmt::Assign { name, value, .. } => {
                 h = fnv1a_mix(h, b"SET");

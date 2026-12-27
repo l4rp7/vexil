@@ -166,6 +166,9 @@ fn check_stmts_interval(stmts: &[Stmt], env: &mut HashMap<String, Interval>, pro
                 let iv = eval_interval(value, env, proven, warnings);
                 env.insert(name.clone(), iv);
             }
+            Stmt::FieldAssign { target, .. } | Stmt::IndexAssign { target, .. } => {
+                env.insert(target.clone(), Interval::top());
+            }
             Stmt::Assign { name, value, .. } => {
                 let _ = eval_interval(value, env, proven, warnings);
                 env.insert(name.clone(), Interval::top());
@@ -593,6 +596,7 @@ mod tests {
     fn verify_for_range_div_check_proven() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("v".into()),
             structs: vec![],
             enums: vec![],
@@ -667,6 +671,7 @@ mod tests {
     fn verify_handles_try_and_option_result_calls_cleanly() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("v03".into()),
             structs: vec![],
             enums: vec![],
@@ -721,6 +726,7 @@ mod tests {
     fn verify_v05_list_push_and_sum_handled_safely() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("v05_verify".into()),
             structs: vec![],
             enums: vec![],
@@ -798,6 +804,7 @@ mod tests {
     fn verify_flipped_precondition_and_if_branch_refinement() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("v_flip".into()),
             structs: vec![],
             enums: vec![],
@@ -853,6 +860,7 @@ mod tests {
         assert_eq!(iv.lo, i64::MAX);
 
         let m = Module {
+            impls: vec![],
             name: Some("v_cex".into()),
             structs: vec![],
             enums: vec![],

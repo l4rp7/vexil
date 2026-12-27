@@ -446,6 +446,7 @@ fn empty_module() -> Module {
         name: None,
         structs: Vec::new(),
         enums: Vec::new(),
+        impls: Vec::new(),
         functions: Vec::new(),
         tests: Vec::new(),
     }
@@ -651,6 +652,29 @@ fn eval_expr_rt(
                 map.insert(fname.clone(), v);
             }
             Ok(ReplVal::Struct(ty_name.clone(), map))
+        }
+        ExprKind::MethodCall { receiver, method, args } => {
+            let rv = eval_expr_rt(m, receiver, env, fuel, printed)?;
+            let ty_name = match &rv {
+                ReplVal::Struct(n, _) => n.clone(),
+                ReplVal::Enum(n, _) => n.clone(),
+                _ => return Err(EvalErr::Runtime(format!("method `.{}` called on non-nominal value", method))),
+            };
+            let mangled = format!("{}__{}", ty_name, method);
+            let mut av = Vec::with_capacity(args.len() + 1);
+            av.push(rv);
+            for a in args { av.push(eval_expr_rt(m, a, env, fuel, printed)?); }
+            if let Some(f) = m.functions.iter().find(|f| f.name == mangled) {
+                let mut fenv = HashMap::new();
+                for (p, v) in f.params.iter().zip(av.into_iter()) { fenv.insert(p.name.clone(), v); }
+                match eval_stmts_rt(m, &f.body, &mut fenv, fuel, printed)? {
+                    Flow::Return(v) => Ok(v),
+                    Flow::Fail(v) => Err(EvalErr::Runtime(format!("fail: {:?}", v))),
+                    _ => Ok(ReplVal::Void),
+                }
+            } else {
+                Err(EvalErr::Runtime(format!("unknown method `{}.{}`", ty_name, method)))
+            }
         }
         ExprKind::Field { target, field } => {
             let tv = eval_expr_rt(m, target, env, fuel, printed)?;
@@ -962,6 +986,30 @@ fn eval_stmts_rt(
             Stmt::Let { name, value, .. } => {
                 let v = eval_expr_rt(m, value, env, fuel, printed)?;
                 env.insert(name.clone(), v);
+            }
+            Stmt::FieldAssign { target, fields, value, .. } => {
+                let v = eval_expr_rt(m, value, env, fuel, printed)?;
+                if let Some(mut cur) = env.get_mut(target) {
+                    for (i, fld) in fields.iter().enumerate() {
+                        match cur {
+                            ReplVal::Struct(_, ref mut flds) => {
+                                if i + 1 == fields.len() { flds.insert(fld.clone(), v); break; }
+                                else if let Some(next) = flds.get_mut(fld) { cur = next; }
+                                else { return Err(EvalErr::Runtime(format!("unknown field `{}`", fld))); }
+                            }
+                            _ => return Err(EvalErr::Runtime(format!("field assignment `.{}` on non-struct", fld))),
+                        }
+                    }
+                } else { return Err(EvalErr::Runtime(format!("unknown variable `{}`", target))); }
+            }
+            Stmt::IndexAssign { target, index, value, .. } => {
+                let idx_v = eval_expr_rt(m, index, env, fuel, printed)?;
+                let val_v = eval_expr_rt(m, value, env, fuel, printed)?;
+                let idx = match idx_v { ReplVal::Int(i) => i, _ => return Err(EvalErr::Runtime("list index must be int".into())) };
+                if let Some(ReplVal::List(xs)) = env.get_mut(target) {
+                    if idx < 0 || (idx as usize) >= xs.len() { return Err(EvalErr::Runtime(format!("index {} out of bounds", idx))); }
+                    xs[idx as usize] = val_v;
+                } else { return Err(EvalErr::Runtime(format!("index assignment on non-list `{}`", target))); }
             }
             Stmt::Assign { name, value, .. } => {
                 let v = eval_expr_rt(m, value, env, fuel, printed)?;

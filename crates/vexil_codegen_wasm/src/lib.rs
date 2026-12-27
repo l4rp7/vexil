@@ -635,6 +635,8 @@ struct HelperIndices {
     int_to_str: Option<u32>,
     float_to_str: Option<u32>,
     list_new: Option<u32>,
+    alloc_buf: Option<u32>,
+    free_buf: Option<u32>,
     list_push_slot: Option<u32>,
     list_pop: Option<u32>,
     list_sum_i64: Option<u32>,
@@ -862,6 +864,7 @@ fn infer_expr_val(
                 }
             }
         },
+        ExprKind::MethodCall { .. } => None,
     }
 }
 
@@ -1193,6 +1196,7 @@ fn expr_supported(
                 other => allowed_fns.contains(other),
             }
         }
+        ExprKind::MethodCall { .. } => false,
     }
 }
 
@@ -1573,6 +1577,8 @@ fn stmts_supported(
                 allow_io,
             ),
             Stmt::Fail { .. } => false,
+            Stmt::FieldAssign { target, value, .. } => matches!(scopes.get(target), Some(WasmVal::Struct(_))) && expr_supported(value, scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io),
+            Stmt::IndexAssign { target, index, value, .. } => matches!(scopes.get(target), Some(WasmVal::List(_))) && expr_supported(index, scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io) && expr_supported(value, scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io),
         };
         if !ok {
             return false;
@@ -2380,6 +2386,14 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
         helper_plan.push(("list_new", ty));
     }
     if needs.need_list_push_slot {
+        let ty_ab = types.intern(vec![0x7f], vec![0x7f]);
+        helpers.alloc_buf = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("alloc_buf", ty_ab));
+        let ty_fb = types.intern(vec![0x7f, 0x7f], vec![]);
+        helpers.free_buf = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("free_buf", ty_fb));
         let ty = types.intern(vec![0x7f], vec![0x7f]);
         helpers.list_push_slot = Some(next_fn_idx);
         next_fn_idx += 1;
@@ -2462,7 +2476,9 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
             "int_to_str" => build_helper_int_to_str(helpers.alloc.unwrap()),
             "float_to_str" => build_helper_float_to_str(helpers.alloc.unwrap(), &pool),
             "list_new" => build_helper_list_new(helpers.alloc.unwrap()),
-            "list_push_slot" => build_helper_list_push_slot(helpers.alloc.unwrap()),
+            "alloc_buf" => build_helper_alloc_buf(helpers.alloc.unwrap()),
+            "free_buf" => build_helper_free_buf(),
+            "list_push_slot" => build_helper_list_push_slot(helpers.alloc_buf.unwrap(), helpers.free_buf.unwrap()),
             "list_pop" => build_helper_list_pop(helpers.alloc.unwrap()),
             "list_sum_i64" => build_helper_list_sum_i64(),
             "list_min_i64" => build_helper_list_minmax_i64(false, helpers.alloc.unwrap()),
@@ -3824,40 +3840,78 @@ fn build_helper_float_to_str(alloc_idx: u32, pool: &StringPool) -> Vec<u8> {
     b
 }
 
-/// Unified `__vxl_write_fd(fd: i32, s: i64, with_nl: i32) -> ()` via WASI `fd_write`.
+/// Unified `__vxl_write_fd(fd: i32, s: i64, with_nl: i32) -> ()` via WASI `fd_write`
+/// with short-write retry loop and errno check ([F09]).
 fn build_helper_write_fd(fd_write_idx: u32) -> Vec<u8> {
     // params: 0=fd(i32), 1=s(i64), 2=with_nl(i32)
+    // locals: 3=ptr(i32), 4=rem(i32), 5=nw(i32)
     let mut b = Vec::new();
-    encode_u32_leb(0, &mut b); // 0 extra locals
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(3, &mut b);
+    b.push(0x7f);
 
-    // iov[0] at addr 0 = s (little-endian: [0..4]=ptr, [4..8]=len)
-    emit_i32_const(0, &mut b);
     emit_local_get(1, &mut b);
-    b.push(0x37); // i64.store
-    emit_memarg(3, 0, &mut b);
+    b.push(0xa7);
+    emit_local_set(3, &mut b);
 
-    // if with_nl != 0 { iov[1] = {"\n", 1}; fd_write(fd, 0, 2, 16) } else { fd_write(fd, 0, 1, 16) }
-    emit_local_get(2, &mut b);
-    b.push(0x04);
-    b.push(0x40);
-    emit_i32_const(8, &mut b);
-    let nl_iov = pack_static_str(NEWLINE_ADDR, 1);
-    emit_i64_const(nl_iov, &mut b);
-    b.push(0x37); // i64.store
-    emit_memarg(3, 0, &mut b);
-    emit_local_get(0, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i64_const(32, &mut b);
+    b.push(0x88);
+    b.push(0xa7);
+    emit_local_set(4, &mut b);
+
+    b.push(0x02); b.push(0x40);
+    b.push(0x03); b.push(0x40);
+    emit_local_get(4, &mut b);
+    b.push(0x45); // i32.eqz (unsigned rem == 0)
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+
     emit_i32_const(0, &mut b);
-    emit_i32_const(2, &mut b);
-    emit_i32_const(16, &mut b);
-    emit_call(fd_write_idx, &mut b);
-    b.push(0x1a); // drop errno
-    b.push(0x05);
+    emit_local_get(3, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+    emit_i32_const(4, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+
     emit_local_get(0, &mut b);
     emit_i32_const(0, &mut b);
     emit_i32_const(1, &mut b);
     emit_i32_const(16, &mut b);
     emit_call(fd_write_idx, &mut b);
-    b.push(0x1a); // drop errno
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+
+    emit_i32_const(16, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    b.push(0x22); encode_u32_leb(5, &mut b);
+    b.push(0x45);
+    b.push(0x0d); encode_u32_leb(1, &mut b);
+
+    emit_local_get(3, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+
+    emit_local_get(4, &mut b);
+    emit_local_get(5, &mut b);
+    b.push(0x6b);
+    emit_local_set(4, &mut b);
+    b.push(0x0c); encode_u32_leb(0, &mut b);
+
+    b.push(0x0b);
+    b.push(0x0b);
+
+    emit_local_get(2, &mut b);
+    b.push(0x04); b.push(0x40);
+    emit_i32_const(0, &mut b);
+    let nl_iov = pack_static_str(NEWLINE_ADDR, 1);
+    emit_i64_const(nl_iov, &mut b);
+    b.push(0x37); emit_memarg(3, 0, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i32_const(0, &mut b);
+    emit_i32_const(1, &mut b);
+    emit_i32_const(16, &mut b);
+    emit_call(fd_write_idx, &mut b);
+    b.push(0x1a);
     b.push(0x0b);
 
     b.push(0x0b);
@@ -4552,7 +4606,128 @@ fn build_helper_list_new(alloc_idx: u32) -> Vec<u8> {
 
 /// `__vxl_list_push_slot(hdr: i32) -> i32`: grows backing array if `len >= cap`,
 /// increments `len`, and returns the 8-byte-aligned slot pointer for the new element.
-fn build_helper_list_push_slot(alloc_idx: u32) -> Vec<u8> {
+
+/// `[F08]` `__vxl_free_buf(ptr: i32, size: i32)` — pushes recycled buffer onto
+/// power-of-two size-class free-list head at low memory `24 + (k << 2)` (16 classes: 8..=262144 B).
+fn build_helper_free_buf() -> Vec<u8> {
+    // params: 0=ptr(i32), 1=size(i32); local 2=head_addr(i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(1, &mut b);
+    b.push(0x7f);
+
+    // if ptr == 0 || size < 8 || size > 262144 -> return
+    emit_local_get(0, &mut b);
+    b.push(0x45); // i32.eqz
+    emit_local_get(1, &mut b);
+    emit_i32_const(8, &mut b);
+    b.push(0x49); // i32.lt_u
+    b.push(0x72); // i32.or
+    emit_local_get(1, &mut b);
+    emit_i32_const(262144, &mut b);
+    b.push(0x4b); // i32.gt_u
+    b.push(0x72); // i32.or
+    b.push(0x04); b.push(0x40);
+    b.push(0x0f); // return
+    b.push(0x0b);
+
+    // head_addr = 24 + ((29 - clz(size - 1)) << 2)
+    emit_i32_const(24, &mut b);
+    emit_i32_const(29, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b); // sub
+    b.push(0x67); // i32.clz
+    b.push(0x6b); // sub
+    emit_i32_const(2, &mut b);
+    b.push(0x74); // shl
+    b.push(0x6a); // add
+    emit_local_set(2, &mut b);
+
+    // *(i32*)ptr = *(i32*)head_addr; *(i32*)head_addr = ptr
+    emit_local_get(0, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+
+    emit_local_get(2, &mut b);
+    emit_local_get(0, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+
+    b.push(0x0b);
+    b
+}
+
+/// `[F08]` `__vxl_alloc_buf(size: i32) -> i32` — pops from power-of-two size-class
+/// free-list at `24..88` if available, else bump-allocates rounded power-of-two block.
+fn build_helper_alloc_buf(alloc_idx: u32) -> Vec<u8> {
+    // param: 0=size(i32); locals: 1=sz(i32), 2=k(i32), 3=head_addr(i32), 4=p(i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(4, &mut b);
+    b.push(0x7f);
+
+    // if size > 262144 { return alloc(size) }
+    emit_local_get(0, &mut b);
+    emit_i32_const(262144, &mut b);
+    b.push(0x4b); // i32.gt_u
+    b.push(0x04); b.push(0x40);
+    emit_local_get(0, &mut b);
+    emit_call(alloc_idx, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // sz = (size < 8) ? 8 : size
+    emit_local_get(0, &mut b);
+    emit_i32_const(8, &mut b);
+    b.push(0x49); // lt_u
+    b.push(0x04); b.push(0x7f);
+    emit_i32_const(8, &mut b);
+    b.push(0x05);
+    emit_local_get(0, &mut b);
+    b.push(0x0b);
+    emit_local_set(1, &mut b);
+
+    // k = 29 - clz(sz - 1)
+    emit_i32_const(29, &mut b);
+    emit_local_get(1, &mut b);
+    emit_i32_const(1, &mut b);
+    b.push(0x6b);
+    b.push(0x67);
+    b.push(0x6b);
+    emit_local_set(2, &mut b);
+
+    // head_addr = 24 + (k << 2)
+    emit_i32_const(24, &mut b);
+    emit_local_get(2, &mut b);
+    emit_i32_const(2, &mut b);
+    b.push(0x74);
+    b.push(0x6a);
+    emit_local_set(3, &mut b);
+
+    // p = *(i32*)head_addr; if p != 0 { *(i32*)head_addr = *(i32*)p; return p }
+    emit_local_get(3, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    b.push(0x22); encode_u32_leb(4, &mut b);
+    b.push(0x04); b.push(0x40);
+    emit_local_get(3, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x28); emit_memarg(2, 0, &mut b);
+    b.push(0x36); emit_memarg(2, 0, &mut b);
+    emit_local_get(4, &mut b);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // fallback: alloc(8 << k)
+    emit_i32_const(8, &mut b);
+    emit_local_get(2, &mut b);
+    b.push(0x74);
+    emit_call(alloc_idx, &mut b);
+    b.push(0x0b);
+    b
+}
+
+fn build_helper_list_push_slot(alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     // param 0: hdr (i32)
     // locals: 1: data, 2: len, 3: cap, 4: new_cap, 5: new_data, 6: i, 7: off (all i32)
     let mut b = Vec::new();
@@ -4644,6 +4819,13 @@ fn build_helper_list_push_slot(alloc_idx: u32) -> Vec<u8> {
     encode_u32_leb(0, &mut b);
     b.push(0x0b);
     b.push(0x0b);
+
+    // [F08] Recycle old backing buffer into size-class free-list
+    emit_local_get(1, &mut b);
+    emit_local_get(3, &mut b);
+    emit_i32_const(3, &mut b);
+    b.push(0x74);
+    emit_call(free_idx, &mut b);
 
     emit_local_get(0, &mut b);
     emit_local_get(5, &mut b);
@@ -5327,6 +5509,7 @@ impl FuncEmitter {
                     }
                 }
             },
+            ExprKind::MethodCall { .. } => WasmVal::Void,
         }
     }
 
@@ -5383,6 +5566,45 @@ impl FuncEmitter {
                         .lookup(name)
                         .ok_or_else(|| format!("unknown local `{}`", name))?;
                     emit_local_set(idx, &mut self.ops);
+                }
+                Stmt::FieldAssign { target, fields, value, .. } => {
+                    let (mut cur_local, mut ty) = self.lookup(target).ok_or_else(|| format!("unknown local `{}`", target))?;
+                    if fields.is_empty() { return Err("empty field assignment path".into()); }
+                    for seg in &fields[..fields.len() - 1] {
+                        let sid = match ty { WasmVal::Struct(sid) => sid, other => return Err(format!("field assign `.{}` on non-struct {:?}", seg, other)) };
+                        let fl = tables.structs[sid as usize].field(seg).ok_or_else(|| format!("unknown struct field `{}`", seg))?;
+                        let next = self.alloc_local(fl.val.clone());
+                        emit_local_get(cur_local, &mut self.ops);
+                        emit_field_load(&fl.val, fl.offset, &mut self.ops);
+                        emit_local_set(next, &mut self.ops);
+                        cur_local = next;
+                        ty = fl.val.clone();
+                    }
+                    let sid = match ty { WasmVal::Struct(sid) => sid, other => return Err(format!("field assign on non-struct {:?}", other)) };
+                    let last = fields.last().unwrap();
+                    let fl = tables.structs[sid as usize].field(last).ok_or_else(|| format!("unknown struct field `{}`", last))?;
+                    emit_local_get(cur_local, &mut self.ops);
+                    self.emit_expr(value, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_field_store(&fl.val, fl.offset, &mut self.ops);
+                }
+                Stmt::IndexAssign { target, index, value, .. } => {
+                    let (hdr_local, ty) = self.lookup(target).ok_or_else(|| format!("unknown local `{}`", target))?;
+                    let elem_ty = match ty { WasmVal::List(el) => *el, other => return Err(format!("index assign on non-list {:?}", other)) };
+                    let idx_local = self.alloc_local(WasmVal::I64);
+                    self.emit_expr(index, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_local_set(idx_local, &mut self.ops);
+                    emit_local_get(idx_local, &mut self.ops);
+                    emit_local_get(hdr_local, &mut self.ops);
+                    self.ops.push(0x28); emit_memarg(2, 4, &mut self.ops);
+                    self.ops.push(0xad); self.ops.push(0x5a);
+                    self.push_if(0x40); self.ops.push(0x00); self.push_end();
+                    emit_local_get(hdr_local, &mut self.ops);
+                    self.ops.push(0x28); emit_memarg(2, 0, &mut self.ops);
+                    emit_local_get(idx_local, &mut self.ops);
+                    self.ops.push(0xa7); emit_i32_const(3, &mut self.ops);
+                    self.ops.push(0x74); self.ops.push(0x6a);
+                    self.emit_expr(value, fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_field_store(&elem_ty, 0, &mut self.ops);
                 }
                 Stmt::Guard {
                     cond, else_stmt, ..
@@ -6529,6 +6751,7 @@ impl FuncEmitter {
                     emit_call(fidx, &mut self.ops);
                 }
             },
+            ExprKind::MethodCall { .. } => return Err("MethodCall must be desugared before WASM codegen".into()),
         }
         Ok(())
     }
@@ -6677,11 +6900,14 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
     let mut prev_sec_id: u8 = 0;
 
     let mut num_types: u32 = 0;
+    let mut type_param_counts: Vec<u32> = Vec::new();
     let mut num_imported_funcs: u32 = 0;
     let mut num_defined_funcs: u32 = 0;
+    let mut def_func_params: Vec<u32> = Vec::new();
     let mut has_memory = false;
     let mut mem_min_pages: u32 = 0;
     let mut num_globals: u32 = 0;
+    let mut globals_mut: Vec<bool> = Vec::new();
     let mut code_bodies: u32 = 0;
 
     while r.remaining() > 0 {
@@ -6730,6 +6956,7 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                             return Err(format!("invalid result valtype 0x{:02x}", vt));
                         }
                     }
+                    type_param_counts.push(pn);
                 }
                 num_types = count;
             }
@@ -6768,6 +6995,7 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                             tidx, num_types
                         ));
                     }
+                    def_func_params.push(type_param_counts[tidx as usize]);
                 }
                 num_defined_funcs = count;
             }
@@ -6808,6 +7036,7 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                     if mutability > 1 {
                         return Err(format!("invalid global mutability 0x{:02x}", mutability));
                     }
+                    globals_mut.push(mutability == 1);
                     let op = sr.read_byte()?;
                     match op {
                         0x41 => {
@@ -6877,11 +7106,13 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                 for body_idx in 0..count {
                     let body_len = sr.read_u32_leb()? as usize;
                     let body_bytes = sr.read_bytes(body_len)?;
+                    let param_count = def_func_params.get(body_idx as usize).copied().unwrap_or(0);
                     validate_code_body(
                         body_idx,
                         body_bytes,
                         total_funcs,
-                        num_globals,
+                        param_count,
+                        &globals_mut,
                         has_memory,
                     )?;
                 }
@@ -6950,13 +7181,15 @@ fn validate_code_body(
     body_idx: u32,
     body_bytes: &[u8],
     total_funcs: u32,
-    num_globals: u32,
+    param_count: u32,
+    globals_mut: &[bool],
     has_memory: bool,
 ) -> Result<(), String> {
     let mut br = ByteReader::new(body_bytes);
     let local_groups = br.read_u32_leb()?;
+    let mut total_locals: u32 = param_count;
     for _ in 0..local_groups {
-        let _cnt = br.read_u32_leb()?;
+        let cnt = br.read_u32_leb()?;
         let vt = br.read_byte()?;
         if !is_valid_valtype(vt) {
             return Err(format!(
@@ -6964,6 +7197,7 @@ fn validate_code_body(
                 body_idx, vt
             ));
         }
+        total_locals = total_locals.checked_add(cnt).ok_or_else(|| format!("body {}: local count overflow", body_idx))?;
     }
 
     let mut stack: Vec<CtrlFrame> = vec![CtrlFrame::Func];
@@ -7033,15 +7267,19 @@ fn validate_code_body(
                 }
             }
             0x20 | 0x21 | 0x22 => {
-                let _lidx = br.read_u32_leb()?;
+                let lidx = br.read_u32_leb()?;
+                if lidx >= total_locals {
+                    return Err(format!("body {}: local index {} out of bounds (locals={})", body_idx, lidx, total_locals));
+                }
             }
             0x23 | 0x24 => {
                 let gidx = br.read_u32_leb()?;
+                let num_globals = globals_mut.len() as u32;
                 if gidx >= num_globals {
-                    return Err(format!(
-                        "body {}: global index {} out of bounds (globals={})",
-                        body_idx, gidx, num_globals
-                    ));
+                    return Err(format!("body {}: global index {} out of bounds (globals={})", body_idx, gidx, num_globals));
+                }
+                if op == 0x24 && !globals_mut[gidx as usize] {
+                    return Err(format!("body {}: global.set on immutable global {}", body_idx, gidx));
                 }
             }
             0x28..=0x3e => {
@@ -7137,6 +7375,7 @@ mod tests {
 
     fn empty_mod(functions: Vec<FnDecl>) -> Module {
         Module {
+            impls: vec![],
             name: None,
             structs: vec![],
             enums: vec![],
@@ -7437,6 +7676,7 @@ mod tests {
     fn emit_wasm_structs_nested_and_enums_match() {
         let sp = sp();
         let m = Module {
+            impls: vec![],
             name: None,
             structs: vec![
                 StructDecl {
@@ -8515,4 +8755,24 @@ const assert = require('assert');
             );
         }
     }
+
+    #[test]
+    fn validator_rejects_oob_local_and_immutable_global_set() {
+        let bad_local: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            1, 4, 1, 0x60, 0, 0,
+            3, 2, 1, 0,
+            10, 6, 1, 4, 0, 0x20, 5, 0x0b,
+        ];
+        assert!(validate_wasm_binary(&bad_local).is_err());
+        let bad_glob: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            1, 4, 1, 0x60, 0, 0,
+            3, 2, 1, 0,
+            6, 6, 1, 0x7f, 0x00, 0x41, 0x00, 0x0b,
+            10, 8, 1, 6, 0, 0x41, 0x01, 0x24, 0x00, 0x0b,
+        ];
+        assert!(validate_wasm_binary(&bad_glob).unwrap_err().contains("immutable global"));
+    }
+
 }

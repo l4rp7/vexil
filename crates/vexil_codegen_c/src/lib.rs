@@ -506,7 +506,15 @@ impl CodegenCtx {
                 }
                 _ => self.fn_ret_types.get(callee).cloned(),
             },
-            ExprKind::Field { target, field } => {
+            ExprKind::MethodCall { receiver, method, .. } => {
+            let rty = self.infer_expr_ty(receiver, vars)?;
+            if let TypeExpr::Named(ref n, _) = rty {
+                self.fn_ret_types.get(&format!("{}__{}", n, method)).cloned()
+            } else {
+                None
+            }
+        }
+        ExprKind::Field { target, field } => {
                 if let Some(TypeExpr::Named(sname, _)) = self.infer_expr_ty(target, vars) {
                     self.struct_fields.get(&sname).and_then(|fm| fm.get(field)).cloned()
                 } else {
@@ -972,6 +980,21 @@ impl CodegenCtx {
                         vars.insert(name.clone(), t);
                     }
                 }
+                Stmt::FieldAssign { target, fields, value, .. } => {
+                    let mut expected = vars.get(target).cloned();
+                    for f in fields {
+                        expected = expected.and_then(|t| match t {
+                            TypeExpr::Named(sn, _) => self.struct_fields.get(&sn).and_then(|m| m.get(f)).cloned(),
+                            _ => None,
+                        });
+                    }
+                    self.collect_generics_in_expr(value, expected.as_ref(), vars, out, seen);
+                }
+                Stmt::IndexAssign { target, index, value, .. } => {
+                    let elem_ty = vars.get(target).and_then(as_list).cloned();
+                    self.collect_generics_in_expr(index, Some(&TypeExpr::Int), vars, out, seen);
+                    self.collect_generics_in_expr(value, elem_ty.as_ref(), vars, out, seen);
+                }
                 Stmt::Assign { name, value, .. } => {
                     let exp = vars.get(name).cloned();
                     self.collect_generics_in_expr(value, exp.as_ref(), vars, out, seen);
@@ -1159,7 +1182,7 @@ fn emit_list_helper(elem_ty: &TypeExpr, ctx: &CodegenCtx, out: &mut String) {
         ct = ct
     ));
     out.push_str(&format!(
-        "VXL_MAYBE_UNUSED static inline {lname} {lname}_push({lname} xs, {ct} val) {{\n  if (xs.len < 0LL || xs.len >= INT64_MAX) {{ fprintf(stderr, \"VEXIL LIST LENGTH OVERFLOW\\n\"); exit(1); }}\n  int64_t n = xs.len + 1LL;\n  {ct}* buf = ({ct}*)vxl_alloc_array((size_t)n, sizeof({ct}));\n  if (xs.len > 0LL && xs.data) {{ memcpy(buf, xs.data, (size_t)xs.len * sizeof({ct})); }}\n  buf[xs.len] = val;\n  return ({lname}){{ .data = buf, .len = n }};\n}}\n",
+        "VXL_MAYBE_UNUSED static inline {lname} {lname}_push({lname} xs, {ct} val) {{\n  if (xs.len < 0LL || xs.len >= INT64_MAX) {{ fprintf(stderr, \"VEXIL LIST LENGTH OVERFLOW\\n\"); exit(1); }}\n  size_t len = (size_t)xs.len;\n  if (xs.data) {{\n    VxlListHdrAligned* h = ((VxlListHdrAligned*)xs.data) - 1;\n    if (h->hdr.magic == 0x56584C4C49535432ULL && h->hdr.cap > 0u && len == h->hdr.len_hwm && len < h->hdr.cap) {{\n      size_t expected = len;\n      if (__atomic_compare_exchange_n(&h->hdr.len_hwm, &expected, len + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {{\n        xs.data[len] = val;\n        return ({lname}){{ .data = xs.data, .len = xs.len + 1LL }};\n      }}\n    }}\n  }}\n  size_t old_cap = 0u;\n  if (xs.data) {{\n    VxlListHdrAligned* h = ((VxlListHdrAligned*)xs.data) - 1;\n    if (h->hdr.magic == 0x56584C4C49535432ULL) {{ old_cap = h->hdr.cap; }}\n  }}\n  size_t new_cap = (old_cap >= 4u) ? (old_cap * 2u) : 8u;\n  if (new_cap < len + 1u) {{ new_cap = len + 1u; }}\n  {ct}* buf = ({ct}*)vxl_list_alloc_buf(len + 1u, sizeof({ct}), new_cap);\n  if (len > 0u && xs.data) {{ memcpy(buf, xs.data, len * sizeof({ct})); }}\n  buf[len] = val;\n  return ({lname}){{ .data = buf, .len = xs.len + 1LL }};\n}}\n",
         lname = lname,
         ct = ct
     ));
@@ -1617,7 +1640,8 @@ fn expr_uses_http(e: &Expr) -> bool {
 
 fn stmts_use_http(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|st| match st {
-        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Fail { value, .. } => expr_uses_http(value),
+        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } | Stmt::Fail { value, .. } => expr_uses_http(value),
+        Stmt::IndexAssign { index, value, .. } => expr_uses_http(index) || expr_uses_http(value),
         Stmt::ExprStmt { expr, .. } => expr_uses_http(expr),
         Stmt::Return { value: Some(v), .. } => expr_uses_http(v),
         Stmt::If {
@@ -1779,6 +1803,25 @@ VXL_MAYBE_UNUSED static inline void* vxl_alloc_dtor(size_t sz, void (*dtor)(void
 VXL_MAYBE_UNUSED static inline void* vxl_alloc(size_t sz) {
   return vxl_alloc_dtor(sz, NULL);
 }
+typedef struct {
+  struct { size_t len_hwm; size_t cap; uint64_t magic; uint64_t _pad; } hdr;
+} VxlListHdrAligned;
+
+VXL_MAYBE_UNUSED static inline void* vxl_list_alloc_buf(size_t n, size_t elem_sz, size_t cap) {
+  if (cap < n) { cap = n; }
+  if (elem_sz != 0u && cap > (SIZE_MAX - sizeof(VxlListHdrAligned)) / elem_sz) {
+    fprintf(stderr, "VEXIL OUT OF MEMORY\n");
+    exit(1);
+  }
+  unsigned char* raw = (unsigned char*)vxl_alloc(sizeof(VxlListHdrAligned) + cap * elem_sz);
+  VxlListHdrAligned* h = (VxlListHdrAligned*)raw;
+  h->hdr.len_hwm = n;
+  h->hdr.cap = cap;
+  h->hdr.magic = 0x56584C4C49535432ULL;
+  h->hdr._pad = 0ULL;
+  return (void*)(raw + sizeof(VxlListHdrAligned));
+}
+
 VXL_MAYBE_UNUSED static inline void* vxl_alloc_array(size_t n, size_t elem_sz) {
   if (elem_sz != 0u && n > (SIZE_MAX - sizeof(vxl_alloc_hdr)) / elem_sz) {
     fprintf(stderr, "VEXIL OUT OF MEMORY\n"); exit(1);
@@ -2549,7 +2592,7 @@ VXL_MAYBE_UNUSED static inline vxl_opt_str vxl_read_line(void) {
     if (slen == 0u) {
       return (vxl_list_str){ .data = NULL, .len = 0LL };
     }
-    const char** arr = (const char**)vxl_alloc_array(1u, sizeof(const char*));
+    const char** arr = (const char**)vxl_list_alloc_buf(1u, sizeof(const char*), 1u);
     char* copy = (char*)vxl_alloc(slen + 1u);
     memcpy(copy, s, slen + 1u);
     arr[0] = copy;
@@ -2561,7 +2604,7 @@ VXL_MAYBE_UNUSED static inline vxl_opt_str vxl_read_line(void) {
     count += 1LL;
     p += dlen;
   }
-  const char** arr = (const char**)vxl_alloc_array((size_t)count, sizeof(const char*));
+  const char** arr = (const char**)vxl_list_alloc_buf((size_t)count, sizeof(const char*), (size_t)count);
   int64_t idx = 0LL;
   const char* start = s;
   while (idx < count) {
@@ -2722,7 +2765,7 @@ VXL_MAYBE_UNUSED static inline vxl_res_int_str vxl_str_to_int(const char* s) {
                     let mname = format!("vxl_map_{}_{}", km, vm);
                     let k_ct = c_storage_type(k_ty);
                     out.push_str(&format!(
-                        "VXL_MAYBE_UNUSED static inline {lk} {mname}_keys({mname} m) {{\n  if (!m.inner || m.inner->len <= 0LL) {{ return ({lk}){{ .data = NULL, .len = 0LL }}; }}\n  int64_t n = m.inner->len;\n  {k_ct}* buf = ({k_ct}*)vxl_alloc_array((size_t)n, sizeof({k_ct}));\n  for (int64_t i = 0LL; i < n; i++) {{ buf[i] = m.inner->entries[i].key; }}\n  return ({lk}){{ .data = buf, .len = n }};\n}}\n\n",
+                        "VXL_MAYBE_UNUSED static inline {lk} {mname}_keys({mname} m) {{\n  if (!m.inner || m.inner->len <= 0LL) {{ return ({lk}){{ .data = NULL, .len = 0LL }}; }}\n  int64_t n = m.inner->len;\n  {k_ct}* buf = ({k_ct}*)vxl_list_alloc_buf((size_t)n, sizeof({k_ct}), (size_t)n);\n  for (int64_t i = 0LL; i < n; i++) {{ buf[i] = m.inner->entries[i].key; }}\n  return ({lk}){{ .data = buf, .len = n }};\n}}\n\n",
                         lk = list_k,
                         mname = mname,
                         k_ct = k_ct
@@ -2956,6 +2999,36 @@ fn emit_stmt(
             } else {
                 out.push_str(&format!("{}{} = {};\n", ind, c_var_name(name), val_code));
             }
+        }
+        Stmt::FieldAssign { target, fields, value, .. } => {
+            let mut expected = vars.get(target).cloned();
+            for f in fields {
+                expected = expected.and_then(|t| match t {
+                    TypeExpr::Named(sn, _) => ctx.struct_fields.get(&sn).and_then(|m| m.get(f)).cloned(),
+                    _ => None,
+                });
+            }
+            let val_c = emit_expr_with_tries(value, expected.as_ref(), ret_ty, &ind, tmp_id, ctx, vars, out);
+            let mut place = c_var_name(target);
+            for f in fields {
+                place.push('.');
+                place.push_str(&c_field_name(f));
+            }
+            out.push_str(&format!("{}{} = {};\n", ind, place, val_c));
+        }
+        Stmt::IndexAssign { target, index, value, .. } => {
+            let elem_ty = vars.get(target).and_then(as_list).cloned();
+            let tid = *tmp_id;
+            *tmp_id += 1;
+            let idx_c = emit_expr_with_tries(index, Some(&TypeExpr::Int), ret_ty, &ind, tmp_id, ctx, vars, out);
+            let val_c = emit_expr_with_tries(value, elem_ty.as_ref(), ret_ty, &ind, tmp_id, ctx, vars, out);
+            let tname = c_var_name(target);
+            out.push_str(&format!("{}int64_t _vxl_wi{} = {};\n", ind, tid, idx_c));
+            out.push_str(&format!(
+                "{}if ((uint64_t)_vxl_wi{} >= (uint64_t){}.len || !{}.data) {{ fprintf(stderr, \"VEXIL INDEX OUT OF BOUNDS\\n\"); exit(1); }}\n",
+                ind, tid, tname, tname
+            ));
+            out.push_str(&format!("{}{}.data[_vxl_wi{}] = {};\n", ind, tname, tid, val_c));
         }
         Stmt::Guard { cond, else_stmt, .. } => {
             let cond_c = emit_expr_with_tries(cond, None, ret_ty, &ind, tmp_id, ctx, vars, out);
@@ -3793,6 +3866,19 @@ fn emit_expr_with_tries(
                 format!("vxl_{}({})", callee, a.join(", "))
             }
         },
+        ExprKind::MethodCall { receiver, method, args } => {
+            let rty = ctx.infer_expr_ty(receiver, vars);
+            let ty_name = match rty {
+                Some(TypeExpr::Named(ref n, _)) => n.clone(),
+                _ => String::from("Unknown"),
+            };
+            let mut all_args = Vec::with_capacity(args.len() + 1);
+            all_args.push(emit_expr_with_tries(receiver, rty.as_ref(), ret_ty, ind, tmp_id, ctx, vars, pre_out));
+            for a in args {
+                all_args.push(emit_expr_with_tries(a, None, ret_ty, ind, tmp_id, ctx, vars, pre_out));
+            }
+            format!("vxl_{}__{}({})", ty_name, method, all_args.join(", "))
+        }
         ExprKind::Field { target, field } => {
             let tc = emit_expr_with_tries(target, None, ret_ty, ind, tmp_id, ctx, vars, pre_out);
             format!("({}).{}", tc, c_field_name(field))
@@ -3924,6 +4010,7 @@ mod tests {
     fn emit_c_contains_enum_switch_and_list_helpers() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("c_test".into()),
             structs: vec![],
             enums: vec![EnumDecl {
@@ -4014,6 +4101,7 @@ mod tests {
         let opt_ty = TypeExpr::Named("Option".into(), vec![TypeExpr::Int]);
         let map_ty = TypeExpr::Named("Map".into(), vec![TypeExpr::Str, TypeExpr::Int]);
         let m = Module {
+            impls: vec![],
             name: Some("v03_c".into()),
             structs: vec![],
             enums: vec![],
@@ -4172,6 +4260,7 @@ mod tests {
     fn emit_c_v05_strings_lists_clock_and_clean_if() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("v05_c".into()),
             structs: vec![],
             enums: vec![],
@@ -4321,6 +4410,7 @@ mod tests {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let res_str_str = TypeExpr::Named("Result".into(), vec![TypeExpr::Str, TypeExpr::Str]);
         let m = Module {
+            impls: vec![],
             name: Some("v06_demo".into()),
             structs: vec![],
             enums: vec![],
@@ -4499,6 +4589,7 @@ mod tests {
     fn emit_c_v1_safety_floats_stderr_exit_code_and_format_escape() {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let m = Module {
+            impls: vec![],
             name: Some("v1_safety".into()),
             structs: vec![
                 StructDecl {
@@ -4652,6 +4743,7 @@ mod tests {
         let res_bool = TypeExpr::Named("Result".into(), vec![TypeExpr::Bool, TypeExpr::Str]);
         let res_int = TypeExpr::Named("Result".into(), vec![TypeExpr::Int, TypeExpr::Str]);
         let m = Module {
+            impls: vec![],
             name: Some("try_cf".into()),
             structs: vec![],
             enums: vec![],
@@ -4750,6 +4842,7 @@ mod tests {
         let sp = Span { start: 0, end: 0, line: 1, col: 1 };
         let map_ty = TypeExpr::Named("Map".into(), vec![TypeExpr::Int, TypeExpr::Str]);
         let m = Module {
+            impls: vec![],
             name: Some("w2_e2e".into()),
             structs: vec![],
             enums: vec![],
@@ -4937,6 +5030,7 @@ mod tests {
         let list_str = TypeExpr::Named("List".into(), vec![TypeExpr::Str]);
 
         let m = Module {
+            impls: vec![],
             name: Some("v1_cf_and_exprs".into()),
             structs: vec![],
             enums: vec![EnumDecl {
@@ -5420,6 +5514,7 @@ mod tests {
 
         let map_si = TypeExpr::Named("Map".into(), vec![TypeExpr::Str, TypeExpr::Int]);
         let m = Module {
+            impls: vec![],
             name: Some("v1_16_builtins".into()),
             structs: vec![],
             enums: vec![],

@@ -296,8 +296,108 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
                 ),
             }
         }
+        "vexil_repair" => match load_source_from_args(args) {
+            Ok(src) => {
+                let rounds = args.and_then(|a| a.get("max_rounds")).and_then(|v| v.as_i64()).map(|n| n.max(1) as usize).unwrap_or(6);
+                let val = run_vexil_repair(&src, rounds);
+                let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                (ok, val.to_json_string())
+            }
+            Err(e) => (false, e),
+        },
+        "vexil_doc_json" => match load_source_from_args(args) {
+            Ok(src) => run_vexil_doc_json(&src),
+            Err(e) => (false, e),
+        },
         other => (false, format!("unknown MCP tool `{}`", other)),
     }
+}
+
+
+fn run_vexil_repair(source: &str, max_rounds: usize) -> JsonValue {
+    let mut current = source.to_string();
+    let mut rounds_applied: i64 = 0;
+    for _ in 0..max_rounds.min(12) {
+        let (_m, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&current);
+        if pre_errs.is_empty() && res.diagnostics.is_empty() {
+            return JsonValue::object(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("rounds_applied", JsonValue::Int(rounds_applied)),
+                ("remaining_errors", JsonValue::Int(0)),
+                ("repaired_source", JsonValue::Str(current)),
+            ]);
+        }
+        let mut applied = false;
+        'diag: for d in &res.diagnostics {
+            for p in &d.patches {
+                if p.verified_resolves_error && p.start <= p.end && p.end <= current.len() && current.is_char_boundary(p.start) && current.is_char_boundary(p.end) {
+                    let mut next = String::with_capacity(current.len() + p.replacement.len());
+                    next.push_str(&current[..p.start]);
+                    next.push_str(&p.replacement);
+                    next.push_str(&current[p.end..]);
+                    if next != current {
+                        current = next;
+                        rounds_applied += 1;
+                        applied = true;
+                        break 'diag;
+                    }
+                }
+            }
+        }
+        if !applied { break; }
+    }
+    let (_m, res, pre_errs) = vexil_typeck::check_with_speculative_patches(&current);
+    let rem = (pre_errs.len() + res.diagnostics.len()) as i64;
+    JsonValue::object(vec![
+        ("ok", JsonValue::Bool(rem == 0)),
+        ("rounds_applied", JsonValue::Int(rounds_applied)),
+        ("remaining_errors", JsonValue::Int(rem)),
+        ("repaired_source", JsonValue::Str(current.clone())),
+        ("oracle", JsonValue::Str(vexil_typeck::format_oracle_json(&current, &res, &pre_errs))),
+    ])
+}
+
+fn run_vexil_doc_json(source: &str) -> (bool, String) {
+    let (tokens, lex_errs) = vexil_lexer::tokenize(source);
+    let (module, parse_errs) = vexil_parser::parse(&tokens);
+    let mut funcs = Vec::new();
+    let mut structs = Vec::new();
+    let mut enums = Vec::new();
+    for f in &module.functions {
+        let params = f.params.iter().map(|p| JsonValue::object(vec![
+            ("name", JsonValue::Str(p.name.clone())),
+            ("type", JsonValue::Str(format!("{:?}", p.ty))),
+            ("ownership", JsonValue::Str(format!("{:?}", p.ownership))),
+        ])).collect();
+        let effects = f.effects.iter().map(|e| JsonValue::Str(e.clone())).collect();
+        funcs.push(JsonValue::object(vec![
+            ("name", JsonValue::Str(f.name.clone())),
+            ("params", JsonValue::Array(params)),
+            ("ret", JsonValue::Str(format!("{:?}", f.ret_ty))),
+            ("effects", JsonValue::Array(effects)),
+            ("pre_count", JsonValue::Int(f.pre_conds.len() as i64)),
+            ("post_count", JsonValue::Int(f.post_conds.len() as i64)),
+        ]));
+    }
+    for st in &module.structs {
+        let fields = st.fields.iter().map(|fld| JsonValue::object(vec![
+            ("name", JsonValue::Str(fld.name.clone())),
+            ("type", JsonValue::Str(format!("{:?}", fld.ty))),
+        ])).collect();
+        structs.push(JsonValue::object(vec![("name", JsonValue::Str(st.name.clone())), ("fields", JsonValue::Array(fields))]));
+    }
+    for e in &module.enums {
+        let variants = e.variants.iter().map(|v| JsonValue::Str(v.clone())).collect();
+        enums.push(JsonValue::object(vec![("name", JsonValue::Str(e.name.clone())), ("variants", JsonValue::Array(variants))]));
+    }
+    let total_errs = (lex_errs.len() + parse_errs.len()) as i64;
+    let out = JsonValue::object(vec![
+        ("parse_errors", JsonValue::Int(total_errs)),
+        ("functions", JsonValue::Array(funcs)),
+        ("structs", JsonValue::Array(structs)),
+        ("enums", JsonValue::Array(enums)),
+    ]);
+    (total_errs == 0, out.to_json_string())
 }
 
 fn tool_schema_source_or_path() -> JsonValue {
@@ -400,6 +500,16 @@ fn tools_list_json() -> JsonValue {
                     ),
                 ]),
             ),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_repair".to_string())),
+            ("description", JsonValue::Str("Iteratively apply verified causal oracle patches to auto-repair Vexil source code.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_doc_json".to_string())),
+            ("description", JsonValue::Str("Extract machine-readable JSON symbol graph from Vexil source.".to_string())),
+            ("inputSchema", tool_schema_source_or_path()),
         ]),
     ];
     JsonValue::object(vec![("tools", JsonValue::Array(tools))])
@@ -578,4 +688,32 @@ mod tests {
         let g_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vexil_grammar","arguments":{"format":"gbnf"}}}"#;
         assert!(handle_mcp_line(g_req).unwrap().contains("\"isError\":false"));
     }
+
+    #[test]
+    fn b01_e2e_c11_and_wasm_place_assign_impl_methods() {
+        let src = r#"
+type Vec2 { x: int; y: int; }
+impl Vec2 {
+    fn sum(self, bonus: int) -> int {
+        return self.x + self.y + bonus;
+    }
+}
+fn main() @[io] -> int {
+    mut v = new Vec2 { x: 3, y: 4 };
+    v.x = 10;
+    mut xs = [1, 2, 3];
+    xs[2] = v.sum(5);
+    println(int_to_str(xs[2]));
+    return 0;
+}
+"#;
+        let (ok, out) = run_compiled_vxl(src, false);
+        assert!(ok, "C11 run failed: {}", out);
+        assert_eq!(out.trim(), "19");
+        let (m, res, pre) = vexil_typeck::check_with_speculative_patches(src);
+        assert!(pre.is_empty() && res.diagnostics.is_empty());
+        let wasm = vexil_codegen_wasm::emit_wasm_wasi(&m).expect("wasi emit");
+        vexil_codegen_wasm::validate_wasm_binary(&wasm).expect("wasi valid");
+    }
+
 }

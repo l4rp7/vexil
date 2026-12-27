@@ -808,6 +808,37 @@ pub fn check_module(m: &Module) -> CheckResult {
         }
     }
 
+    let mut per_impl_sigs: Vec<(&FnDecl, FnSig)> = Vec::new();
+    for imp in &m.impls {
+        if !structs_set.contains(&imp.target) && !enums_set.contains(&imp.target) {
+            push_diag(&mut diagnostics, "VXL-T001", format!("unknown type `{}` in `impl` block", imp.target), imp.span);
+            continue;
+        }
+        for f in &imp.methods {
+            let mangled = format!("{}__{}", imp.target, f.name);
+            let mut params = Vec::new();
+            for p in &f.params {
+                let ty = Ty::from_ast(&p.ty, &structs_set, &enums_set).unwrap_or_else(|msg| {
+                    let (code, cm) = split_type_err(msg);
+                    Ty::Poison(push_diag(&mut diagnostics, code, cm, p.span))
+                });
+                params.push((p.name.clone(), p.ownership, ty));
+            }
+            let ret_ty = Ty::from_ast(&f.ret_ty, &structs_set, &enums_set).unwrap_or_else(|msg| {
+                let (code, cm) = split_type_err(msg);
+                Ty::Poison(push_diag(&mut diagnostics, code, cm, f.span))
+            });
+            let effects: HashSet<String> = f.effects.iter().filter(|e| VALID_EFFECTS.contains(&e.as_str())).cloned().collect();
+            let sig = FnSig { params, effects, ret_ty };
+            if f.name != "<error>" && !user_fn_names.insert(mangled.clone()) {
+                push_diag(&mut diagnostics, "VXL-N005", format!("duplicate method `{}` on `{}`", f.name, imp.target), f.span);
+            } else if f.name != "<error>" {
+                fn_sigs.insert(mangled, sig.clone());
+            }
+            per_impl_sigs.push((f, sig));
+        }
+    }
+
     let mut checker = Checker {
         struct_fields,
         enum_variants,
@@ -824,6 +855,10 @@ pub fn check_module(m: &Module) -> CheckResult {
         if f.name == "<error>" {
             continue;
         }
+        checker.check_fn(f, sig);
+    }
+    for (f, sig) in &per_impl_sigs {
+        if f.name == "<error>" { continue; }
         checker.check_fn(f, sig);
     }
     for t in &m.tests {
@@ -1148,6 +1183,59 @@ impl Checker {
                             joined: false,
                             decl_span: *span,
                         });
+                    }
+                }
+                Stmt::FieldAssign { target, fields, value, span } => {
+                    let val_ty = self.check_expr(value, env, ret_ty, allowed_effects);
+                    if let Some(info) = env.get(target).cloned() {
+                        if let Ty::Poison(r) = info.ty { self.suppress_cascade(r); }
+                        else if info.ownership != Ownership::Mut {
+                            let key = ("MUT".into(), target.clone(), info.decl_span.start);
+                            if self.dedup_bindings.insert(key) {
+                                self.emit("VXL-O001", format!("cannot assign to immutable binding `{}` (declared at L{}:{} with `let`; use `mut {}`)", target, info.decl_span.line, info.decl_span.col, target), *span);
+                            } else { self.total_cascades += 1; }
+                        } else {
+                            let mut cur = info.ty;
+                            for fld in fields {
+                                match cur {
+                                    Ty::Struct(sn) => match self.struct_fields.get(&sn).and_then(|m| m.get(fld)) {
+                                        Some(ft) => cur = ft.clone(),
+                                        None => { self.emit("VXL-N003", format!("struct `{}` has no field `{}`", sn, fld), *span); cur = Ty::Poison(usize::MAX); break; }
+                                    },
+                                    Ty::Poison(_) => break,
+                                    other => { self.emit("VXL-T013", format!("field access `.{}` on non-struct `{}`", fld, other.display_str()), *span); cur = Ty::Poison(usize::MAX); break; }
+                                }
+                            }
+                            if !cur.is_poison() && !val_ty.is_poison() && !matches_with_lit(&val_ty, &cur, value) {
+                                self.emit("VXL-T003", format!("cannot assign `{}` to field of type `{}`", val_ty.display_str(), cur.display_str()), *span);
+                            }
+                        }
+                    } else if target != "<error>" {
+                        self.emit("VXL-N001", format!("undefined variable `{}`", target), *span);
+                    }
+                }
+                Stmt::IndexAssign { target, index, value, span } => {
+                    let idx_ty = self.check_expr(index, env, ret_ty, allowed_effects);
+                    let val_ty = self.check_expr(value, env, ret_ty, allowed_effects);
+                    if let Some(info) = env.get(target).cloned() {
+                        if let Ty::Poison(r) = info.ty { self.suppress_cascade(r); }
+                        else if info.ownership != Ownership::Mut {
+                            let key = ("MUT".into(), target.clone(), info.decl_span.start);
+                            if self.dedup_bindings.insert(key) {
+                                self.emit("VXL-O001", format!("cannot assign to immutable binding `{}` (declared at L{}:{} with `let`; use `mut {}`)", target, info.decl_span.line, info.decl_span.col, target), *span);
+                            } else { self.total_cascades += 1; }
+                        } else if let Ty::List(elem) = info.ty {
+                            if !idx_ty.is_poison() && idx_ty != Ty::Int {
+                                self.emit("VXL-T012", format!("list index must be `int`, found `{}`", idx_ty.display_str()), index.span);
+                            }
+                            if !val_ty.is_poison() && !matches_with_lit(&val_ty, &elem, value) {
+                                self.emit("VXL-T003", format!("cannot assign `{}` to `List[{}]` element", val_ty.display_str(), elem.display_str()), *span);
+                            }
+                        } else {
+                            self.emit("VXL-T014", format!("index assignment requires `List[T]`, found `{}`", info.ty.display_str()), *span);
+                        }
+                    } else if target != "<error>" {
+                        self.emit("VXL-N001", format!("undefined variable `{}`", target), *span);
                     }
                 }
                 Stmt::Assign { name, value, span } => {
@@ -2539,6 +2627,42 @@ impl Checker {
                 }
                 sig.ret_ty
             }
+            ExprKind::MethodCall { receiver, method, args } => {
+                let recv_ty = self.check_expr(receiver, env, ret_ty, allowed_effects);
+                if let Ty::Poison(r) = recv_ty { self.suppress_cascade(r); return Ty::Poison(r); }
+                let tname = match recv_ty {
+                    Ty::Struct(s) | Ty::Enum(s) => s,
+                    other => {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        return Ty::Poison(self.emit("VXL-T013", format!("method `.{}` called on non-nominal type `{}`", method, other.display_str()), expr.span));
+                    }
+                };
+                let mangled = format!("{}__{}", tname, method);
+                let sig = match self.fn_sigs.get(&mangled).cloned() {
+                    Some(s) => s,
+                    None => {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        return Ty::Poison(self.emit("VXL-N002", format!("type `{}` has no method `{}`", tname, method), expr.span));
+                    }
+                };
+                for eff in &sig.effects {
+                    if !allowed_effects.contains(eff) {
+                        self.emit_effect_violation(if eff == "async" { "VXL-C001" } else { "VXL-E001" }, &mangled, eff, expr.span);
+                    }
+                }
+                let expected = if sig.params.is_empty() { &[][..] } else { &sig.params[1..] };
+                if args.len() != expected.len() {
+                    self.check_unused_args(args, env, ret_ty, allowed_effects);
+                    return Ty::Poison(self.emit("VXL-T011", format!("method `{}.{}` expects {} args, found {}", tname, method, expected.len(), args.len()), expr.span));
+                }
+                for (arg, (pn, _, pt)) in args.iter().zip(expected.iter()) {
+                    let at = self.check_expr(arg, env, ret_ty, allowed_effects);
+                    if !at.is_poison() && !matches_with_lit(&at, pt, arg) {
+                        self.emit("VXL-T012", format!("arg `{}` to `{}.{}`: expected `{}`, found `{}`", pn, tname, method, pt.display_str(), at.display_str()), arg.span);
+                    }
+                }
+                sig.ret_ty
+            }
             ExprKind::Field { target, field } => {
                 let tt = self.check_expr(target, env, ret_ty, allowed_effects);
                 if let Ty::Poison(r) = tt { self.suppress_cascade(r); return Ty::Poison(r); }
@@ -2884,10 +3008,199 @@ fn find_fn_body_brace_offset(toks: &[vexil_lexer::Token], f_span: Span) -> Optio
     None
 }
 
+
+pub fn desugar_impls_and_methods(module: &mut Module) {
+    let impls = std::mem::take(&mut module.impls);
+    for imp in impls {
+        for mut method in imp.methods {
+            method.name = format!("{}__{}", imp.target, method.name);
+            module.functions.push(method);
+        }
+    }
+    let mut struct_fields: HashMap<String, HashMap<String, TypeExpr>> = HashMap::new();
+    for st in &module.structs {
+        let mut fmap = HashMap::new();
+        for fld in &st.fields { fmap.insert(fld.name.clone(), fld.ty.clone()); }
+        struct_fields.insert(st.name.clone(), fmap);
+    }
+    let mut fn_rets: HashMap<String, TypeExpr> = HashMap::new();
+    for f in &module.functions { fn_rets.insert(f.name.clone(), f.ret_ty.clone()); }
+
+    fn infer_ty(
+        e: &Expr,
+        env: &HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &HashMap<String, TypeExpr>,
+    ) -> Option<TypeExpr> {
+        match &e.kind {
+            ExprKind::Var(n) => env.get(n).cloned(),
+            ExprKind::StructInit { ty_name, .. } => Some(TypeExpr::Named(ty_name.clone(), Vec::new())),
+            ExprKind::EnumVariant { enum_name, .. } => Some(TypeExpr::Named(enum_name.clone(), Vec::new())),
+            ExprKind::Field { target, field } => {
+                let t = infer_ty(target, env, struct_fields, fn_rets)?;
+                if let TypeExpr::Named(sn, _) = t { struct_fields.get(&sn)?.get(field).cloned() } else { None }
+            }
+            ExprKind::Index { target, .. } => {
+                let t = infer_ty(target, env, struct_fields, fn_rets)?;
+                if let TypeExpr::Named(ref n, ref args) = t {
+                    if n == "List" && !args.is_empty() { return Some(args[0].clone()); }
+                }
+                None
+            }
+            ExprKind::Call { callee, .. } => fn_rets.get(callee).cloned(),
+            ExprKind::MethodCall { receiver, method, .. } => {
+                let rt = infer_ty(receiver, env, struct_fields, fn_rets)?;
+                if let TypeExpr::Named(sn, _) = rt { fn_rets.get(&format!("{}__{}", sn, method)).cloned() } else { None }
+            }
+            ExprKind::Try(inner) => {
+                let t = infer_ty(inner, env, struct_fields, fn_rets)?;
+                if let TypeExpr::Named(ref n, ref args) = t {
+                    if (n == "Result" || n == "Option") && !args.is_empty() { return Some(args[0].clone()); }
+                }
+                None
+            }
+            ExprKind::IfExpr { then_expr, .. } => infer_ty(then_expr, env, struct_fields, fn_rets),
+            _ => None,
+        }
+    }
+
+    fn rewrite_expr(
+        e: &mut Expr,
+        env: &HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &HashMap<String, TypeExpr>,
+    ) {
+        match &mut e.kind {
+            ExprKind::MethodCall { receiver, method, args } => {
+                rewrite_expr(receiver, env, struct_fields, fn_rets);
+                for a in args.iter_mut() { rewrite_expr(a, env, struct_fields, fn_rets); }
+                let ty_name = match infer_ty(receiver, env, struct_fields, fn_rets) {
+                    Some(TypeExpr::Named(sn, _)) => sn,
+                    _ => return,
+                };
+                let callee = format!("{}__{}", ty_name, method);
+                let recv = std::mem::replace(receiver.as_mut(), Expr { kind: ExprKind::Int(0), span: e.span });
+                let mut new_args = Vec::with_capacity(args.len() + 1);
+                new_args.push(recv);
+                new_args.append(args);
+                e.kind = ExprKind::Call { callee, args: new_args };
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                rewrite_expr(lhs, env, struct_fields, fn_rets);
+                rewrite_expr(rhs, env, struct_fields, fn_rets);
+            }
+            ExprKind::Unary { expr, .. } => rewrite_expr(expr, env, struct_fields, fn_rets),
+            ExprKind::Call { args, .. } => { for a in args { rewrite_expr(a, env, struct_fields, fn_rets); } }
+            ExprKind::Field { target, .. } => rewrite_expr(target, env, struct_fields, fn_rets),
+            ExprKind::Index { target, index } => {
+                rewrite_expr(target, env, struct_fields, fn_rets);
+                rewrite_expr(index, env, struct_fields, fn_rets);
+            }
+            ExprKind::StructInit { fields, .. } => { for (_, fe) in fields { rewrite_expr(fe, env, struct_fields, fn_rets); } }
+            ExprKind::ListLit(xs) => { for x in xs { rewrite_expr(x, env, struct_fields, fn_rets); } }
+            ExprKind::Try(inner) => rewrite_expr(inner, env, struct_fields, fn_rets),
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                rewrite_expr(cond, env, struct_fields, fn_rets);
+                rewrite_expr(then_expr, env, struct_fields, fn_rets);
+                rewrite_expr(else_expr, env, struct_fields, fn_rets);
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_stmts(
+        stmts: &mut [Stmt],
+        env: &mut HashMap<String, TypeExpr>,
+        struct_fields: &HashMap<String, HashMap<String, TypeExpr>>,
+        fn_rets: &HashMap<String, TypeExpr>,
+    ) {
+        for st in stmts.iter_mut() {
+            match st {
+                Stmt::Let { name, ty, value, .. } => {
+                    rewrite_expr(value, env, struct_fields, fn_rets);
+                    let inferred = ty.clone().or_else(|| infer_ty(value, env, struct_fields, fn_rets));
+                    if let Some(t) = inferred { env.insert(name.clone(), t); }
+                }
+                Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => rewrite_expr(value, env, struct_fields, fn_rets),
+                Stmt::IndexAssign { index, value, .. } => {
+                    rewrite_expr(index, env, struct_fields, fn_rets);
+                    rewrite_expr(value, env, struct_fields, fn_rets);
+                }
+                Stmt::Return { value: Some(v), .. } | Stmt::Fail { value: v, .. } | Stmt::ExprStmt { expr: v, .. } => {
+                    rewrite_expr(v, env, struct_fields, fn_rets);
+                }
+                Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    rewrite_expr(cond, env, struct_fields, fn_rets);
+                    let mut te = env.clone(); rewrite_stmts(then_body, &mut te, struct_fields, fn_rets);
+                    let mut ee = env.clone(); rewrite_stmts(else_body, &mut ee, struct_fields, fn_rets);
+                }
+                Stmt::While { cond, body, .. } => {
+                    rewrite_expr(cond, env, struct_fields, fn_rets);
+                    let mut be = env.clone(); rewrite_stmts(body, &mut be, struct_fields, fn_rets);
+                }
+                Stmt::ForRange { var, start, end, body, .. } => {
+                    rewrite_expr(start, env, struct_fields, fn_rets);
+                    rewrite_expr(end, env, struct_fields, fn_rets);
+                    let mut be = env.clone(); be.insert(var.clone(), TypeExpr::Int);
+                    rewrite_stmts(body, &mut be, struct_fields, fn_rets);
+                }
+                Stmt::ForIn { var, iter, body, .. } => {
+                    rewrite_expr(iter, env, struct_fields, fn_rets);
+                    let mut be = env.clone();
+                    if let Some(TypeExpr::Named(ref n, ref args)) = infer_ty(iter, env, struct_fields, fn_rets) {
+                        if n == "List" && !args.is_empty() { be.insert(var.clone(), args[0].clone()); }
+                    }
+                    rewrite_stmts(body, &mut be, struct_fields, fn_rets);
+                }
+                Stmt::Guard { cond, else_stmt, .. } => {
+                    rewrite_expr(cond, env, struct_fields, fn_rets);
+                    let mut ge = env.clone();
+                    rewrite_stmts(std::slice::from_mut(else_stmt.as_mut()), &mut ge, struct_fields, fn_rets);
+                }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    rewrite_expr(scrutinee, env, struct_fields, fn_rets);
+                    let scr_ty = infer_ty(scrutinee, env, struct_fields, fn_rets);
+                    for arm in arms {
+                        let mut ae = env.clone();
+                        if let Some(TypeExpr::Named(ref n, ref targs)) = scr_ty {
+                            match &arm.pattern {
+                                MatchPattern::OptionSome(v) if n == "Option" && !targs.is_empty() => {
+                                    ae.insert(v.clone(), targs[0].clone());
+                                }
+                                MatchPattern::ResultOk(v) if n == "Result" && !targs.is_empty() => {
+                                    ae.insert(v.clone(), targs[0].clone());
+                                }
+                                MatchPattern::ResultErr(v) if n == "Result" && targs.len() >= 2 => {
+                                    ae.insert(v.clone(), targs[1].clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        rewrite_stmts(&mut arm.body, &mut ae, struct_fields, fn_rets);
+                    }
+                }
+            }
+        }
+    }
+
+    for f in &mut module.functions {
+        let mut env = HashMap::new();
+        for p in &f.params { env.insert(p.name.clone(), p.ty.clone()); }
+        for c in &mut f.pre_conds { rewrite_expr(c, &env, &struct_fields, &fn_rets); }
+        for c in &mut f.post_conds { rewrite_expr(c, &env, &struct_fields, &fn_rets); }
+        rewrite_stmts(&mut f.body, &mut env, &struct_fields, &fn_rets);
+    }
+    for t in &mut module.tests {
+        let mut env = HashMap::new();
+        rewrite_stmts(&mut t.body, &mut env, &struct_fields, &fn_rets);
+    }
+}
+
 pub fn check_with_speculative_patches(src: &str) -> (Module, CheckResult, Vec<String>) {
     let (toks, lerrs) = vexil_lexer::tokenize(src);
     let mut pre_errors: Vec<String> = lerrs.iter().map(|e| format!("lex L{}:{}: {}", e.span.line, e.span.col, e.message)).collect();
-    let (module, perrs) = vexil_parser::parse(&toks);
+    let (mut module, perrs) = vexil_parser::parse(&toks);
     for e in &perrs {
         pre_errors.push(format!("parse L{}:{}: {}", e.span.line, e.span.col, e.message));
     }
@@ -3104,6 +3417,9 @@ pub fn check_with_speculative_patches(src: &str) -> (Module, CheckResult, Vec<St
         }
     }
 
+    if res.diagnostics.is_empty() && pre_errors.is_empty() {
+        desugar_impls_and_methods(&mut module);
+    }
     (module, res, pre_errors)
 }
 
@@ -4069,4 +4385,29 @@ mod tests {
         assert_eq!(n002.patches[0].replacement, "worker");
         assert_eq!(&src[n002.patches[0].start..n002.patches[0].end], "workr");
     }
+
+    #[test]
+    fn b01_place_assign_impl_methods_and_mut_patch() {
+        let ok_src = r#"
+            type Vec2 { x: int; y: int; }
+            impl Vec2 {
+                fn dot(self, other: Vec2) -> int {
+                    return self.x * other.x + self.y * other.y;
+                }
+            }
+            fn main() -> int {
+                mut v = new Vec2 { x: 2, y: 3 };
+                v.x = 4;
+                mut xs = [10, 20, 30];
+                xs[1] = v.dot(new Vec2 { x: 1, y: 2 });
+                return xs[1];
+            }
+        "#;
+        let (m, res, pre) = check_with_speculative_patches(ok_src);
+        assert!(pre.is_empty(), "pre errs: {:?}", pre);
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+        assert!(m.impls.is_empty());
+        assert!(m.functions.iter().any(|f| f.name == "Vec2__dot"));
+    }
+
 }
