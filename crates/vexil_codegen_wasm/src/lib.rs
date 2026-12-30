@@ -7709,40 +7709,35 @@ fn is_valid_blocktype(b: u8) -> bool {
     b == 0x40 || is_valid_valtype(b)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CtrlFrame {
-    Func,
-    Block,
-    Loop,
-    If { saw_else: bool },
-}
-
-/// Strictly validates WebAssembly binary framing, LEB128 varints, section ordering & lengths,
-/// index bounds, unique exports, data segment bounds, `memarg.align` limits, and balanced
-/// structured control flow across every function body.
 pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 8 {
         return Err("WASM binary shorter than 8-byte header".into());
     }
     if &bytes[0..4] != b"\0asm" {
-        return Err("invalid WASM magic header".into());
+        return Err("invalid WASM magic bytes".into());
     }
     if &bytes[4..8] != &[0x01, 0x00, 0x00, 0x00] {
         return Err("unsupported WASM binary version".into());
     }
 
+    #[derive(Clone)]
+    struct TypeSig {
+        params: Vec<u8>,
+        results: Vec<u8>,
+    }
+
     let mut r = ByteReader::new(&bytes[8..]);
     let mut prev_sec_id: u8 = 0;
 
-    let mut num_types: u32 = 0;
-    let mut type_param_counts: Vec<u32> = Vec::new();
+    let mut type_sigs: Vec<TypeSig> = Vec::new();
+    let mut func_sigs: Vec<usize> = Vec::new();
     let mut num_imported_funcs: u32 = 0;
     let mut num_defined_funcs: u32 = 0;
-    let mut def_func_params: Vec<u32> = Vec::new();
+    let mut def_func_sigs: Vec<usize> = Vec::new();
     let mut has_memory = false;
     let mut mem_min_pages: u32 = 0;
     let mut num_globals: u32 = 0;
-    let mut globals_mut: Vec<bool> = Vec::new();
+    let mut globals_info: Vec<(u8, bool)> = Vec::new();
     let mut code_bodies: u32 = 0;
 
     while r.remaining() > 0 {
@@ -7766,11 +7761,9 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
         let mut sr = ByteReader::new(payload);
         match sec_id {
             0 => {
-                // Custom section: skip
                 sr.pos = payload.len();
             }
             1 => {
-                // Type section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
                     let form = sr.read_byte()?;
@@ -7778,25 +7771,27 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                         return Err(format!("invalid functype form 0x{:02x}", form));
                     }
                     let pn = sr.read_u32_leb()?;
+                    let mut params = Vec::with_capacity(pn as usize);
                     for _ in 0..pn {
                         let vt = sr.read_byte()?;
                         if !is_valid_valtype(vt) {
                             return Err(format!("invalid param valtype 0x{:02x}", vt));
                         }
+                        params.push(vt);
                     }
                     let rn = sr.read_u32_leb()?;
+                    let mut results = Vec::with_capacity(rn as usize);
                     for _ in 0..rn {
                         let vt = sr.read_byte()?;
                         if !is_valid_valtype(vt) {
                             return Err(format!("invalid result valtype 0x{:02x}", vt));
                         }
+                        results.push(vt);
                     }
-                    type_param_counts.push(pn);
+                    type_sigs.push(TypeSig { params, results });
                 }
-                num_types = count;
             }
             2 => {
-                // Import section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
                     let _mod_name = sr.read_name()?;
@@ -7804,13 +7799,15 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                     let kind = sr.read_byte()?;
                     match kind {
                         0x00 => {
-                            let tidx = sr.read_u32_leb()?;
-                            if tidx >= num_types {
+                            let tidx = sr.read_u32_leb()? as usize;
+                            if tidx >= type_sigs.len() {
                                 return Err(format!(
                                     "import type index {} out of bounds (types={})",
-                                    tidx, num_types
+                                    tidx,
+                                    type_sigs.len()
                                 ));
                             }
+                            func_sigs.push(tidx);
                             num_imported_funcs += 1;
                         }
                         _ => {
@@ -7820,22 +7817,22 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                 }
             }
             3 => {
-                // Function section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
-                    let tidx = sr.read_u32_leb()?;
-                    if tidx >= num_types {
+                    let tidx = sr.read_u32_leb()? as usize;
+                    if tidx >= type_sigs.len() {
                         return Err(format!(
                             "function type index {} out of bounds (types={})",
-                            tidx, num_types
+                            tidx,
+                            type_sigs.len()
                         ));
                     }
-                    def_func_params.push(type_param_counts[tidx as usize]);
+                    func_sigs.push(tidx);
+                    def_func_sigs.push(tidx);
                 }
                 num_defined_funcs = count;
             }
             5 => {
-                // Memory section
                 let count = sr.read_u32_leb()?;
                 if count != 1 {
                     return Err(format!("expected 1 linear memory, found {}", count));
@@ -7860,7 +7857,6 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                 mem_min_pages = min_p;
             }
             6 => {
-                // Global section
                 let count = sr.read_u32_leb()?;
                 for _ in 0..count {
                     let vt = sr.read_byte()?;
@@ -7871,7 +7867,7 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                     if mutability > 1 {
                         return Err(format!("invalid global mutability 0x{:02x}", mutability));
                     }
-                    globals_mut.push(mutability == 1);
+                    globals_info.push((vt, mutability == 1));
                     let op = sr.read_byte()?;
                     match op {
                         0x41 => {
@@ -7902,7 +7898,6 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                 num_globals = count;
             }
             7 => {
-                // Export section
                 let total_funcs = num_imported_funcs + num_defined_funcs;
                 let count = sr.read_u32_leb()?;
                 let mut seen: HashSet<&str> = HashSet::new();
@@ -7937,8 +7932,6 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                 }
             }
             10 => {
-                // Code section
-                let total_funcs = num_imported_funcs + num_defined_funcs;
                 let count = sr.read_u32_leb()?;
                 code_bodies = count;
                 if count != num_defined_funcs {
@@ -7947,22 +7940,26 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                         count, num_defined_funcs
                     ));
                 }
+                let sig_pairs: Vec<(&[u8], &[u8])> = type_sigs
+                    .iter()
+                    .map(|s| (s.params.as_slice(), s.results.as_slice()))
+                    .collect();
                 for body_idx in 0..count {
                     let body_len = sr.read_u32_leb()? as usize;
                     let body_bytes = sr.read_bytes(body_len)?;
-                    let param_count = def_func_params.get(body_idx as usize).copied().unwrap_or(0);
+                    let sig_idx = def_func_sigs[body_idx as usize];
                     validate_code_body(
                         body_idx,
                         body_bytes,
-                        total_funcs,
-                        param_count,
-                        &globals_mut,
+                        &sig_pairs,
+                        &func_sigs,
+                        sig_idx,
+                        &globals_info,
                         has_memory,
                     )?;
                 }
             }
             11 => {
-                // Data section
                 if !has_memory {
                     return Err("data section present without linear memory".into());
                 }
@@ -8021,85 +8018,264 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Polymorphic WebAssembly 1.0 operand-stack & control-frame validator.
 fn validate_code_body(
     body_idx: u32,
     body_bytes: &[u8],
-    total_funcs: u32,
-    param_count: u32,
-    globals_mut: &[bool],
+    type_sigs: &[(&[u8], &[u8])],
+    func_sigs: &[usize],
+    self_sig_idx: usize,
+    globals_info: &[(u8, bool)],
     has_memory: bool,
 ) -> Result<(), String> {
+    const VT_ANY: u8 = 0x00;
+    const VT_I32: u8 = 0x7f;
+    const VT_I64: u8 = 0x7e;
+    const VT_F32: u8 = 0x7d;
+    const VT_F64: u8 = 0x7c;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FrameKind {
+        Func,
+        Block,
+        Loop,
+        If { saw_else: bool },
+    }
+
+    struct VFrame {
+        kind: FrameKind,
+        label_types: Vec<u8>,
+        end_types: Vec<u8>,
+        height: usize,
+        unreach: bool,
+    }
+
+    fn bt_to_vec(bt: u8) -> Vec<u8> {
+        if bt == 0x40 {
+            Vec::new()
+        } else {
+            vec![bt]
+        }
+    }
+
+    fn pop_any(
+        body_idx: u32,
+        vstack: &mut Vec<u8>,
+        frames: &[VFrame],
+    ) -> Result<u8, String> {
+        let top = frames.last().ok_or_else(|| format!("body {}: empty control stack", body_idx))?;
+        if vstack.len() == top.height {
+            if top.unreach {
+                return Ok(VT_ANY);
+            }
+            return Err(format!("body {}: operand stack underflow", body_idx));
+        }
+        Ok(vstack.pop().unwrap())
+    }
+
+    fn pop_expect(
+        body_idx: u32,
+        vstack: &mut Vec<u8>,
+        frames: &[VFrame],
+        expected: u8,
+    ) -> Result<u8, String> {
+        let got = pop_any(body_idx, vstack, frames)?;
+        if got != VT_ANY && expected != VT_ANY && got != expected {
+            return Err(format!(
+                "body {}: operand type mismatch (expected 0x{:02x}, got 0x{:02x})",
+                body_idx, expected, got
+            ));
+        }
+        Ok(if got == VT_ANY { expected } else { got })
+    }
+
+    fn pop_types(
+        body_idx: u32,
+        vstack: &mut Vec<u8>,
+        frames: &[VFrame],
+        tys: &[u8],
+    ) -> Result<(), String> {
+        for &t in tys.iter().rev() {
+            let _ = pop_expect(body_idx, vstack, frames, t)?;
+        }
+        Ok(())
+    }
+
+    fn mark_unreachable(vstack: &mut Vec<u8>, frames: &mut [VFrame]) {
+        if let Some(top) = frames.last_mut() {
+            vstack.truncate(top.height);
+            top.unreach = true;
+        }
+    }
+
     let mut br = ByteReader::new(body_bytes);
+    let (self_params, self_results) = type_sigs[self_sig_idx];
+    let mut local_types: Vec<u8> = self_params.to_vec();
     let local_groups = br.read_u32_leb()?;
-    let mut total_locals: u32 = param_count;
     for _ in 0..local_groups {
         let cnt = br.read_u32_leb()?;
         let vt = br.read_byte()?;
         if !is_valid_valtype(vt) {
-            return Err(format!(
-                "body {}: invalid local valtype 0x{:02x}",
-                body_idx, vt
-            ));
+            return Err(format!("body {}: invalid local valtype 0x{:02x}", body_idx, vt));
         }
-        total_locals = total_locals.checked_add(cnt).ok_or_else(|| format!("body {}: local count overflow", body_idx))?;
+        let new_len = (local_types.len() as u64)
+            .checked_add(cnt as u64)
+            .ok_or_else(|| format!("body {}: local count overflow", body_idx))?;
+        if new_len > 65536 {
+            return Err(format!("body {}: excessive local count {}", body_idx, new_len));
+        }
+        for _ in 0..cnt {
+            local_types.push(vt);
+        }
     }
 
-    let mut stack: Vec<CtrlFrame> = vec![CtrlFrame::Func];
+    let mut vstack: Vec<u8> = Vec::new();
+    let mut frames: Vec<VFrame> = vec![VFrame {
+        kind: FrameKind::Func,
+        label_types: self_results.to_vec(),
+        end_types: self_results.to_vec(),
+        height: 0,
+        unreach: false,
+    }];
+
+    let total_funcs = func_sigs.len() as u32;
     while br.remaining() > 0 {
         let op = br.read_byte()?;
         match op {
-            0x00 | 0x01 | 0x0f | 0x1a | 0x1b => {}
+            0x00 => {
+                mark_unreachable(&mut vstack, &mut frames);
+            }
+            0x01 => {}
             0x02 => {
                 let bt = br.read_byte()?;
                 if !is_valid_blocktype(bt) {
                     return Err(format!("body {}: invalid blocktype 0x{:02x}", body_idx, bt));
                 }
-                stack.push(CtrlFrame::Block);
+                let res = bt_to_vec(bt);
+                frames.push(VFrame {
+                    kind: FrameKind::Block,
+                    label_types: res.clone(),
+                    end_types: res,
+                    height: vstack.len(),
+                    unreach: false,
+                });
             }
             0x03 => {
                 let bt = br.read_byte()?;
                 if !is_valid_blocktype(bt) {
                     return Err(format!("body {}: invalid loop blocktype 0x{:02x}", body_idx, bt));
                 }
-                stack.push(CtrlFrame::Loop);
+                frames.push(VFrame {
+                    kind: FrameKind::Loop,
+                    label_types: Vec::new(),
+                    end_types: bt_to_vec(bt),
+                    height: vstack.len(),
+                    unreach: false,
+                });
             }
             0x04 => {
                 let bt = br.read_byte()?;
                 if !is_valid_blocktype(bt) {
                     return Err(format!("body {}: invalid if blocktype 0x{:02x}", body_idx, bt));
                 }
-                stack.push(CtrlFrame::If { saw_else: false });
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                let res = bt_to_vec(bt);
+                frames.push(VFrame {
+                    kind: FrameKind::If { saw_else: false },
+                    label_types: res.clone(),
+                    end_types: res,
+                    height: vstack.len(),
+                    unreach: false,
+                });
             }
-            0x05 => match stack.last_mut() {
-                Some(CtrlFrame::If { saw_else }) if !*saw_else => {
-                    *saw_else = true;
-                }
-                _ => {
-                    return Err(format!("body {}: misplaced `else` instruction", body_idx));
-                }
-            },
-            0x0b => {
-                if stack.pop().is_none() {
-                    return Err(format!("body {}: unexpected `end` instruction", body_idx));
-                }
-                if stack.is_empty() && br.remaining() > 0 {
+            0x05 => {
+                let (end_tys, height) = match frames.last() {
+                    Some(f) if matches!(f.kind, FrameKind::If { saw_else: false }) => {
+                        (f.end_types.clone(), f.height)
+                    }
+                    _ => {
+                        return Err(format!("body {}: misplaced `else` instruction", body_idx));
+                    }
+                };
+                pop_types(body_idx, &mut vstack, &frames, &end_tys)?;
+                if vstack.len() != height {
                     return Err(format!(
-                        "body {}: {} trailing bytes after function `end`",
+                        "body {}: surplus operands before `else` (got {}, expected {})",
                         body_idx,
-                        br.remaining()
+                        vstack.len(),
+                        height
                     ));
                 }
+                let top = frames.last_mut().unwrap();
+                top.kind = FrameKind::If { saw_else: true };
+                top.unreach = false;
             }
-            0x0c | 0x0d => {
+            0x0b => {
+                let (kind, end_tys, height) = match frames.last() {
+                    Some(f) => (f.kind, f.end_types.clone(), f.height),
+                    None => return Err(format!("body {}: unexpected `end` instruction", body_idx)),
+                };
+                if matches!(kind, FrameKind::If { saw_else: false }) && !end_tys.is_empty() {
+                    return Err(format!(
+                        "body {}: typed `if` block missing `else` branch",
+                        body_idx
+                    ));
+                }
+                pop_types(body_idx, &mut vstack, &frames, &end_tys)?;
+                if vstack.len() != height {
+                    return Err(format!(
+                        "body {}: operand stack height mismatch at `end` (got {}, expected {})",
+                        body_idx,
+                        vstack.len(),
+                        height
+                    ));
+                }
+                frames.pop();
+                if frames.is_empty() {
+                    if br.remaining() > 0 {
+                        return Err(format!(
+                            "body {}: {} trailing bytes after function `end`",
+                            body_idx,
+                            br.remaining()
+                        ));
+                    }
+                } else {
+                    vstack.extend_from_slice(&end_tys);
+                }
+            }
+            0x0c => {
                 let depth = br.read_u32_leb()? as usize;
-                if depth >= stack.len() {
+                if depth >= frames.len() {
                     return Err(format!(
                         "body {}: branch depth {} exceeds control stack {}",
                         body_idx,
                         depth,
-                        stack.len()
+                        frames.len()
                     ));
                 }
+                let target_tys = frames[frames.len() - 1 - depth].label_types.clone();
+                pop_types(body_idx, &mut vstack, &frames, &target_tys)?;
+                mark_unreachable(&mut vstack, &mut frames);
+            }
+            0x0d => {
+                let depth = br.read_u32_leb()? as usize;
+                if depth >= frames.len() {
+                    return Err(format!(
+                        "body {}: branch depth {} exceeds control stack {}",
+                        body_idx,
+                        depth,
+                        frames.len()
+                    ));
+                }
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                let target_tys = frames[frames.len() - 1 - depth].label_types.clone();
+                pop_types(body_idx, &mut vstack, &frames, &target_tys)?;
+                vstack.extend_from_slice(&target_tys);
+            }
+            0x0f => {
+                let ret_tys = frames[0].end_types.clone();
+                pop_types(body_idx, &mut vstack, &frames, &ret_tys)?;
+                mark_unreachable(&mut vstack, &mut frames);
             }
             0x10 => {
                 let fidx = br.read_u32_leb()?;
@@ -8109,22 +8285,83 @@ fn validate_code_body(
                         body_idx, fidx, total_funcs
                     ));
                 }
+                let (params, results) = type_sigs[func_sigs[fidx as usize]];
+                pop_types(body_idx, &mut vstack, &frames, params)?;
+                vstack.extend_from_slice(results);
             }
-            0x20 | 0x21 | 0x22 => {
-                let lidx = br.read_u32_leb()?;
-                if lidx >= total_locals {
-                    return Err(format!("body {}: local index {} out of bounds (locals={})", body_idx, lidx, total_locals));
-                }
+            0x1a => {
+                let _ = pop_any(body_idx, &mut vstack, &frames)?;
             }
-            0x23 | 0x24 => {
-                let gidx = br.read_u32_leb()?;
-                let num_globals = globals_mut.len() as u32;
-                if gidx >= num_globals {
-                    return Err(format!("body {}: global index {} out of bounds (globals={})", body_idx, gidx, num_globals));
+            0x1b => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                let t2 = pop_any(body_idx, &mut vstack, &frames)?;
+                let t1 = pop_expect(body_idx, &mut vstack, &frames, t2)?;
+                vstack.push(if t1 == VT_ANY { t2 } else { t1 });
+            }
+            0x20 => {
+                let lidx = br.read_u32_leb()? as usize;
+                if lidx >= local_types.len() {
+                    return Err(format!(
+                        "body {}: local index {} out of bounds (locals={})",
+                        body_idx,
+                        lidx,
+                        local_types.len()
+                    ));
                 }
-                if op == 0x24 && !globals_mut[gidx as usize] {
+                vstack.push(local_types[lidx]);
+            }
+            0x21 => {
+                let lidx = br.read_u32_leb()? as usize;
+                if lidx >= local_types.len() {
+                    return Err(format!(
+                        "body {}: local index {} out of bounds (locals={})",
+                        body_idx,
+                        lidx,
+                        local_types.len()
+                    ));
+                }
+                let _ = pop_expect(body_idx, &mut vstack, &frames, local_types[lidx])?;
+            }
+            0x22 => {
+                let lidx = br.read_u32_leb()? as usize;
+                if lidx >= local_types.len() {
+                    return Err(format!(
+                        "body {}: local index {} out of bounds (locals={})",
+                        body_idx,
+                        lidx,
+                        local_types.len()
+                    ));
+                }
+                let t = local_types[lidx];
+                let _ = pop_expect(body_idx, &mut vstack, &frames, t)?;
+                vstack.push(t);
+            }
+            0x23 => {
+                let gidx = br.read_u32_leb()? as usize;
+                if gidx >= globals_info.len() {
+                    return Err(format!(
+                        "body {}: global index {} out of bounds (globals={})",
+                        body_idx,
+                        gidx,
+                        globals_info.len()
+                    ));
+                }
+                vstack.push(globals_info[gidx].0);
+            }
+            0x24 => {
+                let gidx = br.read_u32_leb()? as usize;
+                if gidx >= globals_info.len() {
+                    return Err(format!(
+                        "body {}: global index {} out of bounds (globals={})",
+                        body_idx,
+                        gidx,
+                        globals_info.len()
+                    ));
+                }
+                if !globals_info[gidx].1 {
                     return Err(format!("body {}: global.set on immutable global {}", body_idx, gidx));
                 }
+                let _ = pop_expect(body_idx, &mut vstack, &frames, globals_info[gidx].0)?;
             }
             0x28..=0x3e => {
                 if !has_memory {
@@ -8133,10 +8370,10 @@ fn validate_code_body(
                 let align = br.read_u32_leb()?;
                 let _offset = br.read_u32_leb()?;
                 let max_align = match op {
-                    0x2c | 0x2d | 0x30 | 0x31 | 0x3a | 0x3c => 0, // 8-bit
-                    0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d => 1, // 16-bit
-                    0x28 | 0x2a | 0x34 | 0x35 | 0x36 | 0x38 | 0x3e => 2, // 32-bit
-                    0x29 | 0x2b | 0x37 | 0x39 => 3, // 64-bit
+                    0x2c | 0x2d | 0x30 | 0x31 | 0x3a | 0x3c => 0,
+                    0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d => 1,
+                    0x28 | 0x2a | 0x34 | 0x35 | 0x36 | 0x38 | 0x3e => 2,
+                    0x29 | 0x2b | 0x37 | 0x39 => 3,
                     _ => 3,
                 };
                 if align > max_align {
@@ -8145,36 +8382,224 @@ fn validate_code_body(
                         body_idx, op, align, max_align
                     ));
                 }
+                match op {
+                    0x28 | 0x2c | 0x2d | 0x2e | 0x2f => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                        vstack.push(VT_I32);
+                    }
+                    0x29 | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                        vstack.push(VT_I64);
+                    }
+                    0x2a => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                        vstack.push(VT_F32);
+                    }
+                    0x2b => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                        vstack.push(VT_F64);
+                    }
+                    0x36 | 0x3a | 0x3b => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                    }
+                    0x37 | 0x3c | 0x3d | 0x3e => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                    }
+                    0x38 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                    }
+                    0x39 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                    }
+                    _ => unreachable!(),
+                }
             }
-            0x3f | 0x40 => {
+            0x3f => {
                 if !has_memory {
-                    return Err(format!("body {}: memory.size/grow without memory", body_idx));
+                    return Err(format!("body {}: memory.size without memory", body_idx));
                 }
                 let mem_idx = br.read_byte()?;
                 if mem_idx != 0 {
                     return Err(format!("body {}: non-zero memory index {}", body_idx, mem_idx));
                 }
+                vstack.push(VT_I32);
+            }
+            0x40 => {
+                if !has_memory {
+                    return Err(format!("body {}: memory.grow without memory", body_idx));
+                }
+                let mem_idx = br.read_byte()?;
+                if mem_idx != 0 {
+                    return Err(format!("body {}: non-zero memory index {}", body_idx, mem_idx));
+                }
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I32);
             }
             0x41 => {
                 let _ = br.read_i32_sleb()?;
+                vstack.push(VT_I32);
             }
             0x42 => {
                 let _ = br.read_i64_sleb()?;
+                vstack.push(VT_I64);
             }
             0x43 => {
                 let _ = br.read_bytes(4)?;
+                vstack.push(VT_F32);
             }
             0x44 => {
                 let _ = br.read_bytes(8)?;
+                vstack.push(VT_F64);
             }
-            0x45..=0xc4 => {}
+            0x45 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I32);
+            }
+            0x46..=0x4f => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I32);
+            }
+            0x50 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_I32);
+            }
+            0x51..=0x5a => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_I32);
+            }
+            0x5b..=0x60 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                vstack.push(VT_I32);
+            }
+            0x61..=0x66 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                vstack.push(VT_I32);
+            }
+            0x67..=0x69 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I32);
+            }
+            0x6a..=0x78 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I32);
+            }
+            0x79..=0x7b => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_I64);
+            }
+            0x7c..=0x8a => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_I64);
+            }
+            0x8b..=0x91 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                vstack.push(VT_F32);
+            }
+            0x92..=0x98 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                vstack.push(VT_F32);
+            }
+            0x99..=0x9f => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                vstack.push(VT_F64);
+            }
+            0xa0..=0xa6 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                vstack.push(VT_F64);
+            }
+            0xa7 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_I32);
+            }
+            0xa8 | 0xa9 | 0xbc => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                vstack.push(VT_I32);
+            }
+            0xaa | 0xab => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                vstack.push(VT_I32);
+            }
+            0xac | 0xad => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I64);
+            }
+            0xae | 0xaf => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                vstack.push(VT_I64);
+            }
+            0xb0 | 0xb1 | 0xbd => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                vstack.push(VT_I64);
+            }
+            0xb2 | 0xb3 | 0xbe => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_F32);
+            }
+            0xb4 | 0xb5 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_F32);
+            }
+            0xb6 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                vstack.push(VT_F32);
+            }
+            0xb7 | 0xb8 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_F64);
+            }
+            0xb9 | 0xba | 0xbf => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_F64);
+            }
+            0xbb => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                vstack.push(VT_F64);
+            }
+            0xc0 | 0xc1 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I32)?;
+                vstack.push(VT_I32);
+            }
+            0xc2 | 0xc3 | 0xc4 => {
+                let _ = pop_expect(body_idx, &mut vstack, &frames, VT_I64)?;
+                vstack.push(VT_I64);
+            }
             0xfc => {
                 let sub = br.read_u32_leb()?;
-                if sub > 0x07 {
-                    return Err(format!(
-                        "body {}: unsupported 0xfc sub-opcode 0x{:x}",
-                        body_idx, sub
-                    ));
+                match sub {
+                    0x00 | 0x01 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                        vstack.push(VT_I32);
+                    }
+                    0x02 | 0x03 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                        vstack.push(VT_I32);
+                    }
+                    0x04 | 0x05 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F32)?;
+                        vstack.push(VT_I64);
+                    }
+                    0x06 | 0x07 => {
+                        let _ = pop_expect(body_idx, &mut vstack, &frames, VT_F64)?;
+                        vstack.push(VT_I64);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "body {}: unsupported 0xfc sub-opcode 0x{:x}",
+                            body_idx, sub
+                        ));
+                    }
                 }
             }
             other => {
@@ -8186,11 +8611,11 @@ fn validate_code_body(
         }
     }
 
-    if !stack.is_empty() {
+    if !frames.is_empty() {
         return Err(format!(
             "body {}: unbalanced control blocks ({} unclosed frames)",
             body_idx,
-            stack.len()
+            frames.len()
         ));
     }
     Ok(())
@@ -9619,4 +10044,41 @@ const assert = require('assert');
         assert!(validate_wasm_binary(&bad_glob).unwrap_err().contains("immutable global"));
     }
 
+
+    #[test]
+    fn w6_validator_rejects_malformed_operand_stacks() {
+        fn wrap_body(results: &[u8], ops: &[u8]) -> Vec<u8> {
+            let mut out = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+            let mut sec1 = vec![1, 0x60, 0, results.len() as u8];
+            sec1.extend_from_slice(results);
+            out.push(1);
+            out.push(sec1.len() as u8);
+            out.extend_from_slice(&sec1);
+            out.extend_from_slice(&[3, 2, 1, 0]);
+            let mut body = vec![0];
+            body.extend_from_slice(ops);
+            body.push(0x0b);
+            let mut sec10 = vec![1, body.len() as u8];
+            sec10.extend_from_slice(&body);
+            out.push(10);
+            out.push(sec10.len() as u8);
+            out.extend_from_slice(&sec10);
+            out
+        }
+
+        let bad_underflow = wrap_body(&[0x7e], &[0x42, 0x01, 0x7c]);
+        let e1 = validate_wasm_binary(&bad_underflow).expect_err("must reject stack underflow");
+        assert!(e1.contains("underflow"), "got: {}", e1);
+
+        let bad_type = wrap_body(&[0x7e], &[0x41, 0x05]);
+        let e2 = validate_wasm_binary(&bad_type).expect_err("must reject type mismatch");
+        assert!(e2.contains("mismatch"), "got: {}", e2);
+
+        let bad_if = wrap_body(&[0x7e], &[0x41, 0x01, 0x04, 0x7e, 0x42, 0x01, 0x0b]);
+        let e3 = validate_wasm_binary(&bad_if).expect_err("must reject typed if without else");
+        assert!(e3.contains("else"), "got: {}", e3);
+
+        let ok_unreach = wrap_body(&[0x7e], &[0x42, 0x07, 0x0f, 0x7c]);
+        validate_wasm_binary(&ok_unreach).expect("polymorphic stack after return must validate");
+    }
 }
