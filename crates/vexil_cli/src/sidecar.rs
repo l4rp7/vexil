@@ -97,16 +97,29 @@ fn run_spec(spec: &SidecarSpec, input: &str) -> Result<String, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {} failed: {}", spec.program, e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input.as_bytes())
-            .map_err(|e| format!("stdin write failed: {}", e))?;
-    }
+    let writer_handle = if let Some(mut stdin) = child.stdin.take() {
+        let bytes = input.as_bytes().to_vec();
+        Some(std::thread::spawn(move || stdin.write_all(&bytes)))
+    } else {
+        None
+    };
     let out = child
         .wait_with_output()
         .map_err(|e| format!("wait_with_output failed: {}", e))?;
+    if let Some(h) = writer_handle {
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("stdin write failed: {}", e)),
+            Err(_) => return Err("stdin writer thread panicked".to_string()),
+        }
+    }
     if !out.status.success() {
-        return Err(format!("sidecar {} exited with {}", spec.id, out.status));
+        let err_snip = String::from_utf8_lossy(&out.stderr);
+        let err_trim: String = err_snip.trim().chars().take(512).collect();
+        if err_trim.is_empty() {
+            return Err(format!("sidecar {} exited with {}", spec.id, out.status));
+        }
+        return Err(format!("sidecar {} exited with {}: {}", spec.id, out.status, err_trim));
     }
     String::from_utf8(out.stdout).map_err(|e| format!("stdout utf8 error: {}", e))
 }

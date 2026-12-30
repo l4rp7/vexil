@@ -298,6 +298,37 @@ fn parse_finite_f64(s: &str, label: &str) -> Result<f64, String> {
     Ok(v)
 }
 
+fn strip_single_brackets(s: &str) -> Result<&str, String> {
+    let t = s.trim();
+    match (t.strip_prefix('['), t.strip_suffix(']')) {
+        (Some(_), Some(_)) => {
+            let inner = &t[1..t.len() - 1];
+            if inner.contains('[') || inner.contains(']') {
+                return Err(format!("nested brackets not allowed in `{}`", s));
+            }
+            Ok(inner)
+        }
+        _ => Err(format!("expected `[...]` list, got `{}`", s)),
+    }
+}
+
+fn strip_matching_quotes(s: &str) -> Result<&str, String> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        match rest.strip_suffix('"') {
+            Some(inner) => return Ok(inner),
+            None => return Err(format!("unclosed double quote in `{}`", s)),
+        }
+    }
+    if let Some(rest) = t.strip_prefix('\'') {
+        match rest.strip_suffix('\'') {
+            Some(inner) => return Ok(inner),
+            None => return Err(format!("unclosed single quote in `{}`", s)),
+        }
+    }
+    Ok(t)
+}
+
 fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
     if let Some(id) = arg.strip_prefix("ref:") {
         match store.get(id).map(|e| &e.val) {
@@ -306,7 +337,7 @@ fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
             _ => return Err(format!("missing numeric ref `{}`", id)),
         }
     }
-    let body = arg.trim().trim_start_matches('[').trim_end_matches(']');
+    let body = strip_single_brackets(arg)?;
     if body.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -316,7 +347,7 @@ fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
 }
 
 fn parse_i128_vec(arg: &str) -> Result<Vec<i128>, String> {
-    let body = arg.trim().trim_start_matches('[').trim_end_matches(']');
+    let body = strip_single_brackets(arg)?;
     if body.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -330,17 +361,18 @@ fn parse_i128_vec(arg: &str) -> Result<Vec<i128>, String> {
 }
 
 fn resolved_cache_key(tool: &str, args: &[String], store: &SessionStore) -> String {
-    let mut parts = format!("{}:", tool);
+    let mut parts = format!("T({}:{})#", tool.len(), tool);
     for a in args {
         if let Some(id) = a.strip_prefix("ref:") {
             match store.peek(id) {
                 Some(e) => {
-                    parts.push_str(&format!("REF({}:{})|", e.unit, e.val.fingerprint()));
+                    let fp = e.val.fingerprint();
+                    parts.push_str(&format!("R({}:{},{}:{})#", e.unit.len(), e.unit, fp.len(), fp));
                 }
-                None => parts.push_str(&format!("MISSING({})|", id)),
+                None => parts.push_str(&format!("M({}:{})#", id.len(), id)),
             }
         } else {
-            parts.push_str(&format!("LIT({}:{})|", a.len(), a));
+            parts.push_str(&format!("L({}:{})#", a.len(), a));
         }
     }
     sha256_hex(parts.as_bytes())
@@ -494,12 +526,12 @@ fn eval_node(
             Ok((RefValue::Scalar(d), "nm"))
         }
         "chem.mass.molar" => {
-            let formula = args[0].trim().trim_matches('"').trim_matches('\'');
+            let formula = strip_matching_quotes(&args[0])?;
             let mass = vexil_verify::sci_tools_ext::exec_chem_molar_mass(formula)?;
             Ok((RefValue::Scalar(mass), "g/mol"))
         }
         "bio.seq.gc" => {
-            let seq = args[0].trim().trim_matches('"').trim_matches('\'');
+            let seq = strip_matching_quotes(&args[0])?;
             let (gc, len) = vexil_verify::sci_tools_ext::exec_bio_gc_content(seq)?;
             Ok((RefValue::Text(format!("{{\"gc\":{:.6},\"len\":{}}}", gc, len)), "ratio"))
         }
@@ -553,10 +585,12 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
             .collect();
         return format!("{{\"ok\":true,\"plan\":[{}]}}", plan.join(","));
     }
-    let (mut refs, mut sum) = (Vec::new(), Vec::new());
+    let (mut refs, mut sum, mut receipt_parts) = (Vec::new(), Vec::new(), Vec::new());
     for (lhs, tool, args) in &nodes {
         let key = resolved_cache_key(tool, args, store);
         if let Some(cached) = store.node_cache.get(&key).cloned() {
+            let fp = cached.val.fingerprint();
+            receipt_parts.push(format!("{}:{}:{}:{}:{}:{}", lhs.len(), lhs, tool.len(), tool, fp.len(), fp));
             store.put(
                 lhs,
                 cached.val,
@@ -578,6 +612,8 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
             unit,
             &format!("{{\"tool\":\"{}\"}}", esc(tool)),
         );
+        let fp = val.fingerprint();
+        receipt_parts.push(format!("{}:{}:{}:{}:{}:{}", lhs.len(), lhs, tool.len(), tool, fp.len(), fp));
         store.node_cache.insert(
             key,
             CachedNode {
@@ -589,7 +625,7 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
         refs.push(format!("\"{}\"", esc(lhs)));
         sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&s)));
     }
-    let sha = sha256_hex(sum.join(",").as_bytes());
+    let sha = sha256_hex(receipt_parts.join("|").as_bytes());
     format!(
         "{{\"ok\":true,\"refs\":[{}],\"summary\":{{{}}},\"receipt_sha256\":\"{}\"}}",
         refs.join(","),
@@ -640,6 +676,17 @@ mod tests {
             false
         )
         .contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn test_p3_strict_brackets_quotes_and_full_fingerprint_receipt() {
+        let mut st = SessionStore::default();
+        assert!(handle_vexil_exec(&mut st, "r = stat.desc.summary([1,2)", false).contains("\"ok\":false"));
+        assert!(handle_vexil_exec(&mut st, "r = chem.mass.molar(\"H2O')", false).contains("\"ok\":false"));
+        let r1 = handle_vexil_exec(&mut st, "r = sig.fft.power([1,0,0,0,0,0])", false);
+        let r2 = handle_vexil_exec(&mut st, "r = sig.fft.power([1,0,0,0,0,0.00001])", false);
+        assert!(r1.contains("\"ok\":true") && r2.contains("\"ok\":true"));
+        assert_ne!(r1, r2, "full-fingerprint receipt_sha256 must distinguish vectors past index 3 / 1e-4");
     }
 
     #[test]
