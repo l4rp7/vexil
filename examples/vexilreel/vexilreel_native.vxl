@@ -11,13 +11,13 @@ fn clamp_byte(v: int) -> int {
     return v;
 }
 
-fn push_u16_le(mut out: List<int>, v: int) -> List<int> {
+fn push_u16_le(mut out: List[int], v: int) -> List[int] {
     out = list_push(out, v % 256);
     out = list_push(out, (v / 256) % 256);
     return out;
 }
 
-fn push_u32_le(mut out: List<int>, v: int) -> List<int> {
+fn push_u32_le(mut out: List[int], v: int) -> List[int] {
     out = list_push(out, v % 256);
     out = list_push(out, (v / 256) % 256);
     out = list_push(out, (v / 65536) % 256);
@@ -88,7 +88,7 @@ fn synth_wav(path: str) -> int @[fs] {
     let riff_size: int = 36 + data_bytes;
 
     // RIFF header + fmt chunk + data chunk
-    let mut wav: List<int> = [82, 73, 70, 70];
+    let mut wav: List[int] = [82, 73, 70, 70];
     wav = push_u32_le(wav, riff_size);
     // WAVEfmt 
     wav = list_push(wav, 87);
