@@ -21,6 +21,12 @@ const TOOLS: &[(&str, usize)] = &[
     ("stat.test.fdr_bh", 1),
     ("viz.plot.scatter_ci", 2),
     ("viz.check.prepixel", 3),
+    ("phys.gas.ideal", 3),
+    ("mat.bragg.d", 3),
+    ("chem.molar_mass", 1),
+    ("bio.seq.gc", 1),
+    ("stat.test.ttest", 2),
+    ("sig.fft.power", 1),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -469,6 +475,44 @@ fn eval_node(
             };
             let manifest = verify_scene(&scene);
             Ok((RefValue::Text(manifest.to_compact_json()), "manifest"))
+        }
+        "phys.gas.ideal" => {
+            let n = parse_finite_f64(&args[0], "n_mol")?;
+            let t = parse_finite_f64(&args[1], "temp_k")?;
+            let v = parse_finite_f64(&args[2], "vol_m3")?;
+            let p = vexil_verify::sci_tools_ext::exec_phys_ideal_gas(n, t, v)?;
+            Ok((RefValue::Scalar(p), "Pa"))
+        }
+        "mat.bragg.d" => {
+            let lam = parse_finite_f64(&args[0], "lambda_nm")?;
+            let theta = parse_finite_f64(&args[1], "theta_deg")?;
+            let ord_f = parse_finite_f64(&args[2], "order")?;
+            if ord_f < 1.0 || ord_f.fract() != 0.0 || ord_f > u32::MAX as f64 {
+                return Err("order must be positive integer >= 1".to_string());
+            }
+            let d = vexil_verify::sci_tools_ext::exec_mat_bragg_d(lam, theta, ord_f as u32)?;
+            Ok((RefValue::Scalar(d), "nm"))
+        }
+        "chem.molar_mass" => {
+            let formula = args[0].trim().trim_matches('"').trim_matches('\'');
+            let mass = vexil_verify::sci_tools_ext::exec_chem_molar_mass(formula)?;
+            Ok((RefValue::Scalar(mass), "g/mol"))
+        }
+        "bio.seq.gc" => {
+            let seq = args[0].trim().trim_matches('"').trim_matches('\'');
+            let (gc, len) = vexil_verify::sci_tools_ext::exec_bio_gc_content(seq)?;
+            Ok((RefValue::Text(format!("{{\"gc\":{:.6},\"len\":{}}}", gc, len)), "ratio"))
+        }
+        "stat.test.ttest" => {
+            let a = parse_vec(&args[0], store)?;
+            let b = parse_vec(&args[1], store)?;
+            let (t, df) = vexil_verify::sci_tools_ext::exec_stat_ttest(&a, &b)?;
+            Ok((RefValue::Text(format!("{{\"t\":{:.6},\"df\":{:.4}}}", t, df)), "t_stat"))
+        }
+        "sig.fft.power" => {
+            let sig = parse_vec(&args[0], store)?;
+            let pwr = vexil_verify::sci_tools_ext::exec_sig_fft_power(&sig)?;
+            Ok((RefValue::VecF64(pwr), "power"))
         }
         _ => Err(format!("unknown tool `{}`", tool)),
     }

@@ -5,7 +5,10 @@
 pub mod evidence;
 pub mod kernel;
 pub mod packs;
+pub mod primitives;
 pub mod sci_tools;
+pub mod sci_tools_ext;
+pub mod viz_ext;
 pub mod viz_ir;
 use std::collections::HashMap;
 use vexil_ast::*;

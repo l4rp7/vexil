@@ -4,6 +4,8 @@ mod diag;
 mod json;
 mod mcp;
 mod mcp_v4;
+mod sidecar;
+mod wrap_bundle;
 
 use std::env;
 use std::fs;
@@ -405,6 +407,44 @@ fn main() {
             println!("{}", out);
             if out.contains("\"ok\":false") {
                 process::exit(1);
+            }
+        }
+        "wrap" => {
+            let out_dir = flag_value(&args, "--bundle").unwrap_or("vexil_bundle");
+            let name = flag_value(&args, "--name").unwrap_or("vexil-sci-bundle").to_string();
+            let domain_filter = flag_value(&args, "--domain").map(|s| s.to_string());
+            let include_apptainer = args.iter().any(|a| a == "--apptainer");
+            let cfg = wrap_bundle::BundleConfig {
+                name,
+                domain_filter,
+                include_apptainer,
+            };
+            match wrap_bundle::generate_bundle(Path::new(out_dir), &cfg) {
+                Ok(summary) => {
+                    println!(
+                        "{{\"ok\":true,\"bundle_sha256\":\"{}\",\"tool_count\":{},\"pack_count\":{},\"files\":{}}}",
+                        summary.bundle_sha256,
+                        summary.tool_count,
+                        summary.pack_count,
+                        summary.files_written.len()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("wrap error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "wrap-verify" => {
+            let dir = args.get(2).map(|s| s.as_str()).unwrap_or("vexil_bundle");
+            match wrap_bundle::verify_bundle_dir(Path::new(dir)) {
+                Ok(sha) => {
+                    println!("{{\"ok\":true,\"bundle_sha256\":\"{}\"}}", sha);
+                }
+                Err(e) => {
+                    eprintln!("wrap-verify error: {}", e);
+                    process::exit(1);
+                }
             }
         }
         "lsp" => {

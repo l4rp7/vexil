@@ -165,6 +165,7 @@ pub fn find_tools(query: &str, k: usize) -> Vec<&'static ToolManifest> {
     }
     let mut scored: Vec<(i32, &'static ToolManifest)> = CATALOG
         .iter()
+        .chain(crate::sci_tools_ext::ext_catalog().iter())
         .filter_map(|m| {
             let id_l = m.id.to_ascii_lowercase();
             let sum_l = m.summary.to_ascii_lowercase();
