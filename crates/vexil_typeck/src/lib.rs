@@ -621,6 +621,82 @@ fn builtin_fn_sigs() -> HashMap<String, FnSig> {
         effects: ["net".to_string()].into_iter().collect(),
         ret_ty: Ty::Int,
     });
+    // v2.1 [G03] Mockable clock & fs test handlers
+    fn_sigs.insert("clock_mock_set".into(), FnSig {
+        params: vec![("ms".into(), Ownership::Let, Ty::Int)],
+        effects: HashSet::new(),
+        ret_ty: Ty::Void,
+    });
+    fn_sigs.insert("fs_mock_register".into(), FnSig {
+        params: vec![
+            ("path".into(), Ownership::Let, Ty::Str),
+            ("data".into(), Ownership::Let, Ty::Str),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Int,
+    });
+    // v2.1 [G01] Pure float math builtins
+    for &m1 in &["sin", "cos", "sqrt", "floor", "ceil", "fabs"] {
+        fn_sigs.insert(m1.into(), FnSig {
+            params: vec![("x".into(), Ownership::Let, Ty::Float)],
+            effects: HashSet::new(),
+            ret_ty: Ty::Float,
+        });
+    }
+    for &m2 in &["fmin", "fmax", "pow"] {
+        fn_sigs.insert(m2.into(), FnSig {
+            params: vec![
+                ("a".into(), Ownership::Let, Ty::Float),
+                ("b".into(), Ownership::Let, Ty::Float),
+            ],
+            effects: HashSet::new(),
+            ret_ty: Ty::Float,
+        });
+    }
+    // v2.1 [G02] Binary output & packed RGBA framebuffer builtins
+    fn_sigs.insert("fs_write_bytes".into(), FnSig {
+        params: vec![
+            ("path".into(), Ownership::Let, Ty::Str),
+            ("bytes".into(), Ownership::Let, Ty::List(Box::new(Ty::Int))),
+        ],
+        effects: ["fs".to_string()].into_iter().collect(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("fb_alloc".into(), FnSig {
+        params: vec![
+            ("w".into(), Ownership::Let, Ty::Int),
+            ("h".into(), Ownership::Let, Ty::Int),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("fb_set_px".into(), FnSig {
+        params: vec![
+            ("fb".into(), Ownership::Let, Ty::Int),
+            ("idx".into(), Ownership::Let, Ty::Int),
+            ("rgba".into(), Ownership::Let, Ty::Int),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Void,
+    });
+    fn_sigs.insert("fb_get_px".into(), FnSig {
+        params: vec![
+            ("fb".into(), Ownership::Let, Ty::Int),
+            ("idx".into(), Ownership::Let, Ty::Int),
+        ],
+        effects: HashSet::new(),
+        ret_ty: Ty::Int,
+    });
+    fn_sigs.insert("fb_write_ppm".into(), FnSig {
+        params: vec![
+            ("path".into(), Ownership::Let, Ty::Str),
+            ("fb".into(), Ownership::Let, Ty::Int),
+            ("w".into(), Ownership::Let, Ty::Int),
+            ("h".into(), Ownership::Let, Ty::Int),
+        ],
+        effects: ["fs".to_string()].into_iter().collect(),
+        ret_ty: Ty::Int,
+    });
     fn_sigs
 }
 
@@ -1152,6 +1228,7 @@ impl Checker {
         allowed_effects: &HashSet<String>,
     ) {
         if self.depth >= MAX_CHECK_DEPTH {
+            let _ = push_diag(&mut self.diagnostics, "VXL-T024", format!("maximum type-checking nesting depth ({}) exceeded", MAX_CHECK_DEPTH), Span { start: 0, end: 0, line: 1, col: 1 });
             return;
         }
         self.depth += 1;
@@ -1939,7 +2016,8 @@ impl Checker {
         allowed_effects: &HashSet<String>,
     ) -> Ty {
         if self.depth >= MAX_CHECK_DEPTH {
-            return Ty::Any;
+            let id = push_diag(&mut self.diagnostics, "VXL-T024", format!("maximum type-checking nesting depth ({}) exceeded", MAX_CHECK_DEPTH), expr.span);
+            return Ty::Poison(id);
         }
         self.depth += 1;
         let out = self.check_expr_inner(expr, env, ret_ty, allowed_effects);

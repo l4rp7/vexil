@@ -1295,4 +1295,61 @@ fn main() -> int { return 0; }
             let _ = vexil_typeck::check_module(&module);
         }
     }
+
+    #[test]
+    fn w4_v21_math_mocks_bytes_fb_c11_asan() {
+        let src = r#"
+fn main() @[io, clock, fs] -> int {
+    clock_mock_set(42000);
+    let t = now_ms();
+    let _mr = fs_mock_register("virtual://cfg.txt", "hello-mock");
+    mut mocked = "fail";
+    match fs_read("virtual://cfg.txt") {
+        Ok(v) => { mocked = v; }
+        Err(_) => { mocked = "err"; }
+    }
+    let s = float_to_int(sqrt(81.0) + floor(3.9) + ceil(1.1) + fabs(-2.0) + fmin(5.0, 2.0) + fmax(1.0, 4.0) + pow(2.0, 3.0));
+    let trig = float_to_int(floor((sin(0.0) + cos(0.0)) * 100.0 + 0.5));
+    let fb = fb_alloc(2, 2);
+    fb_set_px(fb, 0, 255);
+    let px0 = fb_get_px(fb, 0);
+    let ppm_n = fb_write_ppm("/tmp/w4_test.ppm", fb, 2, 2);
+    let bin_n = fs_write_bytes("/tmp/w4_test.bin", [82, 73, 70, 70, 0, 255]);
+    println(int_to_str(t));
+    println(mocked);
+    println(int_to_str(s));
+    println(int_to_str(trig));
+    println(int_to_str(px0));
+    println(int_to_str(ppm_n));
+    println(int_to_str(bin_n));
+    return 0;
+}
+"#;
+        let (toks, lex_e) = vexil_lexer::tokenize(src);
+        assert!(lex_e.is_empty(), "lex errs: {:?}", lex_e);
+        let (mut m, parse_e) = vexil_parser::parse(&toks);
+        assert!(parse_e.is_empty(), "parse errs: {:?}", parse_e);
+        let res = vexil_typeck::check_module(&m);
+        assert!(res.diagnostics.is_empty(), "typeck errs: {:?}", res.diagnostics);
+        let decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+        let c_src = vexil_codegen_c::emit_c(&m, &decs, false);
+        let c_path = "/tmp/w4_v21_test.c";
+        let bin_path = "/tmp/w4_v21_test.asan";
+        std::fs::write(c_path, &c_src).unwrap();
+        let st = std::process::Command::new("gcc")
+            .args(&["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", c_path, "-o", bin_path, "-lm"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "gcc ASan+UBSan failed");
+        let out = std::process::Command::new(bin_path).output().unwrap();
+        assert!(out.status.success(), "asan run failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines, vec!["42000", "hello-mock", "30", "100", "255", "23", "6"]);
+        let raw_bin = std::fs::read("/tmp/w4_test.bin").unwrap();
+        assert_eq!(raw_bin, vec![82u8, 73, 70, 70, 0, 255]);
+        let raw_ppm = std::fs::read("/tmp/w4_test.ppm").unwrap();
+        assert!(raw_ppm.starts_with(b"P6\n2 2\n255\n"));
+        assert_eq!(raw_ppm.len(), 23);
+    }
 }

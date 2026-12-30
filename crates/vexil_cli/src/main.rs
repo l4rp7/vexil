@@ -221,7 +221,7 @@ fn compile_c_to_bin(c_code: &str, out_bin: &str, march_native: bool) -> Result<(
     if march_native {
         cmd.arg("-march=native");
     }
-    cmd.args(&["-pthread", &c_path, "-o", out_bin]);
+    cmd.args(&["-pthread", &c_path, "-o", out_bin, "-lm"]);
     let status = cmd
         .status()
         .map_err(|e| format!("failed to invoke {}: {}", cc, e))?;
