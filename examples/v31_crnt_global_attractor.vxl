@@ -1,0 +1,124 @@
+// Vexil-Science v3.1 — Unsolved Science Benchmark #3
+// Problem: Weakly Reversible Mass-Action Global Attractor Conjecture (CRNT)
+// Reaction Cycle: 2 X1 <-> X1 + X2 <-> X1 + X3 <-> 2 X1 (uniform rate k(T)).
+// Reference: Horn & Jackson (1972); Craciun (2019); active 2026 (arXiv:2609.24553).
+
+unit Hz = 1.0 / s;
+
+// Exact stoichiometric total-mass conservation law: d(x1 + x2 + x3)/dt == 0
+law crnt_mass_balance(x1: float, x2: float, x3: float, total_s: float) {
+    x1 + x2 + x3 - total_s == 0.0;
+}
+
+// Arrhenius rate constant k(T) = A * exp(-Ea / (R * T))
+// Affine temperature `degC` is internally normalized to SI Kelvin by Vexil.
+fn arrhenius_rate(temp_c: degC) -> float
+    pre(strip_unit(temp_c) > 200.0)
+{
+    let t_kelvin: float = strip_unit(temp_c);
+    let r_gas: float = 8.314462618;
+    let ea: float = 12000.0;
+    return 100.0 * exp(-ea / (r_gas * t_kelvin));
+}
+
+// Mass-action ODEs for 2 X1 <-> X1 + X2 <-> X1 + X3 <-> 2 X1 (symmetric rate k):
+//   dx1/dt = k * (-2*x1^2 + x1*x2 + x1*x3)
+//   dx2/dt = k * ( x1^2 - 2*x1*x2 + x1*x3)
+//   dx3/dt = k * ( x1^2 + x1*x2 - 2*x1*x3)
+fn crnt_dx1(x1: float, x2: float, x3: float, k: float) -> float {
+    return k * (-2.0 * x1 * x1 + x1 * x2 + x1 * x3);
+}
+
+fn crnt_dx2(x1: float, x2: float, x3: float, k: float) -> float {
+    return k * (x1 * x1 - 2.0 * x1 * x2 + x1 * x3);
+}
+
+fn crnt_dx3(x1: float, x2: float, x3: float, k: float) -> float {
+    return k * (x1 * x1 + x1 * x2 - 2.0 * x1 * x3);
+}
+
+// RK4 integrator testing convergence to the unique positive equilibrium x* = (S/3, S/3, S/3)
+// vs boundary-trapping near the invariant extinction face x1 = 0.
+// Returns:
+//   1  = Converged to positive equilibrium x* (max |x_i - S/3| < 1e-4)
+//  -1  = Numerical non-positivity / mass-conservation violation (> 1e-6)
+//   0  = Slow boundary transient (still near x1 = 0 at horizon)
+fn classify_crnt_attractor(
+    x1_0: float,
+    x2_0: float,
+    x3_0: float,
+    temp_c: degC,
+    dt: float,
+    steps: int
+) -> int
+    pre(x1_0 > 0.0)
+    pre(x2_0 > 0.0)
+    pre(x3_0 > 0.0)
+    pre(dt > 0.0)
+    pre(steps >= 10)
+{
+    let k: float = arrhenius_rate(temp_c);
+    let s_tot: float = x1_0 + x2_0 + x3_0;
+    let x_star: float = s_tot / 3.0;
+
+    mut x1: float = x1_0;
+    mut x2: float = x2_0;
+    mut x3: float = x3_0;
+
+    let h2: float = 0.5 * dt;
+    let dt6: float = dt / 6.0;
+
+    mut i: int = 0;
+    while i < steps {
+        if x1 < 0.0 || x2 < 0.0 || x3 < 0.0 {
+            return -1;
+        }
+        let mass_err: float = fabs((x1 + x2 + x3) - s_tot);
+        if mass_err > 0.000001 {
+            return -1;
+        }
+
+        // RK4 Stage 1
+        let k1_1: float = crnt_dx1(x1, x2, x3, k);
+        let k1_2: float = crnt_dx2(x1, x2, x3, k);
+        let k1_3: float = crnt_dx3(x1, x2, x3, k);
+
+        // RK4 Stage 2
+        let a1: float = x1 + h2 * k1_1;
+        let a2: float = x2 + h2 * k1_2;
+        let a3: float = x3 + h2 * k1_3;
+        let k2_1: float = crnt_dx1(a1, a2, a3, k);
+        let k2_2: float = crnt_dx2(a1, a2, a3, k);
+        let k2_3: float = crnt_dx3(a1, a2, a3, k);
+
+        // RK4 Stage 3
+        let b1: float = x1 + h2 * k2_1;
+        let b2: float = x2 + h2 * k2_2;
+        let b3: float = x3 + h2 * k2_3;
+        let k3_1: float = crnt_dx1(b1, b2, b3, k);
+        let k3_2: float = crnt_dx2(b1, b2, b3, k);
+        let k3_3: float = crnt_dx3(b1, b2, b3, k);
+
+        // RK4 Stage 4
+        let c1: float = x1 + dt * k3_1;
+        let c2: float = x2 + dt * k3_2;
+        let c3: float = x3 + dt * k3_3;
+        let k4_1: float = crnt_dx1(c1, c2, c3, k);
+        let k4_2: float = crnt_dx2(c1, c2, c3, k);
+        let k4_3: float = crnt_dx3(c1, c2, c3, k);
+
+        x1 = x1 + dt6 * (k1_1 + 2.0 * k2_1 + 2.0 * k3_1 + k4_1);
+        x2 = x2 + dt6 * (k1_2 + 2.0 * k2_2 + 2.0 * k3_2 + k4_2);
+        x3 = x3 + dt6 * (k1_3 + 2.0 * k2_3 + 2.0 * k3_3 + k4_3);
+
+        i = i + 1;
+    }
+
+    let e1: float = fabs(x1 - x_star);
+    let e2: float = fabs(x2 - x_star);
+    let e3: float = fabs(x3 - x_star);
+    if e1 < 0.0001 && e2 < 0.0001 && e3 < 0.0001 {
+        return 1;
+    }
+    return 0;
+}

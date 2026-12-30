@@ -2050,6 +2050,12 @@ mod tests {
         let no_ax_sealed = kernel::seal_witness_json(&no_ax).unwrap();
         assert!(kernel::kernel_check_witness(&no_ax_sealed, None).is_err());
 
+                // Forgery 5: duplicate JSON key smuggling (valid steps first, forged steps second)
+        let dup_body = body.replace(r#""title":"Harmonic Oscillator Kernel Test","#, r#""title":"A","title":"B","#);
+        let dup_sealed = kernel::seal_witness_json(&dup_body).unwrap();
+        let dup_err = kernel::kernel_check_witness(&dup_sealed, None).unwrap_err();
+        assert!(dup_err.contains("duplicate JSON key"), "unexpected dup err: {}", dup_err);
+
         // Lean 4 export check
         let lean = kernel::render_lean4_crosscheck(&rep);
         assert!(lean.contains("theorem power_balance") && lean.contains(":= by decide"));

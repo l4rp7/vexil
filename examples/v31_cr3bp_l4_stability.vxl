@@ -1,0 +1,145 @@
+// Vexil-Science v3.1 — Unsolved Science Benchmark #4
+// Problem: Planar Circular Restricted Three-Body Problem (CR3BP) —
+// Earth-Moon L4 Trojan Stability & Hill-Escape Boundary.
+// Reference: Braik & Ross (2026); classic open problem on Nekhoroshev / Arnold
+// effective stability radius around L4 (mu = 0.0121505856 < mu_R = 0.03852).
+
+unit km = 1000.0 * m;
+
+// Exact primary mass-fraction conservation law: mu_earth + mu_moon == 1
+law cr3bp_mass_fraction(mu_earth: float, mu_moon: float) {
+    mu_earth + mu_moon - 1.0 == 0.0;
+}
+
+// Effective rotating-frame potential Omega(x, y) = 0.5*(x^2 + y^2) + (1-mu)/r1 + mu/r2
+fn cr3bp_omega(x: float, y: float, mu: float) -> float
+    pre(mu > 0.0)
+    pre(mu < 0.5)
+{
+    let dx1: float = x + mu;
+    let dx2: float = x - (1.0 - mu);
+    let r1: float = sqrt(dx1 * dx1 + y * y);
+    let r2: float = sqrt(dx2 * dx2 + y * y);
+    return 0.5 * (x * x + y * y) + (1.0 - mu) / r1 + mu / r2;
+}
+
+// Exact conserved Jacobi constant C_J = 2*Omega(x, y) - (vx^2 + vy^2)
+fn jacobi_constant(x: float, y: float, vx: float, vy: float, mu: float) -> float
+    pre(mu > 0.0)
+    pre(mu < 0.5)
+{
+    return 2.0 * cr3bp_omega(x, y, mu) - (vx * vx + vy * vy);
+}
+
+// Rotating-frame equations of motion:
+//   ax =  2*vy + x - (1-mu)*(x+mu)/r1^3 - mu*(x-(1-mu))/r2^3
+//   ay = -2*vx + y - (1-mu)*y/r1^3      - mu*y/r2^3
+fn cr3bp_ax(x: float, y: float, vy: float, mu: float) -> float {
+    let dx1: float = x + mu;
+    let dx2: float = x - (1.0 - mu);
+    let r1_2: float = dx1 * dx1 + y * y;
+    let r2_2: float = dx2 * dx2 + y * y;
+    let r1_3: float = r1_2 * sqrt(r1_2);
+    let r2_3: float = r2_2 * sqrt(r2_2);
+    return 2.0 * vy + x - (1.0 - mu) * dx1 / r1_3 - mu * dx2 / r2_3;
+}
+
+fn cr3bp_ay(x: float, y: float, vx: float, mu: float) -> float {
+    let dx1: float = x + mu;
+    let dx2: float = x - (1.0 - mu);
+    let r1_2: float = dx1 * dx1 + y * y;
+    let r2_2: float = dx2 * dx2 + y * y;
+    let r1_3: float = r1_2 * sqrt(r1_2);
+    let r2_3: float = r2_2 * sqrt(r2_2);
+    return -2.0 * vx + y - (1.0 - mu) * y / r1_3 - mu * y / r2_3;
+}
+
+// RK4 integrator classifying a conservative (epsilon_d = 0) perturbation (dx0, dy0, dvx0, dvy0)
+// around the Earth-Moon L4 equilateral point (0.5 - mu, sqrt(3)/2).
+// Returns:
+//   1  = Bounded L4 Trojan tadpole libration (remains within radius 0.45 of L4, |dC_J| < 1e-4)
+//  -1  = Escaped L4 neighborhood or close primary encounter (r1 < 0.05 or r2 < 0.05 or dist_L4 > 0.45)
+//   0  = Jacobi drift > 1e-4 (integration tolerance exceeded)
+fn classify_l4_trojan_stability(
+    dx0: float,
+    dy0: float,
+    dvx0: float,
+    dvy0: float,
+    mu: float,
+    dt: float,
+    steps: int
+) -> int
+    pre(mu > 0.0)
+    pre(mu < 0.03852)
+    pre(dt > 0.0)
+    pre(steps >= 10)
+{
+    let x_l4: float = 0.5 - mu;
+    let y_l4: float = 0.8660254037844386;
+
+    mut x: float = x_l4 + dx0;
+    mut y: float = y_l4 + dy0;
+    mut vx: float = dvx0;
+    mut vy: float = dvy0;
+
+    let cj0: float = jacobi_constant(x, y, vx, vy, mu);
+    let h2: float = 0.5 * dt;
+    let dt6: float = dt / 6.0;
+
+    mut i: int = 0;
+    while i < steps {
+        let dlx: float = x - x_l4;
+        let dly: float = y - y_l4;
+        if dlx * dlx + dly * dly > 0.2025 {
+            return -1;
+        }
+        let e1x: float = x + mu;
+        let e2x: float = x - (1.0 - mu);
+        if e1x * e1x + y * y < 0.0025 || e2x * e2x + y * y < 0.0025 {
+            return -1;
+        }
+
+        // RK4 Stage 1
+        let k1x: float = vx;
+        let k1y: float = vy;
+        let k1vx: float = cr3bp_ax(x, y, vy, mu);
+        let k1vy: float = cr3bp_ay(x, y, vx, mu);
+
+        // RK4 Stage 2
+        let x2: float = x + h2 * k1x;
+        let y2: float = y + h2 * k1y;
+        let vx2: float = vx + h2 * k1vx;
+        let vy2: float = vy + h2 * k1vy;
+        let k2vx: float = cr3bp_ax(x2, y2, vy2, mu);
+        let k2vy: float = cr3bp_ay(x2, y2, vx2, mu);
+
+        // RK4 Stage 3
+        let x3: float = x + h2 * vx2;
+        let y3: float = y + h2 * vy2;
+        let vx3: float = vx + h2 * k2vx;
+        let vy3: float = vy + h2 * k2vy;
+        let k3vx: float = cr3bp_ax(x3, y3, vy3, mu);
+        let k3vy: float = cr3bp_ay(x3, y3, vx3, mu);
+
+        // RK4 Stage 4
+        let x4: float = x + dt * vx3;
+        let y4: float = y + dt * vy3;
+        let vx4: float = vx + dt * k3vx;
+        let vy4: float = vy + dt * k3vy;
+        let k4vx: float = cr3bp_ax(x4, y4, vy4, mu);
+        let k4vy: float = cr3bp_ay(x4, y4, vx4, mu);
+
+        x  = x  + dt6 * (k1x + 2.0 * vx2 + 2.0 * vx3 + vx4);
+        y  = y  + dt6 * (k1y + 2.0 * vy2 + 2.0 * vy3 + vy4);
+        vx = vx + dt6 * (k1vx + 2.0 * k2vx + 2.0 * k3vx + k4vx);
+        vy = vy + dt6 * (k1vy + 2.0 * k2vy + 2.0 * k3vy + k4vy);
+
+        i = i + 1;
+    }
+
+    let cj_end: float = jacobi_constant(x, y, vx, vy, mu);
+    if fabs(cj_end - cj0) > 0.0001 {
+        return 0;
+    }
+    return 1;
+}

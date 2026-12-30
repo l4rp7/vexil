@@ -177,6 +177,9 @@ impl<'a> JParser<'a> {
                     if self.i >= self.b.len() || self.b[self.i] != b':' { return Err("expected `:`".into()); }
                     self.i += 1;
                     let v = self.parse_val()?;
+                    if kvs.iter().any(|(ek, _)| ek == &k) {
+                        return Err(format!("duplicate JSON key `{}` rejected", k));
+                    }
                     kvs.push((k, v));
                     self.skip_ws();
                     if self.i < self.b.len() && self.b[self.i] == b',' { self.i += 1; continue; }
@@ -196,6 +199,17 @@ fn j_get<'a>(obj: &'a [(String, JVal)], key: &str) -> Result<&'a JVal, String> {
 }
 fn j_str(v: &JVal) -> Result<&str, String> {
     if let JVal::Str(s) = v { Ok(s.as_str()) } else { Err("expected string".into()) }
+}
+fn j_idx(v: &JVal) -> Result<usize, String> {
+    let raw = j_num(v)?;
+    if raw < 0.0 || raw > 1_000_000.0 {
+        return Err(format!("invalid negative/out-of-range DAG index {}", raw));
+    }
+    let idx = raw as usize;
+    if (idx as f64) != raw {
+        return Err(format!("non-integer DAG index {}", raw));
+    }
+    Ok(idx)
 }
 fn j_num(v: &JVal) -> Result<f64, String> {
     if let JVal::Num(x) = v {
@@ -418,7 +432,7 @@ fn check_lyapunov_contraction(obj: &[(String, JVal)], id: &str, axioms: &[String
         id: id.to_string(),
         rule: "LyapunovContractionWitness".into(),
         summary: format!(
-            "n={}: ||LL^T-P||_F<={:.2e}, ||A^TP+PA+Q||_F<={:.2e}, lmin(P)>={:.4}, lmax(P)<={:.4}, r_e={:.5}, r_box={:.5}",
+            "n={}: ||LL^T-P||_F<={:.2e}, ||A^TP+PA+Q||_F<={:.2e}, lmin(P)>={:.4}, lmax(P)<={:.4}, r_e={:.4e}, r_box={:.4e}",
             n, frob_p, frob_l, p_min_lo, p_max_hi, claimed_re, claimed_rbox
         ),
         lean_conservation: None,
@@ -451,8 +465,8 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
                 (lo, hi)
             }
             "add" | "sub" | "mul" => {
-                let a = j_num(j_get(o, "a")?)? as usize;
-                let b = j_num(j_get(o, "b")?)? as usize;
+                let a = j_idx(j_get(o, "a")?)?;
+                let b = j_idx(j_get(o, "b")?)?;
                 let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
                 let (bl, bh) = *vals.get(b).ok_or("bad dag ref b")?;
                 match op {
@@ -469,22 +483,30 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
                 }
             }
             "inv" => {
-                let a = j_num(j_get(o, "a")?)? as usize;
+                let a = j_idx(j_get(o, "a")?)?;
                 let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
                 if al <= 0.0 && ah >= 0.0 {
                     return Err("IntervalEnclosureWitness: division by interval containing zero".into());
                 }
                 (div_dn(1.0, ah), div_up(1.0, al))
             }
-            "sin" => {
-                let a = j_num(j_get(o, "a")?)? as usize;
+            "sqrt" => {
+                let a = j_idx(j_get(o, "a")?)?;
                 let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
-                if ah - al >= std::f64::consts::TAU {
+                if al < 0.0 {
+                    return Err("IntervalEnclosureWitness: sqrt of interval containing negative values".into());
+                }
+                (sqrt_dn(al), sqrt_up(ah))
+            }
+            "sin" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
+                if al.abs().max(ah.abs()) > 1.0e6 || sub_up(ah, al) >= std::f64::consts::TAU {
                     (-1.0, 1.0)
                 } else {
-                    // Sound enclosure using |sin'(x)| <= 1 around midpoint: sin(m) +/- (r + 2 ULP)
                     let mid = 0.5 * (al + ah);
-                    let rad = add_up(sub_up(ah, al) * 0.5, 4.0 * f64::EPSILON);
+                    let half = sub_up(mid, al).max(sub_up(ah, mid));
+                    let rad = add_up(half, 8.0 * f64::EPSILON);
                     let sm = mid.sin();
                     (sub_dn(sm, rad).max(-1.0), add_up(sm, rad).min(1.0))
                 }
@@ -606,12 +628,18 @@ pub fn render_paper_markdown(report: &KernelReport, m: &Module, vxl_filename: &s
         let pres = if f.pre_conds.is_empty() { String::new() } else { format!(" ({} `pre` guards)", f.pre_conds.len()) };
         format!("`{}`{}", f.name, pres)
     }).collect();
-    out.push_str(&format!("- **Verified Kernels**: {}\n\n", fns.join(", ")));
+    out.push_str(&format!("- **Runtime-Guarded C-ABI Kernels**: {}\n\n", fns.join(", ")));
 
     out.push_str("## 2. Kernel-Checked Proof Derivation\n\n");
-    out.push_str("| Step | Rule | Kernel-Verified Claim & Residual |\n| --- | --- | --- |\n");
+    out.push_str("| Step | Tier | Rule | Kernel-Verified Claim & Residual |\n| --- | --- | --- | --- |\n");
     for s in &report.steps {
-        out.push_str(&format!("| `{}` | `{}` | {} |\n", s.id, s.rule, s.summary));
+        let tier = match s.rule.as_str() {
+            "ExactLinearConservation" => "Kernel-Proved (Exact `i128`)",
+            "LyapunovContractionWitness" => "Certified-Inner-Regime (Outward IEEE-754)",
+            "IntervalEnclosureWitness" => "Certified-Inner-Regime (Outward Interval)",
+            _ => "Runtime-Guarded",
+        };
+        out.push_str(&format!("| `{}` | {} | `{}` | {} |\n", s.id, tier, s.rule, s.summary));
     }
     out.push_str("\n## 3. Trust Boundary (`#print axioms` Equivalent)\n\n");
     out.push_str("| Axiom / Assumption | Classification |\n| --- | --- |\n");
@@ -638,9 +666,14 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
     out.push_str(&format!("-- Witness SHA-256: {}\n\n", report.witness_sha256));
     out.push_str("namespace VexilScienceProof\n\n");
     let mut emitted = 0usize;
-    for s in &report.steps {
+    for (idx, s) in report.steps.iter().enumerate() {
         if let Some((name, coeffs, qty)) = &s.lean_conservation {
-            let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            if coeffs.is_empty() { continue; }
+            let mut safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
+                safe.insert(0, '_');
+            }
+            safe.push_str(&format!("_s{}", idx + 1));
             let terms: Vec<String> = coeffs.iter().zip(qty.iter())
                 .map(|(c, q)| format!("(({} : Int) * ({} : Int))", c, q))
                 .collect();

@@ -1,0 +1,139 @@
+// Vexil-Science v3.1 — Unsolved Science Benchmark #2
+// Problem: Subcritical Transition & Basin of Attraction of the 3-Mode
+// Baggett-Trefethen / Waleffe Shear-Flow Model (Non-Normal Transient Growth).
+// Reference: Baggett & Trefethen (Phys. Fluids 1997); active 2026
+// (arXiv:2612.43544, arXiv:2612.46018).
+
+unit N  = kg * m / s^2;
+unit Pa = N / m^2;
+unit mps = m / s;
+
+// Exact energy-conserving nonlinear advection identity:
+// u*(-w^2) + v*(u*w) + w*(u*w - u*v) == 0 for all (u, v, w) in R^3.
+law shear_nonlinear_energy_conservation(u: float, v: float, w: float) {
+    u * (-w * w) + v * (u * w) + w * (u * w - u * v) == 0.0;
+}
+
+// Physical Reynolds number Re = rho * U * L / mu (dimensionless ratio)
+fn reynolds_number(rho_kg_m3: float, u_char: mps, l_char: m, mu_pa_s: float) -> float
+    pre(rho_kg_m3 > 0.0)
+    pre(strip_unit(u_char) > 0.0)
+    pre(strip_unit(l_char) > 0.0)
+    pre(mu_pa_s > 0.0)
+{
+    return (rho_kg_m3 * strip_unit(u_char) * strip_unit(l_char)) / mu_pa_s;
+}
+
+// Right-hand side of the 3-mode Baggett-Trefethen / Waleffe shear-flow ODE:
+//   du/dt = -(1/Re)*u + v - w^2
+//   dv/dt = -(1/Re)*v + u*w
+//   dw/dt = -(1/Re)*w + u*w - u*v
+fn rhs_u(u: float, v: float, w: float, inv_re: float) -> float {
+    return -inv_re * u + v - w * w;
+}
+
+fn rhs_v(u: float, v: float, w: float, inv_re: float) -> float {
+    return -inv_re * v + u * w;
+}
+
+fn rhs_w(u: float, v: float, w: float, inv_re: float) -> float {
+    return -inv_re * w + u * w - u * v;
+}
+
+// Instantaneous perturbation kinetic energy E = 0.5 * (u^2 + v^2 + w^2)
+fn perturbation_energy(u: float, v: float, w: float) -> float {
+    return 0.5 * (u * u + v * v + w * w);
+}
+
+// RK4 integrator classifying a 3-mode shear-flow initial perturbation (u0, v0, w0) at Reynolds number Re.
+// Returns:
+//   1  = Relaminarized (perturbation norm < 1e-4 sustained for final quarter of horizon)
+//  -1  = Transitioned / escaped to turbulent branch (norm > 5.0 or sustained high-energy state > 0.2)
+//   0  = Edge-state / undecided slow transient at horizon
+fn classify_shear_flow_basin(
+    u0: float,
+    v0: float,
+    w0: float,
+    re: float,
+    dt: float,
+    steps: int
+) -> int
+    pre(re > 0.0)
+    pre(dt > 0.0)
+    pre(steps >= 10)
+{
+    let inv_re: float = 1.0 / re;
+    mut u: float = u0;
+    mut v: float = v0;
+    mut w: float = w0;
+
+    mut laminar_steps: int = 0;
+    mut turb_steps: int = 0;
+    let settle_window: int = steps / 4;
+    let h2: float = 0.5 * dt;
+    let dt6: float = dt / 6.0;
+
+    mut i: int = 0;
+    while i < steps {
+        let e2: float = u * u + v * v + w * w;
+        if e2 > 25.0 {
+            return -1;
+        }
+
+        // RK4 Stage 1
+        let k1u: float = rhs_u(u, v, w, inv_re);
+        let k1v: float = rhs_v(u, v, w, inv_re);
+        let k1w: float = rhs_w(u, v, w, inv_re);
+
+        // RK4 Stage 2
+        let u2: float = u + h2 * k1u;
+        let v2: float = v + h2 * k1v;
+        let w2: float = w + h2 * k1w;
+        let k2u: float = rhs_u(u2, v2, w2, inv_re);
+        let k2v: float = rhs_v(u2, v2, w2, inv_re);
+        let k2w: float = rhs_w(u2, v2, w2, inv_re);
+
+        // RK4 Stage 3
+        let u3: float = u + h2 * k2u;
+        let v3: float = v + h2 * k2v;
+        let w3: float = w + h2 * k2w;
+        let k3u: float = rhs_u(u3, v3, w3, inv_re);
+        let k3v: float = rhs_v(u3, v3, w3, inv_re);
+        let k3w: float = rhs_w(u3, v3, w3, inv_re);
+
+        // RK4 Stage 4
+        let u4: float = u + dt * k3u;
+        let v4: float = v + dt * k3v;
+        let w4: float = w + dt * k3w;
+        let k4u: float = rhs_u(u4, v4, w4, inv_re);
+        let k4v: float = rhs_v(u4, v4, w4, inv_re);
+        let k4w: float = rhs_w(u4, v4, w4, inv_re);
+
+        u = u + dt6 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);
+        v = v + dt6 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+        w = w + dt6 * (k1w + 2.0 * k2w + 2.0 * k3w + k4w);
+
+        let norm2: float = u * u + v * v + w * w;
+        if norm2 < 0.00000001 {
+            laminar_steps = laminar_steps + 1;
+            turb_steps = 0;
+        } else {
+            laminar_steps = 0;
+            if norm2 > 0.04 {
+                turb_steps = turb_steps + 1;
+            } else {
+                turb_steps = 0;
+            }
+        }
+
+        i = i + 1;
+    }
+
+    if laminar_steps >= settle_window {
+        return 1;
+    }
+    if turb_steps >= settle_window {
+        return -1;
+    }
+    return 0;
+}
