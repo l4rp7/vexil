@@ -1,0 +1,107 @@
+// Vexil-Science v3.2 — Frontier Benchmark #6 (Nonlinear PDE / Pattern Formation)
+// 1D Gray-Scott Reaction-Diffusion PDE on a 64-cell periodic spatial grid:
+//   du/dt = Du * Laplacian(u) - u*v^2 + F*(1 - u)
+//   dv/dt = Dv * Laplacian(v) + u*v^2 - (F + k)*v
+// Maps the Pearson (F, k) morphogenesis phase diagram: Extinction vs. Self-Replicating
+// Mitosis / Turing Spots vs. Uniform High-V / Spatiotemporal Chaos.
+
+unit Hz = 1.0 / s;
+
+// Exact zero-sum periodic discrete Laplacian conservation law on 3-point stencil: 1 - 2 + 1 == 0
+law laplacian_stencil_conservation(c_left: float, c_mid: float, c_right: float) {
+    c_left + c_mid + c_right == 0.0;
+}
+
+// Runs a 64-cell 1D periodic Gray-Scott PDE simulation for `steps` time steps.
+// Returns pattern classification:
+//   0 = Extinction (v_max < 0.01)
+//   1 = Localized Turing Pattern / Self-Replicating Mitosis Pulses (spatial contrast > 0.08)
+//   2 = Uniform High-V State (v_max >= 0.01, spatial contrast <= 0.08)
+//  -1 = Numerical blowup / CFL instability
+fn classify_gray_scott_pde(
+    feed: float,
+    kill: float,
+    du: float,
+    dv: float,
+    dt: float,
+    steps: int
+) -> int
+    pre(feed > 0.0)
+    pre(kill > 0.0)
+    pre(du > 0.0)
+    pre(dv > 0.0)
+    pre(dt > 0.0)
+    pre(steps >= 10)
+{
+    let n: int = 64;
+    mut u: List[float] = [];
+    mut v: List[float] = [];
+    mut un: List[float] = [];
+    mut vn: List[float] = [];
+
+    // Initialize u=1, v=0 with localized central morphogenesis seed (cells 28..35)
+    mut idx: int = 0;
+    while idx < n {
+        if idx >= 28 && idx <= 35 {
+            u = list_push(u, 0.50);
+            v = list_push(v, 0.25);
+        } else {
+            u = list_push(u, 1.00);
+            v = list_push(v, 0.00);
+        }
+        un = list_push(un, 0.0);
+        vn = list_push(vn, 0.0);
+        idx = idx + 1;
+    }
+
+    let fk: float = feed + kill;
+    mut t: int = 0;
+    while t < steps {
+        mut i: int = 0;
+        while i < n {
+            let left: int = if i == 0 { n - 1 } else { i - 1 };
+            let right: int = if i == n - 1 { 0 } else { i + 1 };
+
+            let u_cur: float = u[i];
+            let v_cur: float = v[i];
+            let lap_u: float = u[left] - 2.0 * u_cur + u[right];
+            let lap_v: float = v[left] - 2.0 * v_cur + v[right];
+            let uvv: float = u_cur * v_cur * v_cur;
+
+            let u_next: float = u_cur + dt * (du * lap_u - uvv + feed * (1.0 - u_cur));
+            let v_next: float = v_cur + dt * (dv * lap_v + uvv - fk * v_cur);
+            if u_next < -0.5 || u_next > 2.5 || v_next < -0.5 || v_next > 2.5 {
+                return -1;
+            }
+            un[i] = u_next;
+            vn[i] = v_next;
+            i = i + 1;
+        }
+        // Copy next state back
+        mut j: int = 0;
+        while j < n {
+            u[j] = un[j];
+            v[j] = vn[j];
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+
+    mut vmin: float = 10.0;
+    mut vmax: float = -10.0;
+    mut k: int = 0;
+    while k < n {
+        let vk: float = v[k];
+        if vk < vmin { vmin = vk; }
+        if vk > vmax { vmax = vk; }
+        k = k + 1;
+    }
+
+    if vmax < 0.01 {
+        return 0;
+    }
+    if (vmax - vmin) > 0.08 {
+        return 1;
+    }
+    return 2;
+}

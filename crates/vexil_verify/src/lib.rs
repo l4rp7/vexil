@@ -2028,7 +2028,7 @@ mod tests {
         let sealed = kernel::seal_witness_json(body).expect("seal");
         let rep = kernel::kernel_check_witness(&sealed, None).expect("kernel must accept valid witness");
         assert_eq!(rep.steps.len(), 3);
-        assert_eq!(rep.kernel_version, "vexil-kernel-1.0");
+        assert_eq!(rep.kernel_version, "vexil-kernel-1.1");
 
         // Forgery 1: tamper single digit in claimed_r_e (breaks hash)
         let tampered = sealed.replace(r#""claimed_r_e":0.15"#, r#""claimed_r_e":0.99"#);

@@ -1,0 +1,90 @@
+// Vexil-Science v3.2 — Frontier Benchmark #7 (General Relativity / Black Hole Shadow)
+// Exact Schwarzschild Relativistic Null Geodesic Equation:
+//   d^2(u)/d(phi)^2 + u = 3 * M * u^2,  where u = 1 / r.
+// Critical impact parameter (Black Hole Shadow Edge): b_c = 3*sqrt(3)*M = 5.1961524227... * M.
+
+unit km = 1000.0 * m;
+
+// Exact integer-scaled photon-sphere critical impact parameter identity: b_c^2 - 27*M^2 == 0
+law schwarzschild_shadow_identity(bc_sq: float, m_sq: float) {
+    bc_sq - 27.0 * m_sq == 0.0;
+}
+
+// Gravitational redshift factor z = (1 - 2*M/r)^(-1/2) - 1 outside event horizon r > 2*M
+fn gravitational_redshift(r: float, mass: float) -> float
+    pre(mass > 0.0)
+    pre(r > 2.0 * mass)
+{
+    return (1.0 / sqrt(1.0 - (2.0 * mass) / r)) - 1.0;
+}
+
+// Traces a null geodesic from asymptotic infinity around a Schwarzschild black hole (G = c = 1).
+// Returns:
+//  -1  = Captured by Event Horizon (r <= 2*M)
+//   0  = Escaped with weak deflection (winding < 1 full orbit)
+//  >=1 = Escaped after N full relativistic photon-ring orbits around r_ph = 3*M
+fn trace_schwarzschild_photon(
+    impact_b: float,
+    mass: float,
+    dphi: float,
+    max_steps: int
+) -> int
+    pre(impact_b > 0.0)
+    pre(mass > 0.0)
+    pre(dphi > 0.0)
+    pre(max_steps >= 10)
+{
+    let u_horizon: float = 0.5 / mass;
+    let three_m: float = 3.0 * mass;
+    let two_pi: float = 6.283185307179586;
+
+    mut u: float = 0.0001 / mass;
+    let inv_b2: float = 1.0 / (impact_b * impact_b);
+    let rhs0: float = inv_b2 - u * u * (1.0 - 2.0 * mass * u);
+    if rhs0 <= 0.0 {
+        return 0;
+    }
+    mut p: float = sqrt(rhs0);
+    mut phi: float = 0.0;
+
+    let h2: float = 0.5 * dphi;
+    let h6: float = dphi / 6.0;
+
+    mut i: int = 0;
+    while i < max_steps {
+        if u >= u_horizon {
+            return -1;
+        }
+        if i > 20 && u <= 0.0001 / mass && p < 0.0 {
+            return float_to_int(phi / two_pi);
+        }
+
+        let k1u: float = p;
+        let k1p: float = three_m * u * u - u;
+
+        let u2: float = u + h2 * k1u;
+        let p2: float = p + h2 * k1p;
+        let k2u: float = p2;
+        let k2p: float = three_m * u2 * u2 - u2;
+
+        let u3: float = u + h2 * k2u;
+        let p3: float = p + h2 * k2p;
+        let k3u: float = p3;
+        let k3p: float = three_m * u3 * u3 - u3;
+
+        let u4: float = u + dphi * k3u;
+        let p4: float = p + dphi * k3p;
+        let k4u: float = p4;
+        let k4p: float = three_m * u4 * u4 - u4;
+
+        u = u + h6 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);
+        p = p + h6 * (k1p + 2.0 * k2p + 2.0 * k3p + k4p);
+        phi = phi + dphi;
+        i = i + 1;
+    }
+
+    if u >= u_horizon {
+        return -1;
+    }
+    return float_to_int(phi / two_pi);
+}

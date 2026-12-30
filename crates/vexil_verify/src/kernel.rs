@@ -10,7 +10,7 @@
 use crate::{ast_canonical_hash, next_down_f64, next_up_f64, sha256_hex};
 use vexil_ast::Module;
 
-pub const KERNEL_VERSION: &str = "vexil-kernel-1.0";
+pub const KERNEL_VERSION: &str = "vexil-kernel-1.1";
 
 #[derive(Debug, Clone)]
 pub struct CheckedStep {
@@ -18,6 +18,7 @@ pub struct CheckedStep {
     pub rule: String,
     pub summary: String,
     pub lean_conservation: Option<(String, Vec<i128>, Vec<i128>)>,
+    pub lean_sylvester: Option<(String, Vec<Vec<i128>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +267,7 @@ fn check_exact_conservation(obj: &[(String, JVal)], id: &str) -> Result<CheckedS
         rule: "ExactLinearConservation".into(),
         summary: format!("Exact i128 identity `{}` verified: sum(c_i * q_i) = 0 ({} terms)", name, coeffs.len()),
         lean_conservation: Some((name, coeffs, qty)),
+        lean_sylvester: None,
     })
 }
 
@@ -436,19 +438,30 @@ fn check_lyapunov_contraction(obj: &[(String, JVal)], id: &str, axioms: &[String
             n, frob_p, frob_l, p_min_lo, p_max_hi, claimed_re, claimed_rbox
         ),
         lean_conservation: None,
+        lean_sylvester: None,
     })
 }
 
 // --- Rule 3: Outward-Rounded Interval Enclosure DAG ---
 
-fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> Result<CheckedStep, String> {
-    if !axioms.iter().any(|a| a == "ieee754_round_nearest_even") {
-        return Err("IntervalEnclosureWitness requires declared axiom `ieee754_round_nearest_even`".into());
-    }
-    let nodes = j_arr(j_get(obj, "dag")?)?;
-    if nodes.is_empty() { return Err("IntervalEnclosureWitness: empty dag".into()); }
-    let claimed_lo = j_num(j_get(obj, "claimed_lo")?)?;
-    let claimed_hi = j_num(j_get(obj, "claimed_hi")?)?;
+fn iv_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (add_dn(a.0, b.0), add_up(a.1, b.1))
+}
+
+fn iv_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (sub_dn(a.0, b.1), sub_up(a.1, b.0))
+}
+
+fn iv_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let c1 = mul_dn(a.0, b.0); let c2 = mul_dn(a.0, b.1);
+    let c3 = mul_dn(a.1, b.0); let c4 = mul_dn(a.1, b.1);
+    let u1 = mul_up(a.0, b.0); let u2 = mul_up(a.0, b.1);
+    let u3 = mul_up(a.1, b.0); let u4 = mul_up(a.1, b.1);
+    (c1.min(c2).min(c3).min(c4), u1.max(u2).max(u3).max(u4))
+}
+
+fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64, f64), String> {
+    if nodes.is_empty() { return Err("Interval DAG: empty dag".into()); }
     let mut vals: Vec<(f64, f64)> = Vec::with_capacity(nodes.len());
     for nd in nodes {
         let o = j_obj(nd)?;
@@ -459,26 +472,28 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
                 (v, v)
             }
             "var" => {
+                if args.is_some() {
+                    return Err("Krawczyk DAG: free `var` forbidden; bind box/midpoint via `arg`".into());
+                }
                 let lo = j_num(j_get(o, "lo")?)?;
                 let hi = j_num(j_get(o, "hi")?)?;
-                if lo > hi { return Err("IntervalEnclosureWitness: var lo > hi".into()); }
+                if lo > hi { return Err("Interval DAG: var lo > hi".into()); }
                 (lo, hi)
+            }
+            "arg" => {
+                let av = args.ok_or("Interval DAG: `arg` only valid inside bound Krawczyk DAG")?;
+                let idx = j_idx(j_get(o, "i")?)?;
+                *av.get(idx).ok_or("Interval DAG: arg index out of bounds")?
             }
             "add" | "sub" | "mul" => {
                 let a = j_idx(j_get(o, "a")?)?;
                 let b = j_idx(j_get(o, "b")?)?;
-                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
-                let (bl, bh) = *vals.get(b).ok_or("bad dag ref b")?;
+                let av = *vals.get(a).ok_or("bad dag ref a")?;
+                let bv = *vals.get(b).ok_or("bad dag ref b")?;
                 match op {
-                    "add" => (add_dn(al, bl), add_up(ah, bh)),
-                    "sub" => (sub_dn(al, bh), sub_up(ah, bl)),
-                    "mul" => {
-                        let c1 = mul_dn(al, bl); let c2 = mul_dn(al, bh);
-                        let c3 = mul_dn(ah, bl); let c4 = mul_dn(ah, bh);
-                        let u1 = mul_up(al, bl); let u2 = mul_up(al, bh);
-                        let u3 = mul_up(ah, bl); let u4 = mul_up(ah, bh);
-                        (c1.min(c2).min(c3).min(c4), u1.max(u2).max(u3).max(u4))
-                    }
+                    "add" => iv_add(av, bv),
+                    "sub" => iv_sub(av, bv),
+                    "mul" => iv_mul(av, bv),
                     _ => unreachable!(),
                 }
             }
@@ -498,7 +513,7 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
                 }
                 (sqrt_dn(al), sqrt_up(ah))
             }
-            "sin" => {
+            "sin" | "cos" => {
                 let a = j_idx(j_get(o, "a")?)?;
                 let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
                 if al.abs().max(ah.abs()) > 1.0e6 || sub_up(ah, al) >= std::f64::consts::TAU {
@@ -507,15 +522,39 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
                     let mid = 0.5 * (al + ah);
                     let half = sub_up(mid, al).max(sub_up(ah, mid));
                     let rad = add_up(half, 8.0 * f64::EPSILON);
-                    let sm = mid.sin();
-                    (sub_dn(sm, rad).max(-1.0), add_up(sm, rad).min(1.0))
+                    let fm = if op == "sin" { mid.sin() } else { mid.cos() };
+                    (sub_dn(fm, rad).max(-1.0), add_up(fm, rad).min(1.0))
                 }
+            }
+            "exp" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
+                if ah > 700.0 {
+                    return Err("IntervalEnclosureWitness: exp upper bound exceeds 700.0 overflow guard".into());
+                }
+                let mut lo = al.exp();
+                let mut hi = ah.exp();
+                for _ in 0..4 { lo = next_down_f64(lo).max(0.0); hi = next_up_f64(hi); }
+                if !lo.is_finite() || !hi.is_finite() {
+                    return Err("IntervalEnclosureWitness: non-finite exp result".into());
+                }
+                (lo, hi)
             }
             _ => return Err(format!("unsupported interval op `{}`", op)),
         };
         vals.push(iv);
     }
-    let (lo, hi) = *vals.last().unwrap();
+    Ok(*vals.last().unwrap())
+}
+
+fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> Result<CheckedStep, String> {
+    if !axioms.iter().any(|a| a == "ieee754_round_nearest_even") {
+        return Err("IntervalEnclosureWitness requires declared axiom `ieee754_round_nearest_even`".into());
+    }
+    let nodes = j_arr(j_get(obj, "dag")?)?;
+    let claimed_lo = j_num(j_get(obj, "claimed_lo")?)?;
+    let claimed_hi = j_num(j_get(obj, "claimed_hi")?)?;
+    let (lo, hi) = eval_interval_dag(nodes, None)?;
     if claimed_lo > lo || claimed_hi < hi {
         return Err(format!("IntervalEnclosureWitness FAILED: computed [{:.6e}, {:.6e}] not inside claimed [{:.6e}, {:.6e}]", lo, hi, claimed_lo, claimed_hi));
     }
@@ -524,6 +563,186 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
         rule: "IntervalEnclosureWitness".into(),
         summary: format!("Outward-rounded interval enclosure certified: [{:.6e}, {:.6e}] subset [{:.6e}, {:.6e}]", lo, hi, claimed_lo, claimed_hi),
         lean_conservation: None,
+        lean_sylvester: None,
+    })
+}
+
+// --- Rule 4: Exact i128 Sylvester Positive-Definiteness (ZERO float axioms, exports REAL Lean 4 theorems!) ---
+
+fn det_i128(m: &[Vec<i128>], k: usize) -> Result<i128, String> {
+    match k {
+        1 => Ok(m[0][0]),
+        2 => {
+            let a = m[0][0].checked_mul(m[1][1]).ok_or("i128 overflow in 2x2 det")?;
+            let b = m[0][1].checked_mul(m[1][0]).ok_or("i128 overflow in 2x2 det")?;
+            a.checked_sub(b).ok_or_else(|| "i128 overflow in 2x2 det sub".to_string())
+        }
+        3 => {
+            let mut acc: i128 = 0;
+            for col in 0..3 {
+                let c1 = (col + 1) % 3;
+                let c2 = (col + 2) % 3;
+                let p1 = m[1][c1].checked_mul(m[2][c2]).ok_or("i128 overflow in 3x3 det")?;
+                let p2 = m[1][c2].checked_mul(m[2][c1]).ok_or("i128 overflow in 3x3 det")?;
+                let minor = p1.checked_sub(p2).ok_or("i128 overflow in 3x3 minor")?;
+                let term = m[0][col].checked_mul(minor).ok_or("i128 overflow in 3x3 term")?;
+                acc = acc.checked_add(term).ok_or("i128 overflow in 3x3 sum")?;
+            }
+            Ok(acc)
+        }
+        4 => {
+            let mut acc: i128 = 0;
+            for col in 0..4 {
+                let mut sub = Vec::with_capacity(3);
+                for r in 1..4 {
+                    let mut row = Vec::with_capacity(3);
+                    for c in 0..4 {
+                        if c != col { row.push(m[r][c]); }
+                    }
+                    sub.push(row);
+                }
+                let minor = det_i128(&sub, 3)?;
+                let term = m[0][col].checked_mul(minor).ok_or("i128 overflow in 4x4 term")?;
+                acc = if col % 2 == 0 {
+                    acc.checked_add(term).ok_or("i128 overflow in 4x4 add")?
+                } else {
+                    acc.checked_sub(term).ok_or("i128 overflow in 4x4 sub")?
+                };
+            }
+            Ok(acc)
+        }
+        _ => Err("ExactIntegerSylvesterPSD supports n in 1..=4".into()),
+    }
+}
+
+fn check_exact_sylvester_psd(obj: &[(String, JVal)], id: &str) -> Result<CheckedStep, String> {
+    let name = j_str(j_get(obj, "name")?)?.to_string();
+    let rows = j_arr(j_get(obj, "M")?)?;
+    let n = rows.len();
+    if n == 0 || n > 4 {
+        return Err("ExactIntegerSylvesterPSD: matrix dimension must be 1..=4".into());
+    }
+    let mut mat = Vec::with_capacity(n);
+    for r in rows {
+        let cols = j_arr(r)?;
+        if cols.len() != n { return Err("ExactIntegerSylvesterPSD: non-square matrix".into()); }
+        let mut row = Vec::with_capacity(n);
+        for c in cols {
+            let v: i128 = j_str(c)?.parse().map_err(|_| "invalid i128 matrix entry")?;
+            row.push(v);
+        }
+        mat.push(row);
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if mat[i][j] != mat[j][i] {
+                return Err(format!("ExactIntegerSylvesterPSD `{}`: matrix not symmetric at ({},{})", name, i, j));
+            }
+        }
+    }
+    let mut minors = Vec::with_capacity(n);
+    for k in 1..=n {
+        let d = det_i128(&mat, k)?;
+        if d <= 0 {
+            return Err(format!("ExactIntegerSylvesterPSD `{}` FAILED: leading minor delta_{} = {} <= 0", name, k, d));
+        }
+        minors.push(d);
+    }
+    let ms: Vec<String> = minors.iter().enumerate().map(|(i, d)| format!("d{}={}", i + 1, d)).collect();
+    Ok(CheckedStep {
+        id: id.to_string(),
+        rule: "ExactIntegerSylvesterPSD".into(),
+        summary: format!("Exact i128 Sylvester PSD `{}` ({}x{}, 0 float axioms): {} > 0", name, n, n, ms.join(", ")),
+        lean_conservation: None,
+        lean_sylvester: Some((name, mat)),
+    })
+}
+
+// --- Rule 5: Outward-Rounded Krawczyk Operator Nonlinear Root Existence & Uniqueness ---
+
+fn check_krawczyk_root(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> Result<CheckedStep, String> {
+    if !axioms.iter().any(|a| a == "ieee754_round_nearest_even") {
+        return Err("KrawczykRootWitness requires declared axiom `ieee754_round_nearest_even`".into());
+    }
+    let n_f = j_num(j_get(obj, "n")?)?;
+    let n = n_f as usize;
+    if n == 0 || n > 8 || (n as f64) != n_f {
+        return Err("KrawczykRootWitness: invalid dimension n (must be 1..=8)".into());
+    }
+    let x_arr = j_arr(j_get(obj, "X")?)?;
+    let m_arr = j_arr(j_get(obj, "m")?)?;
+    let y_mat = j_mat(j_get(obj, "Y")?, n)?;
+    let fm_dags = j_arr(j_get(obj, "f_m_dags")?)?;
+    let jx_rows = j_arr(j_get(obj, "J_X_dags")?)?;
+    if x_arr.len() != n || m_arr.len() != n || fm_dags.len() != n || jx_rows.len() != n {
+        return Err("KrawczykRootWitness: mismatched dimension lengths".into());
+    }
+    let mut x_box = Vec::with_capacity(n);
+    let mut m_vec = Vec::with_capacity(n);
+    for i in 0..n {
+        let pair = j_arr(&x_arr[i])?;
+        if pair.len() != 2 { return Err("KrawczykRootWitness: X[i] must be [lo, hi]".into()); }
+        let lo = j_num(&pair[0])?;
+        let hi = j_num(&pair[1])?;
+        let mi = j_num(&m_arr[i])?;
+        if !(lo < hi) || mi < lo || mi > hi {
+            return Err(format!("KrawczykRootWitness: invalid box/midpoint at dim {}", i));
+        }
+        x_box.push((lo, hi));
+        m_vec.push(mi);
+    }
+    let m_args: Vec<(f64, f64)> = m_vec.iter().map(|&v| (v, v)).collect();
+    let mut fm_iv = Vec::with_capacity(n);
+    for d in fm_dags {
+        fm_iv.push(eval_interval_dag(j_arr(d)?, Some(&m_args))?);
+    }
+    let mut jx_iv = Vec::with_capacity(n);
+    for r in jx_rows {
+        let cols = j_arr(r)?;
+        if cols.len() != n { return Err("KrawczykRootWitness: J_X_dags col count mismatch".into()); }
+        let mut row = Vec::with_capacity(n);
+        for c in cols {
+            row.push(eval_interval_dag(j_arr(c)?, Some(&x_box))?);
+        }
+        jx_iv.push(row);
+    }
+    // K(X)_i = m_i - sum_j Y[i][j] * f(m)_j + sum_j (delta_ij - sum_k Y[i][k] * J(X)[k][j]) * (X_j - m_j)
+    let mut max_ratio = 0.0_f64;
+    for i in 0..n {
+        let mut y_fm = (0.0_f64, 0.0_f64);
+        for j in 0..n {
+            y_fm = iv_add(y_fm, iv_mul((y_mat[i][j], y_mat[i][j]), fm_iv[j]));
+        }
+        let mut k_i = iv_sub((m_vec[i], m_vec[i]), y_fm);
+        for j in 0..n {
+            let mut yj = (0.0_f64, 0.0_f64);
+            for k in 0..n {
+                yj = iv_add(yj, iv_mul((y_mat[i][k], y_mat[i][k]), jx_iv[k][j]));
+            }
+            let id_ij = if i == j { (1.0, 1.0) } else { (0.0, 0.0) };
+            let m_ij = iv_sub(id_ij, yj);
+            let dx_j = iv_sub(x_box[j], (m_vec[j], m_vec[j]));
+            k_i = iv_add(k_i, iv_mul(m_ij, dx_j));
+        }
+        if !(k_i.0 > x_box[i].0 && k_i.1 < x_box[i].1) {
+            return Err(format!(
+                "KrawczykRootWitness FAILED at dim {}: K(X)=[{:.6e}, {:.6e}] not strictly inside X=[{:.6e}, {:.6e}]",
+                i, k_i.0, k_i.1, x_box[i].0, x_box[i].1
+            ));
+        }
+        let kw = sub_up(k_i.1, k_i.0);
+        let xw = sub_dn(x_box[i].1, x_box[i].0);
+        if xw > 0.0 {
+            let r = div_up(kw, xw);
+            if r > max_ratio { max_ratio = r; }
+        }
+    }
+    Ok(CheckedStep {
+        id: id.to_string(),
+        rule: "KrawczykRootWitness".into(),
+        summary: format!("n={}: K(X) strictly subset int(X) (max contraction ratio {:.4e} < 1); unique nonlinear root x* in X certified", n, max_ratio),
+        lean_conservation: None,
+        lean_sylvester: None,
     })
 }
 
@@ -582,6 +801,8 @@ pub fn kernel_check_witness(json: &str, module: Option<&Module>) -> Result<Kerne
             "ExactLinearConservation" => check_exact_conservation(so, sid)?,
             "LyapunovContractionWitness" => check_lyapunov_contraction(so, sid, &axioms)?,
             "IntervalEnclosureWitness" => check_interval_enclosure(so, sid, &axioms)?,
+            "ExactIntegerSylvesterPSD" => check_exact_sylvester_psd(so, sid)?,
+            "KrawczykRootWitness" => check_krawczyk_root(so, sid, &axioms)?,
             other => return Err(format!("unknown proof rule `{}`", other)),
         };
         checked.push(step_res);
@@ -625,7 +846,7 @@ pub fn render_paper_markdown(report: &KernelReport, m: &Module, vxl_filename: &s
         out.push_str(&format!("- **Conservation Laws**: {}\n", ls.join(", ")));
     }
     let fns: Vec<String> = m.functions.iter().map(|f| {
-        let pres = if f.pre_conds.is_empty() { String::new() } else { format!(" ({} `pre` guards)", f.pre_conds.len()) };
+        let pres = if f.pre_conds.is_empty() { String::new() } else { format!(" ({} `pre` {})", f.pre_conds.len(), if f.pre_conds.len() == 1 { "guard" } else { "guards" }) };
         format!("`{}`{}", f.name, pres)
     }).collect();
     out.push_str(&format!("- **Runtime-Guarded C-ABI Kernels**: {}\n\n", fns.join(", ")));
@@ -637,6 +858,8 @@ pub fn render_paper_markdown(report: &KernelReport, m: &Module, vxl_filename: &s
             "ExactLinearConservation" => "Kernel-Proved (Exact `i128`)",
             "LyapunovContractionWitness" => "Certified-Inner-Regime (Outward IEEE-754)",
             "IntervalEnclosureWitness" => "Certified-Inner-Regime (Outward Interval)",
+            "ExactIntegerSylvesterPSD" => "Kernel-Proved (Exact `i128`, 0 float axioms)",
+            "KrawczykRootWitness" => "Certified-Nonlinear-Root (Outward Krawczyk)",
             _ => "Runtime-Guarded",
         };
         out.push_str(&format!("| `{}` | {} | `{}` | {} |\n", s.id, tier, s.rule, s.summary));
@@ -679,6 +902,49 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
                 .collect();
             out.push_str(&format!("theorem {} : {} = 0 := by decide\n\n", safe, terms.join(" + ")));
             emitted += 1;
+        } else if let Some((name, mat)) = &s.lean_sylvester {
+            let mut safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() { safe.insert(0, '_'); }
+            let n = mat.len();
+            // Emit exact Lean 4 Int determinant > 0 theorems for every leading principal minor k=1..=n
+            fn lean_det_expr(m: &[Vec<i128>], k: usize) -> String {
+                match k {
+                    1 => format!("({} : Int)", m[0][0]),
+                    2 => format!("((({} : Int) * ({} : Int)) - (({} : Int) * ({} : Int)))", m[0][0], m[1][1], m[0][1], m[1][0]),
+                    3 => {
+                        let mut parts = Vec::new();
+                        for col in 0..3 {
+                            let c1 = (col + 1) % 3;
+                            let c2 = (col + 2) % 3;
+                            parts.push(format!("(({} : Int) * ((({} : Int) * ({} : Int)) - (({} : Int) * ({} : Int))))",
+                                m[0][col], m[1][c1], m[2][c2], m[1][c2], m[2][c1]));
+                        }
+                        format!("({})", parts.join(" + "))
+                    }
+                    4 => {
+                        let mut parts = Vec::new();
+                        for col in 0..4 {
+                            let mut sub = Vec::new();
+                            for r in 1..4 {
+                                let mut row = Vec::new();
+                                for c in 0..4 { if c != col { row.push(m[r][c]); } }
+                                sub.push(row);
+                            }
+                            let sub_e = lean_det_expr(&sub, 3);
+                            let sign = if col % 2 == 0 { "" } else { "-" };
+                            parts.push(format!("{}((({} : Int) * {}))", sign, m[0][col], sub_e));
+                        }
+                        format!("({})", parts.join(" + "))
+                    }
+                    _ => "0".to_string(),
+                }
+            }
+            for k in 1..=n {
+                let expr = lean_det_expr(mat, k);
+                out.push_str(&format!("theorem {}_minor{}_s{} : {} > 0 := by decide\n", safe, k, idx + 1, expr));
+                emitted += 1;
+            }
+            out.push('\n');
         } else {
             out.push_str(&format!("-- [{}] {}: {}\n", s.id, s.rule, s.summary));
         }

@@ -1,0 +1,171 @@
+// Vexil-Science v3.2 — Frontier Benchmark #5 (Chaos Theory / Smale's 14th Problem)
+// Lorenz-63 Strange Attractor: Coupled 6D Trajectory + Tangent-Space Variational RK4
+// computing the Maximal Lyapunov Exponent lambda_1(rho, sigma, beta) via Benettin renormalization.
+
+unit Hz = 1.0 / s;
+
+// Exact constant phase-space divergence contraction: div(f) = -(sigma + 1 + beta)
+// For classical (sigma=10, beta=8/3): 3*div(f) + 41 == 0
+law lorenz_divergence_contraction(sigma: float, beta: float, div_val: float) {
+    div_val + sigma + 1.0 + beta == 0.0;
+}
+
+fn lor_dx(x: float, y: float, sigma: float) -> float {
+    return sigma * (y - x);
+}
+
+fn lor_dy(x: float, y: float, z: float, rho: float) -> float {
+    return x * (rho - z) - y;
+}
+
+fn lor_dz(x: float, y: float, z: float, beta: float) -> float {
+    return x * y - beta * z;
+}
+
+fn tan_du(u: float, v: float, sigma: float) -> float {
+    return sigma * (v - u);
+}
+
+fn tan_dv(x: float, z: float, u: float, v: float, w: float, rho: float) -> float {
+    return (rho - z) * u - v - x * w;
+}
+
+fn tan_dw(x: float, y: float, u: float, v: float, w: float, beta: float) -> float {
+    return y * u + x * v - beta * w;
+}
+
+// Computes the Maximal Lyapunov Exponent (MLE) lambda_1 for Lorenz-63 at (sigma, rho, beta)
+// using coupled 6D RK4 + Benettin tangent renormalization every `renorm_every` steps.
+fn lorenz_max_lyapunov(
+    sigma: float,
+    rho: float,
+    beta: float,
+    dt: float,
+    warmup_steps: int,
+    meas_steps: int,
+    renorm_every: int
+) -> float
+    pre(sigma > 0.0)
+    pre(rho > 0.0)
+    pre(beta > 0.0)
+    pre(dt > 0.0)
+    pre(warmup_steps >= 10)
+    pre(meas_steps >= 100)
+    pre(renorm_every >= 1)
+{
+    mut x: float = 1.0;
+    mut y: float = 1.0;
+    mut z: float = 1.0;
+    let h2: float = 0.5 * dt;
+    let dt6: float = dt / 6.0;
+
+    mut w: int = 0;
+    while w < warmup_steps {
+        let k1x: float = lor_dx(x, y, sigma);
+        let k1y: float = lor_dy(x, y, z, rho);
+        let k1z: float = lor_dz(x, y, z, beta);
+
+        let x2: float = x + h2 * k1x;
+        let y2: float = y + h2 * k1y;
+        let z2: float = z + h2 * k1z;
+        let k2x: float = lor_dx(x2, y2, sigma);
+        let k2y: float = lor_dy(x2, y2, z2, rho);
+        let k2z: float = lor_dz(x2, y2, z2, beta);
+
+        let x3: float = x + h2 * k2x;
+        let y3: float = y + h2 * k2y;
+        let z3: float = z + h2 * k2z;
+        let k3x: float = lor_dx(x3, y3, sigma);
+        let k3y: float = lor_dy(x3, y3, z3, rho);
+        let k3z: float = lor_dz(x3, y3, z3, beta);
+
+        let x4: float = x + dt * k3x;
+        let y4: float = y + dt * k3y;
+        let z4: float = z + dt * k3z;
+        let k4x: float = lor_dx(x4, y4, sigma);
+        let k4y: float = lor_dy(x4, y4, z4, rho);
+        let k4z: float = lor_dz(x4, y4, z4, beta);
+
+        x = x + dt6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+        y = y + dt6 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y);
+        z = z + dt6 * (k1z + 2.0 * k2z + 2.0 * k3z + k4z);
+        w = w + 1;
+    }
+
+    mut u: float = 1.0;
+    mut v: float = 0.0;
+    mut q: float = 0.0;
+    mut sum_log: float = 0.0;
+
+    mut i: int = 0;
+    mut since_renorm: int = 0;
+    while i < meas_steps {
+        let k1x: float = lor_dx(x, y, sigma);
+        let k1y: float = lor_dy(x, y, z, rho);
+        let k1z: float = lor_dz(x, y, z, beta);
+        let k1u: float = tan_du(u, v, sigma);
+        let k1v: float = tan_dv(x, z, u, v, q, rho);
+        let k1q: float = tan_dw(x, y, u, v, q, beta);
+
+        let x2: float = x + h2 * k1x;
+        let y2: float = y + h2 * k1y;
+        let z2: float = z + h2 * k1z;
+        let u2: float = u + h2 * k1u;
+        let v2: float = v + h2 * k1v;
+        let q2: float = q + h2 * k1q;
+        let k2x: float = lor_dx(x2, y2, sigma);
+        let k2y: float = lor_dy(x2, y2, z2, rho);
+        let k2z: float = lor_dz(x2, y2, z2, beta);
+        let k2u: float = tan_du(u2, v2, sigma);
+        let k2v: float = tan_dv(x2, z2, u2, v2, q2, rho);
+        let k2q: float = tan_dw(x2, y2, u2, v2, q2, beta);
+
+        let x3: float = x + h2 * k2x;
+        let y3: float = y + h2 * k2y;
+        let z3: float = z + h2 * k2z;
+        let u3: float = u + h2 * k2u;
+        let v3: float = v + h2 * k2v;
+        let q3: float = q + h2 * k2q;
+        let k3x: float = lor_dx(x3, y3, sigma);
+        let k3y: float = lor_dy(x3, y3, z3, rho);
+        let k3z: float = lor_dz(x3, y3, z3, beta);
+        let k3u: float = tan_du(u3, v3, sigma);
+        let k3v: float = tan_dv(x3, z3, u3, v3, q3, rho);
+        let k3q: float = tan_dw(x3, y3, u3, v3, q3, beta);
+
+        let x4: float = x + dt * k3x;
+        let y4: float = y + dt * k3y;
+        let z4: float = z + dt * k3z;
+        let u4: float = u + dt * k3u;
+        let v4: float = v + dt * k3v;
+        let q4: float = q + dt * k3q;
+        let k4x: float = lor_dx(x4, y4, sigma);
+        let k4y: float = lor_dy(x4, y4, z4, rho);
+        let k4z: float = lor_dz(x4, y4, z4, beta);
+        let k4u: float = tan_du(u4, v4, sigma);
+        let k4v: float = tan_dv(x4, z4, u4, v4, q4, rho);
+        let k4q: float = tan_dw(x4, y4, u4, v4, q4, beta);
+
+        x = x + dt6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+        y = y + dt6 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y);
+        z = z + dt6 * (k1z + 2.0 * k2z + 2.0 * k3z + k4z);
+        u = u + dt6 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);
+        v = v + dt6 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+        q = q + dt6 * (k1q + 2.0 * k2q + 2.0 * k3q + k4q);
+
+        since_renorm = since_renorm + 1;
+        if since_renorm >= renorm_every {
+            let nrm: float = sqrt(u * u + v * v + q * q);
+            if nrm > 0.0 {
+                sum_log = sum_log + log(nrm);
+                u = u / nrm;
+                v = v / nrm;
+                q = q / nrm;
+            }
+            since_renorm = 0;
+        }
+        i = i + 1;
+    }
+
+    return sum_log / (dt * int_to_float(meas_steps));
+}
