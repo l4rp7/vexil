@@ -1406,6 +1406,7 @@ if (imports.length !== 0) {
 const inst = new WebAssembly.Instance(mod, {});
 const ex = inst.exports;
 const fb = ex.render_demo(4n, 4n, 1.5707963267948966);
+if (Number(fb) < 128) { console.error('fb_alloc returned low/null ptr:', fb); process.exit(3); }
 const p0 = ex.read_px(fb, 0n);
 const p1 = ex.read_px(fb, 1n);
 const mem = new Uint8ClampedArray(ex.memory.buffer, Number(fb), 8);

@@ -576,6 +576,8 @@ struct HelperNeeds {
     need_assert_fail: bool,
     need_sin: bool,
     need_fb_alloc: bool,
+    need_fb_set_px: bool,
+    need_fb_get_px: bool,
 }
 
 impl HelperNeeds {
@@ -680,6 +682,8 @@ struct HelperIndices {
     float_to_str: Option<u32>,
     sin: Option<u32>,
     fb_alloc: Option<u32>,
+    fb_set_px: Option<u32>,
+    fb_get_px: Option<u32>,
     list_new: Option<u32>,
     alloc_buf: Option<u32>,
     free_buf: Option<u32>,
@@ -1956,8 +1960,13 @@ fn scan_expr_needs(
                     needs.uses_heap = true;
                     needs.need_fb_alloc = true;
                 }
-                "fb_set_px" | "fb_get_px" => {
+                "fb_set_px" => {
                     needs.needs_memory = true;
+                    needs.need_fb_set_px = true;
+                }
+                "fb_get_px" => {
+                    needs.needs_memory = true;
+                    needs.need_fb_get_px = true;
                 }
                 "now_ms" => {
                     needs.uses_wasi_clock = true;
@@ -2591,6 +2600,18 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
         next_fn_idx += 1;
         helper_plan.push(("fb_alloc", ty));
     }
+    if needs.need_fb_set_px {
+        let ty = types.intern(vec![0x7e, 0x7e, 0x7e], vec![]);
+        helpers.fb_set_px = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("fb_set_px", ty));
+    }
+    if needs.need_fb_get_px {
+        let ty = types.intern(vec![0x7e, 0x7e], vec![0x7e]);
+        helpers.fb_get_px = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("fb_get_px", ty));
+    }
     if needs.need_list_new {
         let ty = types.intern(vec![0x7f], vec![0x7f]);
         helpers.list_new = Some(next_fn_idx);
@@ -2706,6 +2727,8 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
             "float_to_str" => build_helper_float_to_str(helpers.alloc.unwrap(), &pool),
             "sin" => build_helper_sin(),
             "fb_alloc" => build_helper_fb_alloc(helpers.alloc.unwrap()),
+            "fb_set_px" => build_helper_fb_set_px(),
+            "fb_get_px" => build_helper_fb_get_px(),
             "list_new" => build_helper_list_new(helpers.alloc.unwrap()),
             "alloc_buf" => build_helper_alloc_buf(helpers.alloc.unwrap()),
             "free_buf" => build_helper_free_buf(),
@@ -4189,18 +4212,18 @@ fn build_helper_fb_alloc(alloc_idx: u32) -> Vec<u8> {
     // guard: if w <= 0 || h <= 0 || w > 8192 || h > 8192 { return 0; }
     emit_local_get(0, &mut b);
     emit_i64_const(0, &mut b);
-    b.push(0x55); // i64.le_s
+    b.push(0x57); // i64.le_s
     emit_local_get(1, &mut b);
     emit_i64_const(0, &mut b);
-    b.push(0x55); // i64.le_s
+    b.push(0x57); // i64.le_s
     b.push(0x72); // i32.or
     emit_local_get(0, &mut b);
     emit_i64_const(8192, &mut b);
-    b.push(0x54); // i64.gt_s
+    b.push(0x55); // i64.gt_s
     b.push(0x72); // i32.or
     emit_local_get(1, &mut b);
     emit_i64_const(8192, &mut b);
-    b.push(0x54); // i64.gt_s
+    b.push(0x55); // i64.gt_s
     b.push(0x72); // i32.or
     b.push(0x04); // if
     b.push(0x40); // void
@@ -4220,6 +4243,70 @@ fn build_helper_fb_alloc(alloc_idx: u32) -> Vec<u8> {
 
     emit_local_get(2, &mut b);
     emit_call(alloc_idx, &mut b);
+    b.push(0xad); // i64.extend_i32_u
+    b.push(0x0b); // end
+    b
+}
+
+
+/// Safe linear-memory pixel write: traps if `fb < 128` or `idx < 0`.
+fn build_helper_fb_set_px() -> Vec<u8> {
+    // param 0: fb (i64), param 1: idx (i64), param 2: rgba (i64)
+    let mut b = Vec::new();
+    encode_u32_leb(0, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(128, &mut b);
+    b.push(0x53); // i64.lt_s
+    emit_local_get(1, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x53); // i64.lt_s
+    b.push(0x72); // i32.or
+    b.push(0x04); // if
+    b.push(0x40); // void
+    b.push(0x00); // unreachable
+    b.push(0x0b); // end
+
+    emit_local_get(0, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    emit_local_get(1, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    emit_i32_const(2, &mut b);
+    b.push(0x74); // i32.shl
+    b.push(0x6a); // i32.add
+    emit_local_get(2, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    b.push(0x36); // i32.store
+    emit_memarg(2, 0, &mut b);
+    b.push(0x0b); // end
+    b
+}
+
+/// Safe linear-memory pixel read: traps if `fb < 128` or `idx < 0`.
+fn build_helper_fb_get_px() -> Vec<u8> {
+    // param 0: fb (i64), param 1: idx (i64) -> i64
+    let mut b = Vec::new();
+    encode_u32_leb(0, &mut b);
+    emit_local_get(0, &mut b);
+    emit_i64_const(128, &mut b);
+    b.push(0x53); // i64.lt_s
+    emit_local_get(1, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x53); // i64.lt_s
+    b.push(0x72); // i32.or
+    b.push(0x04); // if
+    b.push(0x40); // void
+    b.push(0x00); // unreachable
+    b.push(0x0b); // end
+
+    emit_local_get(0, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    emit_local_get(1, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    emit_i32_const(2, &mut b);
+    b.push(0x74); // i32.shl
+    b.push(0x6a); // i32.add
+    b.push(0x28); // i32.load
+    emit_memarg(2, 0, &mut b);
     b.push(0xad); // i64.extend_i32_u
     b.push(0x0b); // end
     b
@@ -7436,28 +7523,14 @@ impl FuncEmitter {
                 }
                 "fb_set_px" => {
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0xa7); // i32.wrap_i64 (fb base ptr)
                     self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0xa7); // i32.wrap_i64 (pixel idx)
-                    emit_i32_const(2, &mut self.ops);
-                    self.ops.push(0x74); // i32.shl (* 4 bytes)
-                    self.ops.push(0x6a); // i32.add
                     self.emit_expr(&args[2], fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0xa7); // i32.wrap_i64 (packed 0xAABBGGRR)
-                    self.ops.push(0x36); // i32.store
-                    emit_memarg(2, 0, &mut self.ops);
+                    emit_call(helpers.fb_set_px.ok_or("missing fb_set_px helper")?, &mut self.ops);
                 }
                 "fb_get_px" => {
                     self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0xa7); // i32.wrap_i64
                     self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
-                    self.ops.push(0xa7); // i32.wrap_i64
-                    emit_i32_const(2, &mut self.ops);
-                    self.ops.push(0x74); // i32.shl
-                    self.ops.push(0x6a); // i32.add
-                    self.ops.push(0x28); // i32.load
-                    emit_memarg(2, 0, &mut self.ops);
-                    self.ops.push(0xad); // i64.extend_i32_u
+                    emit_call(helpers.fb_get_px.ok_or("missing fb_get_px helper")?, &mut self.ops);
                 }
                 "now_ms" => {
                     let clk = helpers.clock_time_get.ok_or("missing clock_time_get import")?;
@@ -7771,6 +7844,9 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                         return Err(format!("invalid functype form 0x{:02x}", form));
                     }
                     let pn = sr.read_u32_leb()?;
+                    if (pn as usize) > sr.remaining() {
+                        return Err(format!("type param count {} exceeds section bytes", pn));
+                    }
                     let mut params = Vec::with_capacity(pn as usize);
                     for _ in 0..pn {
                         let vt = sr.read_byte()?;
@@ -7780,6 +7856,9 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                         params.push(vt);
                     }
                     let rn = sr.read_u32_leb()?;
+                    if (rn as usize) > sr.remaining() {
+                        return Err(format!("type result count {} exceeds section bytes", rn));
+                    }
                     let mut results = Vec::with_capacity(rn as usize);
                     for _ in 0..rn {
                         let vt = sr.read_byte()?;
@@ -7881,6 +7960,12 @@ pub fn validate_wasm_binary(bytes: &[u8]) -> Result<(), String> {
                                 return Err(format!("global init i64.const mismatches valtype 0x{:02x}", vt));
                             }
                             let _ = sr.read_i64_sleb()?;
+                        }
+                        0x43 => {
+                            if vt != 0x7d {
+                                return Err(format!("global init f32.const mismatches valtype 0x{:02x}", vt));
+                            }
+                            let _ = sr.read_bytes(4)?;
                         }
                         0x44 => {
                             if vt != 0x7c {

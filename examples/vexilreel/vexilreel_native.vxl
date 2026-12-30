@@ -1,0 +1,170 @@
+// VexilReel Native C11 (-O3) Deterministic Video + Audio Renderer
+// Renders 30 binary PPM P6 frames (320x180) + 1.0s 22050Hz 16-bit PCM WAV synth chord.
+
+fn clamp_byte(v: int) -> int {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+fn push_u16_le(mut out: List<int>, v: int) -> List<int> {
+    out = list_push(out, v % 256);
+    out = list_push(out, (v / 256) % 256);
+    return out;
+}
+
+fn push_u32_le(mut out: List<int>, v: int) -> List<int> {
+    out = list_push(out, v % 256);
+    out = list_push(out, (v / 256) % 256);
+    out = list_push(out, (v / 65536) % 256);
+    out = list_push(out, (v / 16777216) % 256);
+    return out;
+}
+
+fn render_plasma_frame(fb: int, w: int, h: int, frame: int) -> int {
+    let t: float = int_to_float(frame) * 0.06;
+    let wf: float = int_to_float(w);
+    let hf: float = int_to_float(h);
+    let cx1: float = 0.5 + 0.30 * cos(t * 1.1);
+    let cy1: float = 0.5 + 0.28 * sin(t * 0.9);
+    let cx2: float = 0.5 + 0.32 * cos(t * 0.7 + 2.1);
+    let cy2: float = 0.5 + 0.26 * sin(t * 1.3 + 1.0);
+    let cx3: float = 0.5 + 0.25 * cos(t * 1.5 + 4.2);
+    let cy3: float = 0.5 + 0.30 * sin(t * 0.8 + 3.1);
+
+    let mut center_px: int = 0;
+    let mut y: int = 0;
+    while y < h {
+        let v: float = int_to_float(y) / hf;
+        let row_off: int = y * w;
+        let mut x: int = 0;
+        while x < w {
+            let u: float = int_to_float(x) / wf;
+            let p1: float = sin(u * 8.0 + t * 1.4);
+            let p2: float = cos(v * 7.0 - t * 1.1);
+            let p3: float = sin((u + v) * 6.0 + t * 0.9);
+            let dx1: float = (u - cx1) * 1.777;
+            let dy1: float = v - cy1;
+            let d1: float = sqrt(dx1 * dx1 + dy1 * dy1 + 0.002);
+            let dx2: float = (u - cx2) * 1.777;
+            let dy2: float = v - cy2;
+            let d2: float = sqrt(dx2 * dx2 + dy2 * dy2 + 0.002);
+            let dx3: float = (u - cx3) * 1.777;
+            let dy3: float = v - cy3;
+            let d3: float = sqrt(dx3 * dx3 + dy3 * dy3 + 0.002);
+
+            let glow1: float = 0.14 / d1;
+            let glow2: float = 0.13 / d2;
+            let glow3: float = 0.12 / d3;
+            let ring: float = fabs(sin(d1 * 28.0 - t * 4.0));
+
+            let rf: float = (0.12 + 0.18 * (p1 + 1.0) * 0.5 + glow1 * 0.95 + glow3 * 0.45) * 255.0;
+            let gf: float = (0.10 + 0.22 * (p2 + 1.0) * 0.5 + glow2 * 0.85 + ring * 0.12) * 255.0;
+            let bf: float = (0.24 + 0.28 * (p3 + 1.0) * 0.5 + glow3 * 1.05 + glow1 * 0.35) * 255.0;
+
+            let r: int = clamp_byte(float_to_int(floor(rf)));
+            let g: int = clamp_byte(float_to_int(floor(gf)));
+            let b: int = clamp_byte(float_to_int(floor(bf)));
+            let rgba: int = 4278190080 + b * 65536 + g * 256 + r;
+            fb_set_px(fb, row_off + x, rgba);
+            if x == w / 2 && y == h / 2 {
+                center_px = rgba;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return center_px;
+}
+
+fn synth_wav(path: str) -> int @[fs] {
+    let sr: int = 22050;
+    let num_samples: int = 22050;
+    let data_bytes: int = num_samples * 2;
+    let riff_size: int = 36 + data_bytes;
+
+    // RIFF header + fmt chunk + data chunk
+    let mut wav: List<int> = [82, 73, 70, 70];
+    wav = push_u32_le(wav, riff_size);
+    // WAVEfmt 
+    wav = list_push(wav, 87);
+    wav = list_push(wav, 65);
+    wav = list_push(wav, 86);
+    wav = list_push(wav, 69);
+    wav = list_push(wav, 102);
+    wav = list_push(wav, 109);
+    wav = list_push(wav, 116);
+    wav = list_push(wav, 32);
+    wav = push_u32_le(wav, 16);
+    wav = push_u16_le(wav, 1);
+    wav = push_u16_le(wav, 1);
+    wav = push_u32_le(wav, sr);
+    wav = push_u32_le(wav, sr * 2);
+    wav = push_u16_le(wav, 2);
+    wav = push_u16_le(wav, 16);
+    // data
+    wav = list_push(wav, 100);
+    wav = list_push(wav, 97);
+    wav = list_push(wav, 116);
+    wav = list_push(wav, 97);
+    wav = push_u32_le(wav, data_bytes);
+
+    let tau: float = 6.283185307179586;
+    let srf: float = int_to_float(sr);
+    let mut i: int = 0;
+    while i < num_samples {
+        let sec: float = int_to_float(i) / srf;
+        let env: float = fmin(1.0, sec * 8.0) * fmin(1.0, (1.0 - sec) * 6.0);
+        let sig: float = 0.35 * sin(tau * 110.0 * sec)
+            + 0.25 * sin(tau * 220.0 * sec)
+            + 0.20 * sin(tau * 329.63 * sec)
+            + 0.15 * sin(tau * 440.0 * sec);
+        let mut s16: int = float_to_int(sig * env * 24000.0);
+        if s16 < 0 {
+            s16 = 65536 + s16;
+        }
+        wav = push_u16_le(wav, s16);
+        i = i + 1;
+    }
+    return fs_write_bytes(path, wav);
+}
+
+fn pad2(n: int) -> str {
+    if n < 10 {
+        return str_concat("0", int_to_str(n));
+    }
+    return int_to_str(n);
+}
+
+fn main() -> int @[io, fs, clock] {
+    let w: int = 320;
+    let h: int = 180;
+    let frames: int = 30;
+    let fb: int = fb_alloc(w, h);
+    let t0: int = now_ms();
+    let mut f0_center: int = 0;
+    let mut f: int = 0;
+    while f < frames {
+        let c: int = render_plasma_frame(fb, w, h, f);
+        if f == 0 {
+            f0_center = c;
+        }
+        let path: str = str_concat(str_concat("/tmp/vexilreel_out/frame_", pad2(f)), ".ppm");
+        let _w: int = fb_write_ppm(path, fb, w, h);
+        f = f + 1;
+    }
+    let t1: int = now_ms();
+    let wav_bytes: int = synth_wav("/tmp/vexilreel_out/soundtrack.wav");
+    let t2: int = now_ms();
+
+    println(str_concat("VEXILREEL_FRAMES=", int_to_str(frames)));
+    println(str_concat("VEXILREEL_RENDER_MS=", int_to_str(t1 - t0)));
+    println(str_concat("VEXILREEL_WAV_BYTES=", int_to_str(wav_bytes)));
+    println(str_concat("VEXILREEL_WAV_MS=", int_to_str(t2 - t1)));
+    println(str_concat("VEXILREEL_F0_CENTER=", int_to_str(f0_center)));
+    return 0;
+}

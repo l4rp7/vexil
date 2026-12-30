@@ -624,7 +624,7 @@ fn builtin_fn_sigs() -> HashMap<String, FnSig> {
     // v2.1 [G03] Mockable clock & fs test handlers
     fn_sigs.insert("clock_mock_set".into(), FnSig {
         params: vec![("ms".into(), Ownership::Let, Ty::Int)],
-        effects: HashSet::new(),
+        effects: ["clock".to_string()].into_iter().collect(),
         ret_ty: Ty::Void,
     });
     fn_sigs.insert("fs_mock_register".into(), FnSig {
@@ -632,7 +632,7 @@ fn builtin_fn_sigs() -> HashMap<String, FnSig> {
             ("path".into(), Ownership::Let, Ty::Str),
             ("data".into(), Ownership::Let, Ty::Str),
         ],
-        effects: HashSet::new(),
+        effects: ["fs".to_string()].into_iter().collect(),
         ret_ty: Ty::Int,
     });
     // v2.1 [G01] Pure float math builtins

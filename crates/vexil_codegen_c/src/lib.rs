@@ -2446,8 +2446,8 @@ VXL_MAYBE_UNUSED static inline int64_t vxl_fb_get_px(int64_t fb, int64_t idx) {
 VXL_MAYBE_UNUSED static inline int64_t vxl_fb_write_ppm(const char* path, int64_t fb, int64_t w, int64_t h) {
   if (!path || fb < 1LL || (size_t)fb > VXL_FB_MAX || w <= 0LL || h <= 0LL) { return -1LL; }
   vxl_fb_slot* s = &g_vxl_fbs[(size_t)(fb - 1LL)];
+  if (!s->px || (size_t)w > s->count / (size_t)h) { return -1LL; }
   size_t n = (size_t)w * (size_t)h;
-  if (!s->px || n > s->count) { return -1LL; }
   FILE* f = fopen(path, "wb");
   if (!f) { return -1LL; }
   int hdr = fprintf(f, "P6\n%lld %lld\n255\n", (long long)w, (long long)h);

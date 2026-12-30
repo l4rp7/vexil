@@ -1,0 +1,124 @@
+// VexilReel Standalone Browser WASM Engine (Zero JS Imports, Zero-Copy Linear-Memory RGBA)
+// Compile: vexil build examples/vexilreel/vexilreel_wasm.vxl --target wasm --out vexilreel.wasm
+// Exports: init_canvas(w, h) -> fb_ptr, render_frame(fb, w, h, frame, mode) -> checksum, memory
+
+fn clamp_byte(v: int) -> int {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+fn init_canvas(w: int, h: int) -> int {
+    return fb_alloc(w, h);
+}
+
+fn render_frame(fb: int, w: int, h: int, frame: int, mode: int) -> int {
+    let t: float = int_to_float(frame) * 0.06;
+    let wf: float = int_to_float(w);
+    let hf: float = int_to_float(h);
+    let cx1: float = 0.5 + 0.30 * cos(t * 1.1);
+    let cy1: float = 0.5 + 0.28 * sin(t * 0.9);
+    let cx2: float = 0.5 + 0.32 * cos(t * 0.7 + 2.1);
+    let cy2: float = 0.5 + 0.26 * sin(t * 1.3 + 1.0);
+    let cx3: float = 0.5 + 0.25 * cos(t * 1.5 + 4.2);
+    let cy3: float = 0.5 + 0.30 * sin(t * 0.8 + 3.1);
+
+    let mut checksum: int = 0;
+    let mut y: int = 0;
+    while y < h {
+        let v: float = int_to_float(y) / hf;
+        let row_off: int = y * w;
+        let mut x: int = 0;
+        while x < w {
+            let u: float = int_to_float(x) / wf;
+            let mut rf: float = 0.0;
+            let mut gf: float = 0.0;
+            let mut bf: float = 0.0;
+
+            if mode == 0 {
+                // Scene 0: Vexil Orbital Plasma + 3 Luminous Metaball Orbs
+                let p1: float = sin(u * 8.0 + t * 1.4);
+                let p2: float = cos(v * 7.0 - t * 1.1);
+                let p3: float = sin((u + v) * 6.0 + t * 0.9);
+                let dx1: float = (u - cx1) * 1.777;
+                let dy1: float = v - cy1;
+                let d1: float = sqrt(dx1 * dx1 + dy1 * dy1 + 0.002);
+                let dx2: float = (u - cx2) * 1.777;
+                let dy2: float = v - cy2;
+                let d2: float = sqrt(dx2 * dx2 + dy2 * dy2 + 0.002);
+                let dx3: float = (u - cx3) * 1.777;
+                let dy3: float = v - cy3;
+                let d3: float = sqrt(dx3 * dx3 + dy3 * dy3 + 0.002);
+
+                let glow1: float = 0.14 / d1;
+                let glow2: float = 0.13 / d2;
+                let glow3: float = 0.12 / d3;
+                let ring: float = fabs(sin(d1 * 28.0 - t * 4.0));
+
+                rf = (0.12 + 0.18 * (p1 + 1.0) * 0.5 + glow1 * 0.95 + glow3 * 0.45) * 255.0;
+                gf = (0.10 + 0.22 * (p2 + 1.0) * 0.5 + glow2 * 0.85 + ring * 0.12) * 255.0;
+                bf = (0.24 + 0.28 * (p3 + 1.0) * 0.5 + glow3 * 1.05 + glow1 * 0.35) * 255.0;
+            } else {
+                if mode == 1 {
+                    // Scene 1: Neon Polar Interference Tunnel
+                    let dx: float = (u - 0.5) * 1.777;
+                    let dy: float = v - 0.5;
+                    let dist: float = sqrt(dx * dx + dy * dy + 0.001);
+                    let w1: float = sin(16.0 / (dist + 0.18) - t * 5.0);
+                    let w2: float = cos(dx * 14.0 + t * 2.0) * sin(dy * 14.0 - t * 2.0);
+                    let vig: float = fmin(1.0, dist * 1.8);
+                    rf = (0.15 + 0.55 * fabs(w1) + 0.25 * (w2 + 1.0) * 0.5) * vig * 255.0;
+                    gf = (0.20 + 0.65 * fabs(sin(dist * 24.0 - t * 4.0))) * vig * 255.0;
+                    bf = (0.35 + 0.60 * fabs(cos(12.0 / (dist + 0.22) - t * 3.5))) * 255.0;
+                } else {
+                    // Scene 2: Cyber Horizon Synthwave Grid
+                    let hor: float = 0.46 + 0.04 * sin(t * 0.8);
+                    if v < hor {
+                        let sky: float = v / hor;
+                        let sdx: float = (u - 0.5) * 1.777;
+                        let sdy: float = v - (hor - 0.16);
+                        let sd: float = sqrt(sdx * sdx + sdy * sdy);
+                        if sd < 0.15 {
+                            let band: float = sin(v * 95.0 - t * 3.0);
+                            rf = 255.0;
+                            gf = (210.0 - sky * 140.0) * (0.75 + 0.25 * fabs(band));
+                            bf = 65.0 + sky * 80.0;
+                        } else {
+                            rf = (20.0 + sky * 140.0);
+                            gf = (12.0 + sky * 42.0);
+                            bf = (55.0 + sky * 135.0);
+                        }
+                    } else {
+                        let depth: float = 1.0 / (v - hor + 0.035);
+                        let gx: float = fabs(sin((u - 0.5) * depth * 4.5));
+                        let gz: float = fabs(sin(depth * 2.8 - t * 4.5));
+                        let line: float = fmax(
+                            fmax(0.0, (gx - 0.92) * 12.5),
+                            fmax(0.0, (gz - 0.92) * 12.5)
+                        );
+                        let fade: float = fmin(1.0, (v - hor) * 3.2);
+                        rf = (18.0 + line * 225.0) * fade;
+                        gf = (10.0 + line * 95.0) * fade;
+                        bf = (42.0 + line * 245.0) * fade;
+                    }
+                }
+            }
+
+            let r: int = clamp_byte(float_to_int(floor(rf)));
+            let g: int = clamp_byte(float_to_int(floor(gf)));
+            let b: int = clamp_byte(float_to_int(floor(bf)));
+            let rgba: int = 4278190080 + b * 65536 + g * 256 + r;
+            fb_set_px(fb, row_off + x, rgba);
+            if x == w / 2 && y == h / 2 {
+                checksum = rgba;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return checksum;
+}

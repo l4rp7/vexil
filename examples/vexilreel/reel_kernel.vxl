@@ -1,0 +1,42 @@
+// VexilReel Formally Verified Safety Kernel
+// Proved statically by `vexil verify --cert-json` (vexil.proof_cert.v1).
+
+fn clamp_u8(v: int) -> int
+    post(result >= 0 && result <= 255)
+{
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+fn pixel_index(x: int, y: int, w: int) -> int
+    pre(x >= 0 && y >= 0 && w > 0)
+    post(result >= 0)
+{
+    return y * w + x;
+}
+
+fn pack_rgba(r: int, g: int, b: int, a: int) -> int
+    pre(r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 255)
+    post(result >= 0)
+{
+    return a * 16777216 + b * 65536 + g * 256 + r;
+}
+
+fn safe_stride(w: int, h: int) -> int
+    pre(w > 0 && h > 0 && w <= 4096 && h <= 4096)
+    post(result >= 4)
+{
+    return w * h * 4;
+}
+
+fn main() -> int {
+    let idx: int = pixel_index(10, 20, 320);
+    let px: int = pack_rgba(clamp_u8(300), clamp_u8(128), clamp_u8(-5), 255);
+    let bytes: int = safe_stride(320, 180);
+    return idx + bytes + (px % 256);
+}
