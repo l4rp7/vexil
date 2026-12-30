@@ -448,8 +448,7 @@ fn empty_module() -> Module {
         enums: Vec::new(),
         impls: Vec::new(),
         functions: Vec::new(),
-        tests: Vec::new(),
-    }
+        tests: Vec::new(), units: Vec::new(), laws: Vec::new() }
 }
 
 fn join_decl_sources(decls: &[SessionDecl]) -> String {

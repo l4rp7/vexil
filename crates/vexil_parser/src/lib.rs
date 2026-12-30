@@ -167,7 +167,7 @@ impl<'a> Parser<'a> {
     fn sync_top(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Fn | TokenKind::Type | TokenKind::Enum | TokenKind::Impl | TokenKind::Test | TokenKind::Mod | TokenKind::Eof
+            TokenKind::Fn | TokenKind::Type | TokenKind::Enum | TokenKind::Impl | TokenKind::Test | TokenKind::Unit | TokenKind::Law | TokenKind::Mod | TokenKind::Eof
         ) {
             if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "import")
                 && matches!(self.peek_next().kind, TokenKind::StrLit(_))
@@ -252,6 +252,8 @@ impl<'a> Parser<'a> {
         let mut impls = Vec::new();
         let mut functions = Vec::new();
         let mut tests = Vec::new();
+        let mut units = Vec::new();
+        let mut laws = Vec::new();
 
         while self.peek().kind != TokenKind::Eof {
             let before = self.pos;
@@ -294,6 +296,16 @@ impl<'a> Parser<'a> {
                         tests.push(t);
                     }
                 }
+                TokenKind::Unit => {
+                    if let Some(u) = self.parse_unit_decl() {
+                        units.push(u);
+                    }
+                }
+                TokenKind::Law => {
+                    if let Some(l) = self.parse_law_decl() {
+                        laws.push(l);
+                    }
+                }
                 _ => {
                     let sp = self.peek().span;
                     self.errors.push(ParseError {
@@ -309,7 +321,149 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Module { name: module_name, structs, enums, impls, functions, tests }
+        Module { name: module_name, structs, enums, impls, functions, tests, units, laws }
+    }
+
+    fn parse_unit_decl(&mut self) -> Option<UnitDecl> {
+        let start = self.bump().span; // `unit`
+        let (name, _) = self.expect_ident("unit name");
+        self.expect(&TokenKind::Eq, "expected `=` after unit name");
+        let expr = self.parse_unit_expr()?;
+        let mut affine_offset = 0.0_f64;
+        if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            let sign = if matches!(self.bump().kind, TokenKind::Minus) { -1.0 } else { 1.0 };
+            let val = match self.peek().kind {
+                TokenKind::FloatLit(f) => { self.bump(); f }
+                TokenKind::IntLit(i) => { self.bump(); i as f64 }
+                _ => {
+                    let sp = self.peek().span;
+                    self.errors.push(ParseError {
+                        message: "expected numeric affine offset after `+`/`-` in unit declaration".into(),
+                        span: sp,
+                    });
+                    0.0
+                }
+            };
+            affine_offset = sign * val;
+        }
+        let end = self.expect(&TokenKind::Semi, "expected `;` after unit declaration");
+        Some(UnitDecl {
+            name,
+            expr,
+            affine_offset,
+            span: Span::merge(start, end),
+        })
+    }
+
+    fn parse_unit_expr(&mut self) -> Option<UnitExpr> {
+        let scale_opt = match self.peek().kind {
+            TokenKind::FloatLit(f) => {
+                self.bump();
+                self.expect(&TokenKind::Star, "expected `*` after scale factor in unit expression");
+                Some(f)
+            }
+            TokenKind::IntLit(i) => {
+                self.bump();
+                self.expect(&TokenKind::Star, "expected `*` after scale factor in unit expression");
+                Some(i as f64)
+            }
+            _ => None,
+        };
+        let mut lhs = self.parse_unit_term()?;
+        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash) {
+            let is_mul = matches!(self.bump().kind, TokenKind::Star);
+            let rhs = self.parse_unit_term()?;
+            lhs = if is_mul {
+                UnitExpr::Mul(Box::new(lhs), Box::new(rhs))
+            } else {
+                UnitExpr::Div(Box::new(lhs), Box::new(rhs))
+            };
+        }
+        if let Some(scale) = scale_opt {
+            Some(UnitExpr::Scale(scale, Box::new(lhs)))
+        } else {
+            Some(lhs)
+        }
+    }
+
+    fn parse_unit_term(&mut self) -> Option<UnitExpr> {
+        if matches!(self.peek().kind, TokenKind::LParen) {
+            self.bump();
+            let inner = self.parse_unit_expr()?;
+            self.expect(&TokenKind::RParen, "expected `)` in unit expression");
+            return Some(inner);
+        }
+        let (ident, _) = self.expect_ident("unit identifier");
+        if matches!(self.peek().kind, TokenKind::Caret) {
+            self.bump();
+            if matches!(self.peek().kind, TokenKind::LParen) {
+                self.bump();
+                let neg = if matches!(self.peek().kind, TokenKind::Minus) { self.bump(); true } else { false };
+                let num = match self.peek().kind {
+                    TokenKind::IntLit(v) => { self.bump(); if neg { -(v as i32) } else { v as i32 } }
+                    _ => {
+                        let sp = self.peek().span;
+                        self.errors.push(ParseError { message: "expected integer numerator in rational unit exponent".into(), span: sp });
+                        1
+                    }
+                };
+                self.expect(&TokenKind::Slash, "expected `/` in rational unit exponent");
+                let den = match self.peek().kind {
+                    TokenKind::IntLit(v) if v > 0 => { self.bump(); v as i32 }
+                    _ => {
+                        let sp = self.peek().span;
+                        self.errors.push(ParseError { message: "expected positive integer denominator in rational unit exponent".into(), span: sp });
+                        1
+                    }
+                };
+                self.expect(&TokenKind::RParen, "expected `)` after rational unit exponent");
+                return Some(UnitExpr::Pow(ident, num, den));
+            } else {
+                let neg = if matches!(self.peek().kind, TokenKind::Minus) { self.bump(); true } else { false };
+                let num = match self.peek().kind {
+                    TokenKind::IntLit(v) => { self.bump(); if neg { -(v as i32) } else { v as i32 } }
+                    _ => {
+                        let sp = self.peek().span;
+                        self.errors.push(ParseError { message: "expected integer exponent after `^`".into(), span: sp });
+                        1
+                    }
+                };
+                return Some(UnitExpr::Pow(ident, num, 1));
+            }
+        }
+        Some(UnitExpr::Base(ident))
+    }
+
+    fn parse_law_decl(&mut self) -> Option<LawDecl> {
+        let start = self.bump().span; // `law`
+        let (name, _) = self.expect_ident("law name");
+        self.expect(&TokenKind::LParen, "expected `(` after law name");
+        let mut params = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let pstart = self.peek().span;
+            let (pname, _) = self.expect_ident("parameter name");
+            self.expect(&TokenKind::Colon, "expected `:` in law parameter");
+            let ty = self.parse_type();
+            let pend = self.peek().span;
+            params.push(Param { name: pname, ownership: Ownership::Let, ty, span: Span::merge(pstart, pend) });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "expected `)` after law parameters");
+        let mut effects = Vec::new();
+        let mut _saw_pure = false;
+        if matches!(self.peek().kind, TokenKind::At) {
+            self.parse_effect_row(&mut effects, &mut _saw_pure);
+        }
+        let (body, end) = self.parse_block();
+        Some(LawDecl {
+            name,
+            params,
+            effects,
+            body,
+            span: Span::merge(start, end),
+        })
     }
 
     fn parse_struct(&mut self) -> Option<StructDecl> {

@@ -453,6 +453,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "small_add".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -496,6 +498,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "huge_ood_fn".into(), type_params: Vec::new(),
                 params: vec![],
@@ -525,6 +529,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "f".into(), type_params: Vec::new(),
                 params: vec![],
@@ -592,6 +598,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "f".into(), type_params: Vec::new(),
                 params: vec![],
@@ -652,6 +660,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "alg".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -718,6 +728,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "edge_div_mod".into(), type_params: Vec::new(),
                 params: vec![],
@@ -769,6 +781,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "impure_mul0".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -846,6 +860,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "v1_ir_features".into(), type_params: Vec::new(),
                 params: vec![

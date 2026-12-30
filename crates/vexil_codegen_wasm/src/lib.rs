@@ -8735,6 +8735,8 @@ mod tests {
             enums: vec![],
             tests: vec![],
             functions,
+            units: Vec::new(),
+            laws: Vec::new(),
         }
     }
 
@@ -9171,8 +9173,7 @@ mod tests {
                     }],
                     span: sp,
                 },
-            ],
-        };
+            ], units: Vec::new(), laws: Vec::new() };
         let bytes = emit_wasm(&m).expect("nested struct + enum wasm should succeed");
         validate_wasm_binary(&bytes).expect("struct+enum module must validate");
         assert!(bytes.windows(13).any(|w| w == b"__vexil_alloc"));

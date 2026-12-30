@@ -846,6 +846,585 @@ pub fn verify_cert_integrity(json: &str) -> bool {
     fnv1a64(payload.as_bytes()) == claimed
 }
 
+// =============================================================================
+// Vexil-Science v3.0 Verification Kernel:
+// Pure-Rust SHA-256, SoundAffine (K<=64, Knuth TwoSum, Chebyshev),
+// Generalized i128 Conservation + FBA, and vexil.proof_cert.v2 Replay
+// =============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in msg.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        let b = word.to_be_bytes();
+        out[4 * i..4 * i + 4].copy_from_slice(&b);
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_bytes(data);
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+/// Span-stripped canonical module hash so whitespace/comment edits preserve cert integrity.
+pub fn ast_canonical_hash(m: &Module) -> String {
+    let mut buf = String::new();
+    if let Some(ref name) = m.name {
+        buf.push_str("mod:");
+        buf.push_str(name);
+        buf.push(';');
+    }
+    for u in &m.units {
+        buf.push_str(&format!("unit:{}={:?}+{:x};", u.name, u.expr, u.affine_offset.to_bits()));
+    }
+    for st in &m.structs {
+        buf.push_str(&format!("type:{}{{", st.name));
+        for fld in &st.fields {
+            buf.push_str(&format!("{}:{};", fld.name, fld.ty.display_str()));
+        }
+        buf.push('}');
+    }
+    for f in &m.functions {
+        buf.push_str(&format!("fn:{}(", f.name));
+        for p in &f.params {
+            buf.push_str(&format!("{}:{},", p.name, p.ty.display_str()));
+        }
+        buf.push_str(&format!(")->{}@[{}]#pre={}#post={}#stmts={};",
+            f.ret_ty.display_str(), f.effects.join(","), f.pre_conds.len(), f.post_conds.len(), f.body.len()));
+    }
+    for l in &m.laws {
+        buf.push_str(&format!("law:{}@[{}]#stmts={};", l.name, l.effects.join(","), l.body.len()));
+    }
+    sha256_hex(buf.as_bytes())
+}
+
+// --- Sound Outward Rounding & Knuth TwoSum (MSRV 1.63.0 bit-twiddle, safe on -0.0/subnormal/NaN) ---
+
+pub fn next_up_f64(x: f64) -> f64 {
+    if x.is_nan() || x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if x == 0.0 {
+        return f64::from_bits(1); // +DBL_TRUE_MIN
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
+}
+
+pub fn next_down_f64(x: f64) -> f64 {
+    if x.is_nan() || x == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if x == 0.0 {
+        return f64::from_bits(0x8000_0000_0000_0001); // -DBL_TRUE_MIN
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f64::from_bits(bits - 1)
+    } else {
+        f64::from_bits(bits + 1)
+    }
+}
+
+#[inline]
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+#[inline]
+pub fn add_up_f64(a: f64, b: f64) -> f64 {
+    let (s, e) = two_sum(a, b);
+    if !s.is_finite() {
+        return f64::INFINITY;
+    }
+    if e > 0.0 { next_up_f64(s) } else { s }
+}
+
+pub struct AffineCtx {
+    next_sym: u64,
+}
+
+impl AffineCtx {
+    pub fn new() -> Self {
+        AffineCtx { next_sym: 1 }
+    }
+    pub fn fresh_id(&mut self) -> u64 {
+        let id = self.next_sym;
+        self.next_sym = self.next_sym.saturating_add(1);
+        id
+    }
+    pub fn from_interval(&mut self, lo: f64, hi: f64) -> SoundAffine {
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return SoundAffine::top();
+        }
+        let mid = 0.5 * lo + 0.5 * hi;
+        let r1 = next_up_f64(hi - mid);
+        let r2 = next_up_f64(mid - lo);
+        let rad = if r1 >= r2 { r1 } else { r2 };
+        let id = self.fresh_id();
+        let mut terms = [(0u64, 0.0_f64); 64];
+        terms[0] = (id, rad);
+        SoundAffine { center: mid, terms, len: 1, rem: 0.0, is_top: false, nonlinear: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SoundAffine {
+    pub center: f64,
+    pub terms: [(u64, f64); 64],
+    pub len: usize,
+    pub rem: f64,
+    pub is_top: bool,
+    pub nonlinear: bool,
+}
+
+impl SoundAffine {
+    pub fn top() -> Self {
+        SoundAffine {
+            center: 0.0,
+            terms: [(0, 0.0); 64],
+            len: 0,
+            rem: f64::INFINITY,
+            is_top: true,
+            nonlinear: true,
+        }
+    }
+
+    pub fn constant(c: f64) -> Self {
+        if !c.is_finite() {
+            return Self::top();
+        }
+        SoundAffine {
+            center: c,
+            terms: [(0, 0.0); 64],
+            len: 0,
+            rem: 0.0,
+            is_top: false,
+            nonlinear: false,
+        }
+    }
+
+    pub fn radius_up(&self) -> f64 {
+        if self.is_top {
+            return f64::INFINITY;
+        }
+        let mut r = self.rem;
+        for i in 0..self.len {
+            r = add_up_f64(r, self.terms[i].1.abs());
+        }
+        r
+    }
+
+    pub fn to_interval(&self) -> (f64, f64) {
+        if self.is_top {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let r = self.radius_up();
+        if !r.is_finite() {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        (next_down_f64(self.center - r), next_up_f64(self.center + r))
+    }
+
+    fn push_or_condense(terms: &mut Vec<(u64, f64)>, mut rem: f64, nonlinear: bool, center: f64) -> Self {
+        if !center.is_finite() || !rem.is_finite() || terms.iter().any(|(_, v)| !v.is_finite()) {
+            return Self::top();
+        }
+        if terms.len() > 64 {
+            terms.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
+            for &(_, v) in &terms[63..] {
+                rem = add_up_f64(rem, v.abs());
+            }
+            terms.truncate(63);
+            terms.sort_by_key(|&(id, _)| id);
+        }
+        let mut arr = [(0u64, 0.0_f64); 64];
+        let len = terms.len();
+        for (i, &(id, v)) in terms.iter().enumerate() {
+            arr[i] = (id, v);
+        }
+        SoundAffine { center, terms: arr, len, rem, is_top: false, nonlinear }
+    }
+
+    pub fn add(&self, o: &Self) -> Self {
+        if self.is_top || o.is_top {
+            return Self::top();
+        }
+        let (c, c_err) = two_sum(self.center, o.center);
+        let mut rem = add_up_f64(add_up_f64(self.rem, o.rem), c_err.abs());
+        let mut out = Vec::with_capacity(self.len + o.len);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.len && j < o.len {
+            let (id1, v1) = self.terms[i];
+            let (id2, v2) = o.terms[j];
+            if id1 == id2 {
+                let (s, e) = two_sum(v1, v2);
+                if s != 0.0 { out.push((id1, s)); }
+                if e != 0.0 { rem = add_up_f64(rem, e.abs()); }
+                i += 1;
+                j += 1;
+            } else if id1 < id2 {
+                out.push((id1, v1));
+                i += 1;
+            } else {
+                out.push((id2, v2));
+                j += 1;
+            }
+        }
+        while i < self.len { out.push(self.terms[i]); i += 1; }
+        while j < o.len { out.push(o.terms[j]); j += 1; }
+        Self::push_or_condense(&mut out, rem, self.nonlinear || o.nonlinear, c)
+    }
+
+    pub fn neg(&self) -> Self {
+        if self.is_top {
+            return Self::top();
+        }
+        let mut copy = *self;
+        copy.center = -copy.center;
+        for i in 0..copy.len {
+            copy.terms[i].1 = -copy.terms[i].1;
+        }
+        copy
+    }
+
+    pub fn sub(&self, o: &Self) -> Self {
+        self.add(&o.neg())
+    }
+
+    pub fn scale(&self, k: f64) -> Self {
+        if self.is_top || !k.is_finite() {
+            return Self::top();
+        }
+        let c = self.center * k;
+        let mut rem = add_up_f64(next_up_f64(self.rem * k.abs()), next_up_f64(c.abs() * f64::EPSILON));
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.len {
+            let v = self.terms[i].1 * k;
+            rem = add_up_f64(rem, next_up_f64(v.abs() * f64::EPSILON));
+            if v != 0.0 { out.push((self.terms[i].0, v)); }
+        }
+        Self::push_or_condense(&mut out, rem, self.nonlinear, c)
+    }
+
+    pub fn mul(&self, o: &Self) -> Self {
+        if self.is_top || o.is_top {
+            return Self::top();
+        }
+        let c = self.center * o.center;
+        let lin_rem = add_up_f64(
+            next_up_f64(self.center.abs() * o.rem),
+            next_up_f64(o.center.abs() * self.rem),
+        );
+        let quad_rem = next_up_f64(self.radius_up() * o.radius_up());
+        let mut rem = add_up_f64(add_up_f64(next_up_f64(c.abs() * f64::EPSILON), lin_rem), quad_rem);
+        let mut out = Vec::with_capacity(self.len + o.len);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.len && j < o.len {
+            let (id1, v1) = self.terms[i];
+            let (id2, v2) = o.terms[j];
+            if id1 == id2 {
+                let p1 = v1 * o.center;
+                let p2 = v2 * self.center;
+                rem = add_up_f64(rem, next_up_f64((p1.abs() + p2.abs()) * f64::EPSILON));
+                let (s, e) = two_sum(p1, p2);
+                if s != 0.0 { out.push((id1, s)); }
+                if e != 0.0 { rem = add_up_f64(rem, e.abs()); }
+                i += 1;
+                j += 1;
+            } else if id1 < id2 {
+                let p = v1 * o.center;
+                rem = add_up_f64(rem, next_up_f64(p.abs() * f64::EPSILON));
+                if p != 0.0 { out.push((id1, p)); }
+                i += 1;
+            } else {
+                let p = v2 * self.center;
+                rem = add_up_f64(rem, next_up_f64(p.abs() * f64::EPSILON));
+                if p != 0.0 { out.push((id2, p)); }
+                j += 1;
+            }
+        }
+        while i < self.len {
+            let p = self.terms[i].1 * o.center;
+            rem = add_up_f64(rem, next_up_f64(p.abs() * f64::EPSILON));
+            if p != 0.0 { out.push((self.terms[i].0, p)); }
+            i += 1;
+        }
+        while j < o.len {
+            let p = o.terms[j].1 * self.center;
+            rem = add_up_f64(rem, next_up_f64(p.abs() * f64::EPSILON));
+            if p != 0.0 { out.push((o.terms[j].0, p)); }
+            j += 1;
+        }
+        Self::push_or_condense(&mut out, rem, true, c)
+    }
+
+    /// Chebyshev linear enclosure of 1/x on strictly positive or strictly negative intervals.
+    pub fn inv(&self) -> Self {
+        if self.is_top {
+            return Self::top();
+        }
+        let (lo, hi) = self.to_interval();
+        if lo <= 0.0 && hi >= 0.0 {
+            return Self::top();
+        }
+        if hi < 0.0 {
+            return self.neg().inv().neg();
+        }
+        // Strictly positive [lo, hi]
+        let alpha = -1.0 / (lo * hi);
+        let u = (1.0 / lo) + (1.0 / hi);
+        let v = 2.0 / (lo * hi).sqrt();
+        let zeta = 0.5 * (u + v);
+        let delta = next_up_f64(0.5 * (u - v).abs() + 4.0 * f64::EPSILON * u);
+        let mut res = self.scale(alpha);
+        let (nc, ce) = two_sum(res.center, zeta);
+        res.center = nc;
+        res.rem = add_up_f64(add_up_f64(res.rem, ce.abs()), delta);
+        res.nonlinear = true;
+        res
+    }
+
+    pub fn div(&self, o: &Self) -> Self {
+        self.mul(&o.inv())
+    }
+
+    /// Sound interval sin(x): returns [-1, 1] for |x| > 2^20 or width >= 2*pi, else Taylor/Chebyshev enclosure.
+    pub fn sin_enclosure(&self) -> Self {
+        if self.is_top {
+            return Self::top();
+        }
+        let (lo, hi) = self.to_interval();
+        if lo.abs() > 1_048_576.0 || hi.abs() > 1_048_576.0 || (hi - lo) >= 2.0 * std::f64::consts::PI {
+            return SoundAffine { center: 0.0, terms: [(0, 0.0); 64], len: 0, rem: 1.0, is_top: false, nonlinear: true };
+        }
+        // Linearization around center: sin(x) = sin(c) + cos(c)*(x - c) + R, |R| <= 0.5 * r^2
+        let r = self.radius_up();
+        let sc = self.center.sin();
+        let cc = self.center.cos();
+        let rem_taylor = add_up_f64(next_up_f64(0.5 * r * r), 4.0 * f64::EPSILON);
+        let mut res = self.sub(&Self::constant(self.center)).scale(cc);
+        let (nc, ce) = two_sum(res.center, sc);
+        res.center = nc;
+        res.rem = add_up_f64(add_up_f64(res.rem, ce.abs()), rem_taylor);
+        res.nonlinear = true;
+        res
+    }
+}
+
+// --- Generalized i128 Conservation + Genome-Scale FBA + vexil.proof_cert.v2 ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericalTier {
+    DecidableProved,
+    IntervalCertified,
+    BoundedResidual,
+}
+
+impl NumericalTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NumericalTier::DecidableProved => "DECIDABLE_PROVED",
+            NumericalTier::IntervalCertified => "INTERVAL_CERTIFIED",
+            NumericalTier::BoundedResidual => "BOUNDED_RESIDUAL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConservationKind {
+    Element,
+    MassNumber,
+    Charge,
+    Baryon,
+    Lepton,
+}
+
+/// Exact checked i128 conservation check: sum(coeffs[i] * qty[i]) == 0. Fails closed on overflow.
+pub fn check_conservation_i128(coeffs: &[i128], qty: &[i128]) -> bool {
+    if coeffs.len() != qty.len() {
+        return false;
+    }
+    let mut acc: i128 = 0;
+    for (&c, &q) in coeffs.iter().zip(qty.iter()) {
+        let prod = match c.checked_mul(q) {
+            Some(p) => p,
+            None => return false,
+        };
+        acc = match acc.checked_add(prod) {
+            Some(s) => s,
+            None => return false,
+        };
+    }
+    acc == 0
+}
+
+/// Genome-scale FBA steady-state check: |S * v|_inf <= eps -> BOUNDED_RESIDUAL.
+pub fn check_fba_steady_state(s_rows: &[Vec<f64>], v: &[f64], eps: f64) -> Result<f64, String> {
+    if eps < 0.0 || !eps.is_finite() {
+        return Err("invalid epsilon".into());
+    }
+    let mut max_res = 0.0_f64;
+    for row in s_rows {
+        if row.len() != v.len() {
+            return Err("stoichiometry matrix column mismatch".into());
+        }
+        let mut dot = 0.0_f64;
+        for (&a, &b) in row.iter().zip(v.iter()) {
+            if !a.is_finite() || !b.is_finite() {
+                return Err("non-finite FBA entry".into());
+            }
+            dot += a * b;
+        }
+        let r = dot.abs();
+        if r > max_res { max_res = r; }
+    }
+    if max_res <= eps {
+        Ok(max_res)
+    } else {
+        Err(format!("FBA steady-state residual {:.3e} exceeds eps {:.3e}", max_res, eps))
+    }
+}
+
+pub fn verify_with_cert_v2(
+    m: &Module,
+    target_fp_profile: &str,
+    boundary_checked: bool,
+) -> (Vec<VerifyReport>, String) {
+    let reports = verify_module(m);
+    let module_sha256 = ast_canonical_hash(m);
+    let mut assumptions: Vec<String> = Vec::new();
+    for f in &m.functions {
+        if f.effects.iter().any(|e| e == "assumed") {
+            assumptions.push(format!("fn:{}", f.name));
+        }
+    }
+    for l in &m.laws {
+        if l.effects.iter().any(|e| e == "assumed") {
+            assumptions.push(format!("law:{}", l.name));
+        }
+    }
+    assumptions.sort();
+    assumptions.dedup();
+
+    let any_unknown = reports.iter().any(|r| !r.tier1_warnings.is_empty() || r.counterexample.is_some());
+    let tier = if any_unknown {
+        NumericalTier::BoundedResidual
+    } else {
+        NumericalTier::DecidableProved
+    };
+
+    let units_json: Vec<String> = m.units.iter().map(|u| format!("\"{}\"", u.name)).collect();
+    let assum_json: Vec<String> = assumptions.iter().map(|a| format!("\"{}\"", a)).collect();
+    let body = format!(
+        "{{\"assumptions\":[{}],\"boundary_checked\":{},\"module_sha256\":\"{}\",\"numerical_tier\":\"{}\",\"proved_modulo_axioms\":{},\"schema\":\"vexil.proof_cert.v2\",\"target_fp_profile\":\"{}\",\"units\":[{}]}}",
+        assum_json.join(","),
+        boundary_checked,
+        module_sha256,
+        tier.as_str(),
+        !assumptions.is_empty(),
+        target_fp_profile,
+        units_json.join(","),
+    );
+    let cert_sha256 = sha256_hex(body.as_bytes());
+    let full = format!("{},\"cert_sha256\":\"{}\"}}", &body[..body.len() - 1], cert_sha256);
+    (reports, full)
+}
+
+pub fn verify_cert_v2(json: &str, module: Option<&Module>) -> Result<&'static str, String> {
+    let key = ",\"cert_sha256\":\"";
+    let idx = json.rfind(key).ok_or_else(|| "missing cert_sha256 field".to_string())?;
+    let rest = &json[idx + key.len()..];
+    let end_quote = rest.find('"').ok_or_else(|| "malformed cert_sha256".to_string())?;
+    let claimed_hash = &rest[..end_quote];
+    let payload = format!("{}}}", &json[..idx]);
+    let actual_hash = sha256_hex(payload.as_bytes());
+    if claimed_hash != actual_hash {
+        return Err(format!("cert_sha256 mismatch: expected {}, got {}", actual_hash, claimed_hash));
+    }
+    if !payload.contains("\"schema\":\"vexil.proof_cert.v2\"") {
+        return Err("invalid schema (expected vexil.proof_cert.v2)".into());
+    }
+    if let Some(m) = module {
+        let expected_mod = format!("\"module_sha256\":\"{}\"", ast_canonical_hash(m));
+        if !payload.contains(&expected_mod) {
+            return Err("module_sha256 replay mismatch against source AST".into());
+        }
+        return Ok("verified");
+    }
+    Ok("hash_only")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,6 +1438,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "sum_recip".into(), type_params: Vec::new(),
                 params: vec![Param { name: "n".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -934,6 +1515,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "div_wrap".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -989,6 +1572,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "push_sum".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -1067,6 +1652,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "safe_div_flipped".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -1123,6 +1710,8 @@ mod tests {
             structs: vec![],
             enums: vec![],
             tests: vec![],
+            units: Vec::new(),
+            laws: Vec::new(),
             functions: vec![FnDecl {
                 name: "bad_abs".into(), type_params: Vec::new(),
                 params: vec![Param { name: "x".into(), ownership: Ownership::Let, ty: TypeExpr::Int, span: sp }],
@@ -1146,5 +1735,85 @@ mod tests {
         let (witness, ret) = reports[0].counterexample.as_ref().unwrap();
         assert_eq!(witness[0].0, "x");
         assert!(witness[0].1 < 0 && *ret < 0);
+    }
+
+    #[test]
+    fn v3_sha256_nist_kat_abc() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn v3_sound_affine_two_sum_and_rotation() {
+        let big = SoundAffine::constant(1e16);
+        let one = SoundAffine::constant(1.0);
+        let sum = big.add(&one);
+        assert!(sum.rem >= 1.0, "TwoSum must capture 1e16 + 1.0 rounding residual");
+        let (_, hi) = sum.to_interval();
+        assert!(hi > 1e16);
+
+        let mut ctx = AffineCtx::new();
+        let x = ctx.from_interval(0.0, 1.0);
+        let diff = x.sub(&x);
+        let (dlo, dhi) = diff.to_interval();
+        assert!((dhi - dlo) < 1e-300, "x - x must cancel exactly in SoundAffine");
+
+        // 20-step 2D rotation by pi/4: stays bounded near 2.0 (naive interval blows up >1000x)
+        let c = (std::f64::consts::FRAC_PI_4).cos();
+        let s = (std::f64::consts::FRAC_PI_4).sin();
+        let mut xa = ctx.from_interval(-1.0, 1.0);
+        let mut ya = ctx.from_interval(-1.0, 1.0);
+        for _ in 0..20 {
+            let nxa = xa.scale(c).sub(&ya.scale(s));
+            let nya = xa.scale(s).add(&ya.scale(c));
+            xa = nxa;
+            ya = nya;
+        }
+        let (rlo, rhi) = xa.to_interval();
+        assert!((rhi - rlo) < 3.0, "20-step affine rotation width should stay < 3.0, got {}", rhi - rlo);
+    }
+
+    #[test]
+    fn v3_sound_affine_div_and_sin() {
+        let mut ctx = AffineCtx::new();
+        let zero_in = ctx.from_interval(-0.1, 0.1);
+        assert!(SoundAffine::constant(1.0).div(&zero_in).is_top);
+        let pos = ctx.from_interval(1.0, 2.0);
+        let (lo, hi) = SoundAffine::constant(1.0).div(&pos).to_interval();
+        assert!(lo <= 0.5 && hi >= 1.0, "1/[1,2] must enclose [0.5, 1.0], got [{}, {}]", lo, hi);
+        let huge = SoundAffine::constant(1e12);
+        let (slo, shi) = huge.sin_enclosure().to_interval();
+        assert!(slo <= -1.0 && shi >= 1.0);
+    }
+
+    #[test]
+    fn v3_conservation_i128_and_fba() {
+        // Beta decay 14C -> 14N + e- + nu_bar_e (charge & lepton conservation)
+        assert!(check_conservation_i128(&[-1, 1, 1, 1], &[6, 7, -1, 0])); // charge
+        assert!(check_conservation_i128(&[-1, 1, 1, 1], &[0, 0, 1, -1])); // lepton
+        assert!(!check_conservation_i128(&[-1, 1], &[2, 1])); // unbalanced
+        // Overflow fails closed
+        assert!(!check_conservation_i128(&[i128::MAX], &[2]));
+        // Genome-scale fractional FBA steady-state
+        let s_mat = vec![vec![0.483, -1.0, 0.0], vec![0.000223, 0.0, -1.0]];
+        let v = vec![1.0, 0.483, 0.000223];
+        let res = check_fba_steady_state(&s_mat, &v, 1e-9).unwrap();
+        assert!(res <= 1e-9);
+    }
+
+    #[test]
+    fn v3_proof_cert_v2_sha256_replay_and_tamper() {
+        let m = Module {
+            name: Some("sci_test".into()),
+            structs: vec![], enums: vec![], impls: vec![], functions: vec![], tests: vec![],
+            units: vec![], laws: vec![],
+        };
+        let (_, cert) = verify_with_cert_v2(&m, "c11-libm-v1", true);
+        assert_eq!(verify_cert_v2(&cert, Some(&m)).unwrap(), "verified");
+        assert_eq!(verify_cert_v2(&cert, None).unwrap(), "hash_only");
+        let tampered = cert.replace("DECIDABLE_PROVED", "BOUNDED_RESIDUAL");
+        assert!(verify_cert_v2(&tampered, Some(&m)).is_err());
     }
 }

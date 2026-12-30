@@ -108,6 +108,32 @@ pub struct ImplBlock {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum UnitExpr {
+    Base(String),
+    Pow(String, i32, i32), // ident^(num/den); den=1 for integer exponents
+    Scale(f64, Box<UnitExpr>),
+    Mul(Box<UnitExpr>, Box<UnitExpr>),
+    Div(Box<UnitExpr>, Box<UnitExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitDecl {
+    pub name: String,
+    pub expr: UnitExpr,
+    pub affine_offset: f64, // 0.0 unless `+ k` or `- k`
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LawDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub effects: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub name: Option<String>,
     pub structs: Vec<StructDecl>,
@@ -115,6 +141,8 @@ pub struct Module {
     pub impls: Vec<ImplBlock>,
     pub functions: Vec<FnDecl>,
     pub tests: Vec<TestDecl>,
+    pub units: Vec<UnitDecl>,
+    pub laws: Vec<LawDecl>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

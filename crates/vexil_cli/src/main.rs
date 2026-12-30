@@ -233,6 +233,23 @@ fn compile_c_to_bin(c_code: &str, out_bin: &str, march_native: bool) -> Result<(
     }
 }
 
+fn compile_c_to_cdylib(c_code: &str, out_so: &str) -> Result<(), String> {
+    let c_path = format!("{}.c", out_so);
+    fs::write(&c_path, c_code).map_err(|e| format!("failed to write C file: {}", e))?;
+    let cc = find_c_compiler();
+    let mut cmd = Command::new(cc);
+    cmd.args(&["-std=gnu11", "-O3", "-ffp-contract=off", "-shared", "-fPIC", "-pthread", &c_path, "-o", out_so, "-lm"]);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to invoke {}: {}", cc, e))?;
+    let _ = fs::remove_file(&c_path);
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} exited with status {}", cc, status))
+    }
+}
+
 fn run_repl() {
     println!("Vexil v{} Interactive REPL & Self-Repair Oracle (type :help for commands)", VERSION);
     let mut session = ReplSession::new();
@@ -477,8 +494,15 @@ fn main() {
                 eprintln!("{}", vexil_typeck::format_oracle_json(&src, &res, &pre_errs));
                 process::exit(1);
             }
+            let cert_v2 = args.iter().any(|a| a == "--cert-v2");
             let cert_json = args.iter().any(|a| a == "--cert-json");
-            if cert_json {
+            if cert_v2 {
+                let (reports, json) = vexil_verify::verify_with_cert_v2(&module, "c11-libm-v1", false);
+                println!("{}", json);
+                if reports.iter().any(|r| r.counterexample.is_some()) {
+                    process::exit(1);
+                }
+            } else if cert_json {
                 let (reports, json) = vexil_verify::verify_with_cert_json(&module);
                 println!("{}", json);
                 if reports.iter().any(|r| r.counterexample.is_some()) {
@@ -502,6 +526,31 @@ fn main() {
                     }
                 }
                 if failed { process::exit(1); }
+            }
+        }
+        "cert-verify" => {
+            let cert_path = match find_positional_file(&args) {
+                Some(p) => p,
+                None => { eprintln!("error: usage: vexil cert-verify <cert.json> [--source <file.vxl>]"); process::exit(1); }
+            };
+            let cert_text = match fs::read_to_string(&cert_path) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("error reading {}: {}", cert_path, e); process::exit(1); }
+            };
+            let src_opt = flag_value(&args, "--source");
+            let parsed_mod = if let Some(sp) = src_opt {
+                let src = load_vxl_source(&sp);
+                let (m, _, _) = vexil_typeck::check_with_speculative_patches(&src);
+                Some(m)
+            } else {
+                None
+            };
+            match vexil_verify::verify_cert_v2(&cert_text, parsed_mod.as_ref()) {
+                Ok(status) => println!("{{\"replay_status\":\"{}\",\"valid\":true}}", status),
+                Err(e) => {
+                    eprintln!("{{\"replay_status\":\"failed\",\"valid\":false,\"error\":\"{}\"}}", e.replace('\"', "'"));
+                    process::exit(1);
+                }
             }
         }
         "ui" => {
@@ -759,6 +808,38 @@ fn main() {
             }
 
             let c_code = vexil_codegen_c::emit_c(&module, &decisions, false);
+            if target == "cdylib" {
+                let mut verified_mod = module.clone();
+                let (_, cert_v2_json) = vexil_verify::verify_with_cert_v2(&verified_mod, "c11-libm-v1", true);
+                vexil_typeck::desugar_impls_and_methods(&mut verified_mod);
+                let c_code = vexil_codegen_c::emit_cdylib_c(&verified_mod, &decisions);
+                let base_out = flag_value(&args, "-o").unwrap_or("vexil_kernel").to_string();
+                let so_path = if base_out.ends_with(".so") || base_out.ends_with(".dylib") {
+                    base_out.clone()
+                } else {
+                    format!("{}.so", base_out)
+                };
+                let stem = so_path.trim_end_matches(".so").trim_end_matches(".dylib");
+                let py_path = format!("{}.py", stem);
+                let cert_path = format!("{}.proof_cert.v2.json", stem);
+                let lib_fname = std::path::Path::new(&so_path).file_name().and_then(|s| s.to_str()).unwrap_or("vexil_kernel.so");
+                let cert_fname = std::path::Path::new(&cert_path).file_name().and_then(|s| s.to_str()).unwrap_or("vexil_kernel.proof_cert.v2.json");
+                if let Err(e) = compile_c_to_cdylib(&c_code, &so_path) {
+                    eprintln!("cdylib build error: {}", e);
+                    process::exit(1);
+                }
+                let py_code = vexil_codegen_c::emit_python_ctypes(&verified_mod, lib_fname, cert_fname);
+                if let Err(e) = fs::write(&py_path, py_code) {
+                    eprintln!("failed to write {}: {}", py_path, e);
+                    process::exit(1);
+                }
+                if let Err(e) = fs::write(&cert_path, cert_v2_json) {
+                    eprintln!("failed to write {}: {}", cert_path, e);
+                    process::exit(1);
+                }
+                println!("Built hardened cdylib: {} + {} + {}", so_path, py_path, cert_path);
+                return;
+            }
             if target == "c" {
                 let out_c = flag_value(&args, "-o")
                     .map(|s| s.to_string())

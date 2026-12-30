@@ -7,7 +7,7 @@ use vexil_lexer::Span;
 
 const MAX_CHECK_DEPTH: usize = 256;
 
-const VALID_EFFECTS: &[&str] = &["io", "alloc", "net", "dom", "ffi", "clock", "fs", "async"];
+const VALID_EFFECTS: &[&str] = &["io", "alloc", "net", "dom", "ffi", "clock", "fs", "async", "rand", "assumed"];
 
 const POLYMORPHIC_BUILTINS: &[&str] = &[
     "len",
@@ -43,6 +43,253 @@ const POLYMORPHIC_BUILTINS: &[&str] = &[
     "join_task",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rational16 {
+    pub num: i16,
+    pub den: u16,
+}
+
+impl Rational16 {
+    pub const ZERO: Rational16 = Rational16 { num: 0, den: 1 };
+    pub const ONE: Rational16 = Rational16 { num: 1, den: 1 };
+
+    fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        if a == 0 { 1 } else { a }
+    }
+
+    pub fn from_ratio(num: i32, den: i32) -> Option<Rational16> {
+        if den <= 0 {
+            return None;
+        }
+        if num == 0 {
+            return Some(Rational16::ZERO);
+        }
+        let abs_n = num.checked_abs()? as u32;
+        let g = Self::gcd_u32(abs_n, den as u32);
+        let rn = num / (g as i32);
+        let rd = (den as u32) / g;
+        let n16 = i16::try_from(rn).ok()?;
+        let d16 = u16::try_from(rd).ok()?;
+        Some(Rational16 { num: n16, den: d16 })
+    }
+
+    pub fn checked_add(self, rhs: Rational16) -> Option<Rational16> {
+        let num = (self.num as i32).checked_mul(rhs.den as i32)?
+            .checked_add((rhs.num as i32).checked_mul(self.den as i32)?)?;
+        let den = (self.den as i32).checked_mul(rhs.den as i32)?;
+        Self::from_ratio(num, den)
+    }
+
+    pub fn checked_sub(self, rhs: Rational16) -> Option<Rational16> {
+        let neg = Rational16 { num: rhs.num.checked_neg()?, den: rhs.den };
+        self.checked_add(neg)
+    }
+
+    pub fn checked_mul(self, rhs: Rational16) -> Option<Rational16> {
+        let num = (self.num as i32).checked_mul(rhs.num as i32)?;
+        let den = (self.den as i32).checked_mul(rhs.den as i32)?;
+        Self::from_ratio(num, den)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NominalTag {
+    None,
+    Rad,
+    Deg,
+    Ph,
+    Custom(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QtySpec {
+    pub dim: [Rational16; 7], // (L, M, T, I, Theta, N, J)
+    pub is_affine: bool,
+    pub tag: NominalTag,
+}
+
+impl QtySpec {
+    pub const DIMENSIONLESS: QtySpec = QtySpec {
+        dim: [Rational16::ZERO; 7],
+        is_affine: false,
+        tag: NominalTag::None,
+    };
+
+    pub fn base(idx: usize) -> QtySpec {
+        let mut dim = [Rational16::ZERO; 7];
+        dim[idx] = Rational16::ONE;
+        QtySpec { dim, is_affine: false, tag: NominalTag::None }
+    }
+
+    pub fn checked_mul(self, rhs: QtySpec) -> Option<QtySpec> {
+        let mut dim = [Rational16::ZERO; 7];
+        for i in 0..7 {
+            dim[i] = self.dim[i].checked_add(rhs.dim[i])?;
+        }
+        Some(QtySpec { dim, is_affine: false, tag: NominalTag::None })
+    }
+
+    pub fn checked_div(self, rhs: QtySpec) -> Option<QtySpec> {
+        let mut dim = [Rational16::ZERO; 7];
+        for i in 0..7 {
+            dim[i] = self.dim[i].checked_sub(rhs.dim[i])?;
+        }
+        Some(QtySpec { dim, is_affine: false, tag: NominalTag::None })
+    }
+
+    pub fn checked_pow(self, exp: Rational16) -> Option<QtySpec> {
+        let mut dim = [Rational16::ZERO; 7];
+        for i in 0..7 {
+            dim[i] = self.dim[i].checked_mul(exp)?;
+        }
+        Some(QtySpec { dim, is_affine: false, tag: NominalTag::None })
+    }
+
+    pub fn format_dim(&self) -> String {
+        if self.tag == NominalTag::Rad { return "rad".into(); }
+        if self.tag == NominalTag::Deg { return "deg".into(); }
+        if self.tag == NominalTag::Ph { return "pH".into(); }
+        let names = ["m", "kg", "s", "A", "K", "mol", "cd"];
+        let mut parts = Vec::new();
+        for i in 0..7 {
+            let r = self.dim[i];
+            if r.num != 0 {
+                if r.den == 1 && r.num == 1 {
+                    parts.push(names[i].to_string());
+                } else if r.den == 1 {
+                    parts.push(format!("{}^{}", names[i], r.num));
+                } else {
+                    parts.push(format!("{}^({}/{})", names[i], r.num, r.den));
+                }
+            }
+        }
+        let core = if parts.is_empty() { "1".to_string() } else { parts.join("*") };
+        if self.is_affine { format!("{}(Affine)", core) } else { core }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UnitDef {
+    pub spec: QtySpec,
+    pub factor_bits: u64,
+    pub offset_bits: u64,
+}
+
+impl UnitDef {
+    pub fn new(spec: QtySpec, factor: f64, offset: f64) -> UnitDef {
+        UnitDef { spec, factor_bits: factor.to_bits(), offset_bits: offset.to_bits() }
+    }
+    pub fn factor(self) -> f64 { f64::from_bits(self.factor_bits) }
+    pub fn offset(self) -> f64 { f64::from_bits(self.offset_bits) }
+}
+
+pub fn builtin_unit_defs() -> HashMap<String, UnitDef> {
+    let mut map = HashMap::new();
+    let bases = [("m", 0), ("kg", 1), ("s", 2), ("A", 3), ("K", 4), ("mol", 5), ("cd", 6)];
+    for (name, idx) in bases {
+        map.insert(name.to_string(), UnitDef::new(QtySpec::base(idx), 1.0, 0.0));
+    }
+    map.insert("degC".to_string(), UnitDef::new(
+        QtySpec { dim: QtySpec::base(4).dim, is_affine: true, tag: NominalTag::None },
+        1.0,
+        273.15,
+    ));
+    map.insert("rad".to_string(), UnitDef::new(
+        QtySpec { dim: [Rational16::ZERO; 7], is_affine: false, tag: NominalTag::Rad },
+        1.0,
+        0.0,
+    ));
+    map.insert("deg".to_string(), UnitDef::new(
+        QtySpec { dim: [Rational16::ZERO; 7], is_affine: false, tag: NominalTag::Deg },
+        std::f64::consts::PI / 180.0,
+        0.0,
+    ));
+    map.insert("pH".to_string(), UnitDef::new(
+        QtySpec { dim: [Rational16::ZERO; 7], is_affine: false, tag: NominalTag::Ph },
+        1.0,
+        0.0,
+    ));
+    map
+}
+
+pub fn eval_unit_expr(expr: &UnitExpr, defs: &HashMap<String, UnitDef>) -> Result<(QtySpec, f64), String> {
+    match expr {
+        UnitExpr::Base(name) => {
+            if let Some(d) = defs.get(name) {
+                if d.spec.is_affine {
+                    return Err(format!("cannot use affine unit `{}` inside compound unit expression", name));
+                }
+                Ok((d.spec, d.factor()))
+            } else {
+                Err(format!("unknown base unit `{}`", name))
+            }
+        }
+        UnitExpr::Pow(name, num, den) => {
+            let d = defs.get(name).ok_or_else(|| format!("unknown unit `{}`", name))?;
+            if d.spec.is_affine {
+                return Err(format!("cannot exponentiate affine unit `{}`", name));
+            }
+            let r = Rational16::from_ratio(*num, *den).ok_or_else(|| "VXL-S002: rational exponent overflow".to_string())?;
+            let spec = d.spec.checked_pow(r).ok_or_else(|| "VXL-S002: unit exponent overflow".to_string())?;
+            let fac = d.factor().powf((*num as f64) / (*den as f64));
+            Ok((spec, fac))
+        }
+        UnitExpr::Scale(k, inner) => {
+            let (spec, fac) = eval_unit_expr(inner, defs)?;
+            Ok((spec, k * fac))
+        }
+        UnitExpr::Mul(a, b) => {
+            let (sa, fa) = eval_unit_expr(a, defs)?;
+            let (sb, fb) = eval_unit_expr(b, defs)?;
+            let spec = sa.checked_mul(sb).ok_or_else(|| "VXL-S002: unit exponent overflow in `*`".to_string())?;
+            Ok((spec, fa * fb))
+        }
+        UnitExpr::Div(a, b) => {
+            let (sa, fa) = eval_unit_expr(a, defs)?;
+            let (sb, fb) = eval_unit_expr(b, defs)?;
+            let spec = sa.checked_div(sb).ok_or_else(|| "VXL-S002: unit exponent overflow in `/`".to_string())?;
+            Ok((spec, fa / fb))
+        }
+    }
+}
+
+pub fn collect_unit_defs(m: &Module) -> (HashMap<String, UnitDef>, Vec<(String, Span)>) {
+    let mut defs = builtin_unit_defs();
+    let mut pending: Vec<&vexil_ast::UnitDecl> = m.units.iter().collect();
+    for _ in 0..=m.units.len() {
+        let mut next_pending = Vec::new();
+        let mut progressed = false;
+        for u in pending {
+            match eval_unit_expr(&u.expr, &defs) {
+                Ok((mut spec, factor)) => {
+                    if u.affine_offset != 0.0 {
+                        spec.is_affine = true;
+                    }
+                    defs.insert(u.name.clone(), UnitDef::new(spec, factor, u.affine_offset));
+                    progressed = true;
+                }
+                Err(_) => next_pending.push(u),
+            }
+        }
+        pending = next_pending;
+        if pending.is_empty() || !progressed {
+            break;
+        }
+    }
+    let mut errs = Vec::new();
+    for u in pending {
+        if let Err(msg) = eval_unit_expr(&u.expr, &defs) {
+            errs.push((msg, u.span));
+        }
+    }
+    (defs, errs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Int,
@@ -59,11 +306,55 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     Channel(Box<Ty>),
     Task(Box<Ty>),
+    Qty(QtySpec),
     Any,           // Unconstrained polymorphic placeholder (e.g. `None`, `Ok`, `Err`, `[]`, `map_new`)
     Poison(usize), // Causal Error Graph poison token referencing root diagnostic ID
 }
 
 impl Ty {
+    pub fn from_ast_with_units(
+        t: &TypeExpr,
+        structs: &HashSet<String>,
+        enums: &HashSet<String>,
+        units: &HashMap<String, UnitDef>,
+    ) -> Result<Ty, String> {
+        match t {
+            TypeExpr::Named(n, args) => {
+                if args.is_empty() && !structs.contains(n) && !enums.contains(n) {
+                    if let Some(ud) = units.get(n) {
+                        return Ok(Ty::Qty(ud.spec));
+                    }
+                }
+                if n == "List" && args.len() == 1 {
+                    return Ok(Ty::List(Box::new(Self::from_ast_with_units(&args[0], structs, enums, units)?)));
+                }
+                if n == "Option" && args.len() == 1 {
+                    return Ok(Ty::Option(Box::new(Self::from_ast_with_units(&args[0], structs, enums, units)?)));
+                }
+                if n == "Result" && args.len() == 2 {
+                    return Ok(Ty::Result(
+                        Box::new(Self::from_ast_with_units(&args[0], structs, enums, units)?),
+                        Box::new(Self::from_ast_with_units(&args[1], structs, enums, units)?),
+                    ));
+                }
+                if n == "Map" && args.len() == 2 {
+                    return Ok(Ty::Map(
+                        Box::new(Self::from_ast_with_units(&args[0], structs, enums, units)?),
+                        Box::new(Self::from_ast_with_units(&args[1], structs, enums, units)?),
+                    ));
+                }
+            }
+            TypeExpr::Result(ok, err) => {
+                return Ok(Ty::Result(
+                    Box::new(Self::from_ast_with_units(ok, structs, enums, units)?),
+                    Box::new(Self::from_ast_with_units(err, structs, enums, units)?),
+                ));
+            }
+            _ => {}
+        }
+        Self::from_ast(t, structs, enums)
+    }
+
     pub fn from_ast(t: &TypeExpr, structs: &HashSet<String>, enums: &HashSet<String>) -> Result<Ty, String> {
         match t {
             TypeExpr::Int => Ok(Ty::Int),
@@ -150,6 +441,7 @@ impl Ty {
             Ty::Map(k, v) => format!("Map[{}, {}]", k.display_str(), v.display_str()),
             Ty::Channel(elem) => format!("Channel[{}]", elem.display_str()),
             Ty::Task(ret) => format!("Task[{}]", ret.display_str()),
+            Ty::Qty(q) => format!("Qty[{}]", q.format_dim()),
             Ty::Any => "_".into(),
             Ty::Poison(_) => "<poison>".into(),
         }
@@ -715,6 +1007,10 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut enum_variants: HashMap<String, Vec<String>> = HashMap::new();
     let mut enum_payloads: HashMap<(String, String), Vec<Ty>> = HashMap::new();
     let mut diagnostics = Vec::new();
+    let (unit_defs, unit_errs) = collect_unit_defs(m);
+    for (msg, sp) in unit_errs {
+        push_diag(&mut diagnostics, "VXL-S002", msg, sp);
+    }
 
     for s in &m.structs {
         if s.name == "<error>" {
@@ -775,7 +1071,7 @@ pub fn check_module(m: &Module) -> CheckResult {
             let mut ptys = Vec::new();
             if let Some(raw_ptys) = e.variant_payloads.get(vi) {
                 for pty in raw_ptys {
-                    let ty = match Ty::from_ast(pty, &structs_set, &enums_set) {
+                    let ty = match Ty::from_ast_with_units(pty, &structs_set, &enums_set, &unit_defs) {
                         Ok(t) => t,
                         Err(msg) => {
                             let (code, cm) = split_type_err(msg);
@@ -808,7 +1104,7 @@ pub fn check_module(m: &Module) -> CheckResult {
                 );
                 continue;
             }
-            match Ty::from_ast(&f.ty, &structs_set, &enums_set) {
+            match Ty::from_ast_with_units(&f.ty, &structs_set, &enums_set, &unit_defs) {
                 Ok(ty) => { fmap.insert(f.name.clone(), ty); }
                 Err(msg) => {
                     let (code, clean_msg) = split_type_err(msg);
@@ -843,7 +1139,7 @@ pub fn check_module(m: &Module) -> CheckResult {
                     p.span,
                 );
             }
-            let ty = match Ty::from_ast(&p.ty, &structs_set, &enums_set) {
+            let ty = match Ty::from_ast_with_units(&p.ty, &structs_set, &enums_set, &unit_defs) {
                 Ok(t) => t,
                 Err(msg) => {
                     let (code, clean_msg) = split_type_err(msg);
@@ -853,7 +1149,7 @@ pub fn check_module(m: &Module) -> CheckResult {
             };
             params.push((p.name.clone(), p.ownership, ty));
         }
-        let ret_ty = match Ty::from_ast(&f.ret_ty, &structs_set, &enums_set) {
+        let ret_ty = match Ty::from_ast_with_units(&f.ret_ty, &structs_set, &enums_set, &unit_defs) {
             Ok(t) => t,
             Err(msg) => {
                 let (code, clean_msg) = split_type_err(msg);
@@ -926,13 +1222,13 @@ pub fn check_module(m: &Module) -> CheckResult {
             let mangled = format!("{}__{}", imp.target, f.name);
             let mut params = Vec::new();
             for p in &f.params {
-                let ty = Ty::from_ast(&p.ty, &structs_set, &enums_set).unwrap_or_else(|msg| {
+                let ty = Ty::from_ast_with_units(&p.ty, &structs_set, &enums_set, &unit_defs).unwrap_or_else(|msg| {
                     let (code, cm) = split_type_err(msg);
                     Ty::Poison(push_diag(&mut diagnostics, code, cm, p.span))
                 });
                 params.push((p.name.clone(), p.ownership, ty));
             }
-            let ret_ty = Ty::from_ast(&f.ret_ty, &structs_set, &enums_set).unwrap_or_else(|msg| {
+            let ret_ty = Ty::from_ast_with_units(&f.ret_ty, &structs_set, &enums_set, &unit_defs).unwrap_or_else(|msg| {
                 let (code, cm) = split_type_err(msg);
                 Ty::Poison(push_diag(&mut diagnostics, code, cm, f.span))
             });
@@ -948,6 +1244,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     }
 
     let mut checker = Checker {
+        unit_defs: unit_defs.clone(),
         struct_fields,
         enum_variants,
         enum_payloads,
@@ -979,6 +1276,25 @@ pub fn check_module(m: &Module) -> CheckResult {
         checker.check_stmts(&t.body, &mut env, &Ty::Void, &all_effs);
         checker.check_unjoined_tasks(&env);
     }
+    for l in &m.laws {
+        checker.dedup_bindings.clear();
+        checker.in_contract = false;
+        checker.loop_depth = 0;
+        let mut lenv: HashMap<String, VarInfo> = HashMap::new();
+        for p in &l.params {
+            let pty = Ty::from_ast_with_units(&p.ty, &structs_set, &enums_set, &unit_defs).unwrap_or(Ty::Float);
+            lenv.insert(p.name.clone(), VarInfo {
+                ty: pty,
+                ownership: p.ownership,
+                moved: false,
+                closed: false,
+                joined: false,
+                decl_span: p.span,
+            });
+        }
+        let leffs: HashSet<String> = l.effects.iter().cloned().collect();
+        checker.check_stmts(&l.body, &mut lenv, &Ty::Void, &leffs);
+    }
 
     CheckResult {
         diagnostics: checker.diagnostics,
@@ -987,6 +1303,7 @@ pub fn check_module(m: &Module) -> CheckResult {
 }
 
 struct Checker {
+    unit_defs: HashMap<String, UnitDef>,
     struct_fields: HashMap<String, HashMap<String, Ty>>,
     enum_variants: HashMap<String, Vec<String>>,
     enum_payloads: HashMap<(String, String), Vec<Ty>>,
@@ -1249,7 +1566,7 @@ impl Checker {
                     let final_ty = if let Some(ann) = ty {
                         let structs: HashSet<String> = self.struct_fields.keys().cloned().collect();
                         let enums: HashSet<String> = self.enum_variants.keys().cloned().collect();
-                        let ann_ty = match Ty::from_ast(ann, &structs, &enums) {
+                        let ann_ty = match Ty::from_ast_with_units(ann, &structs, &enums, &self.unit_defs) {
                             Ok(t) => t,
                             Err(msg) => {
                                 let (code, clean_msg) = split_type_err(msg);
@@ -2072,6 +2389,19 @@ impl Checker {
                 if let Ty::Poison(r) = t { self.suppress_cascade(r); return Ty::Poison(r); }
                 match op {
                     UnOp::Neg if t == Ty::Int || t == Ty::Float => t,
+                    UnOp::Neg => {
+                        if let Ty::Qty(q) = t {
+                            if q.is_affine {
+                                let id = self.emit("VXL-S001", format!("cannot negate affine quantity `{}`", q.format_dim()), expr.span);
+                                Ty::Poison(id)
+                            } else {
+                                Ty::Qty(q)
+                            }
+                        } else {
+                            let id = self.emit("VXL-T007", format!("invalid unary operand `{}`", t.display_str()), expr.span);
+                            Ty::Poison(id)
+                        }
+                    }
                     UnOp::Not if t == Ty::Bool => Ty::Bool,
                     UnOp::BitNot if t == Ty::Int || t == Ty::Uint => t,
                     _ => {
@@ -2108,6 +2438,80 @@ impl Checker {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                         if lt == rt && (lt == Ty::Int || lt == Ty::Uint || lt == Ty::Float) {
                             lt
+                        } else if let (Ty::Qty(a), Ty::Qty(b)) = (&lt, &rt) {
+                            match op {
+                                BinOp::Add => {
+                                    if a.dim != b.dim || a.tag != b.tag {
+                                        let id = self.emit("VXL-S001", format!("unit mismatch in `+`: `{}` + `{}`", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if a.is_affine && b.is_affine {
+                                        let id = self.emit("VXL-S001", format!("cannot add two affine quantities `{}` + `{}`", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if a.tag == NominalTag::Ph {
+                                        let id = self.emit("VXL-S004", "cannot add pH values directly; convert to molar concentration first".into(), expr.span);
+                                        Ty::Poison(id)
+                                    } else {
+                                        Ty::Qty(QtySpec { dim: a.dim, is_affine: a.is_affine || b.is_affine, tag: a.tag })
+                                    }
+                                }
+                                BinOp::Sub => {
+                                    if a.dim != b.dim || a.tag != b.tag {
+                                        let id = self.emit("VXL-S001", format!("unit mismatch in `-`: `{}` - `{}`", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if a.is_affine && b.is_affine {
+                                        Ty::Qty(QtySpec { dim: a.dim, is_affine: false, tag: NominalTag::None })
+                                    } else {
+                                        Ty::Qty(QtySpec { dim: a.dim, is_affine: a.is_affine, tag: a.tag })
+                                    }
+                                }
+                                BinOp::Mul => {
+                                    if a.is_affine || b.is_affine {
+                                        let id = self.emit("VXL-S001", format!("cannot multiply affine quantity `{}` * `{}` (convert to Kelvin/ratio first)", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if a.tag != NominalTag::None || b.tag != NominalTag::None {
+                                        let id = self.emit("VXL-S004", format!("cannot multiply tagged quantities `{}` * `{}`", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if let Some(spec) = a.checked_mul(*b) {
+                                        Ty::Qty(spec)
+                                    } else {
+                                        let id = self.emit("VXL-S002", "rational unit exponent overflow in `*`".into(), expr.span);
+                                        Ty::Poison(id)
+                                    }
+                                }
+                                BinOp::Div => {
+                                    if a.is_affine || b.is_affine {
+                                        let id = self.emit("VXL-S001", format!("cannot divide affine quantity `{}` / `{}`", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if a.tag != NominalTag::None || b.tag != NominalTag::None {
+                                        let id = self.emit("VXL-S004", format!("cannot divide tagged quantities `{}` / `{}`", a.format_dim(), b.format_dim()), expr.span);
+                                        Ty::Poison(id)
+                                    } else if let Some(spec) = a.checked_div(*b) {
+                                        Ty::Qty(spec)
+                                    } else {
+                                        let id = self.emit("VXL-S002", "rational unit exponent overflow in `/`".into(), expr.span);
+                                        Ty::Poison(id)
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        } else if matches!(op, BinOp::Mul | BinOp::Div) && matches!((&lt, &rt), (Ty::Qty(_), Ty::Float) | (Ty::Float, Ty::Qty(_))) {
+                            let q = match (&lt, &rt) {
+                                (Ty::Qty(q), _) | (_, Ty::Qty(q)) => *q,
+                                _ => unreachable!(),
+                            };
+                            if q.is_affine {
+                                let id = self.emit("VXL-S001", format!("cannot scale affine quantity `{}` by scalar", q.format_dim()), expr.span);
+                                Ty::Poison(id)
+                            } else if matches!(op, BinOp::Div) && matches!(lt, Ty::Float) {
+                                if let Some(spec) = QtySpec::DIMENSIONLESS.checked_div(q) {
+                                    Ty::Qty(spec)
+                                } else {
+                                    let id = self.emit("VXL-S002", "unit exponent overflow in scalar division".into(), expr.span);
+                                    Ty::Poison(id)
+                                }
+                            } else {
+                                Ty::Qty(q)
+                            }
                         } else {
                             let id = self.emit(
                                 "VXL-T008",
@@ -2118,7 +2522,7 @@ impl Checker {
                         }
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let ordered = matches!(lt, Ty::Int | Ty::Uint | Ty::Float);
+                        let ordered = matches!(lt, Ty::Int | Ty::Uint | Ty::Float | Ty::Qty(_));
                         if ordered && lt == rt {
                             Ty::Bool
                         } else if lt.matches(&rt) && !ordered {
@@ -2195,6 +2599,66 @@ impl Checker {
                 }
             }
             ExprKind::Call { callee, args } => {
+                if !self.fn_sigs.contains_key(callee) && self.unit_defs.contains_key(callee) { let ud = self.unit_defs[callee];
+                    if args.len() != 1 {
+                        self.check_unused_args(args, env, ret_ty, allowed_effects);
+                        let id = self.emit("VXL-T011", format!("unit constructor `{}` expects 1 arg, found {}", callee, args.len()), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let at = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = at { self.suppress_cascade(r); return Ty::Poison(r); }
+                    if at == Ty::Float || at == Ty::Int {
+                        return Ty::Qty(ud.spec);
+                    }
+                    let id = self.emit("VXL-S001", format!("unit constructor `{}` expects `float` or `int`, found `{}`", callee, at.display_str()), args[0].span);
+                    return Ty::Poison(id);
+                }
+                if callee == "strip_unit" {
+                    if args.len() != 1 {
+                        let id = self.emit("VXL-T011", "`strip_unit` expects 1 arg".into(), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let at = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = at { self.suppress_cascade(r); return Ty::Poison(r); }
+                    if matches!(at, Ty::Qty(_) | Ty::Float) {
+                        return Ty::Float;
+                    }
+                    let id = self.emit("VXL-S001", format!("`strip_unit` expects a unit quantity or `float`, found `{}`", at.display_str()), args[0].span);
+                    return Ty::Poison(id);
+                }
+                if callee == "deg_to_rad" {
+                    if args.len() != 1 {
+                        let id = self.emit("VXL-T011", "`deg_to_rad` expects 1 arg".into(), expr.span);
+                        return Ty::Poison(id);
+                    }
+                    let at = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = at { self.suppress_cascade(r); return Ty::Poison(r); }
+                    if matches!(at, Ty::Qty(q) if q.tag == NominalTag::Deg) || at == Ty::Float {
+                        return Ty::Qty(QtySpec { dim: [Rational16::ZERO; 7], is_affine: false, tag: NominalTag::Rad });
+                    }
+                    let id = self.emit("VXL-S004", format!("`deg_to_rad` expects `deg`, found `{}`", at.display_str()), args[0].span);
+                    return Ty::Poison(id);
+                }
+                if matches!(callee.as_str(), "sin" | "cos" | "tan") && args.len() == 1 {
+                    let at = self.check_expr(&args[0], env, ret_ty, allowed_effects);
+                    if let Ty::Poison(r) = at { self.suppress_cascade(r); return Ty::Poison(r); }
+                    match at {
+                        Ty::Float => return Ty::Float,
+                        Ty::Qty(q) if q.dim == [Rational16::ZERO; 7] && q.tag == NominalTag::Rad => return Ty::Float,
+                        Ty::Qty(q) if q.tag == NominalTag::Deg => {
+                            let id = self.emit("VXL-S004", format!("`{}` requires `rad`, found `deg` (hint: wrap with `deg_to_rad(...)`)", callee), args[0].span);
+                            return Ty::Poison(id);
+                        }
+                        Ty::Qty(q) => {
+                            let id = self.emit("VXL-S004", format!("`{}` requires dimensionless `rad`, found `{}`", callee, q.format_dim()), args[0].span);
+                            return Ty::Poison(id);
+                        }
+                        other => {
+                            let id = self.emit("VXL-T012", format!("`{}` expects `float` or `rad`, found `{}`", callee, other.display_str()), args[0].span);
+                            return Ty::Poison(id);
+                        }
+                    }
+                }
                 if callee == "<error>" {
                     self.check_unused_args(args, env, ret_ty, allowed_effects);
                     return Ty::Poison(usize::MAX);
@@ -3714,6 +4178,171 @@ pub fn monomorphize_generics(module: &mut Module) {
     module.functions = concrete;
 }
 
+pub fn erase_units(module: &mut Module) {
+    let (mut unit_defs, _) = collect_unit_defs(module);
+    for st in &module.structs { unit_defs.remove(&st.name); }
+    for en in &module.enums { unit_defs.remove(&en.name); }
+    for f in &module.functions { unit_defs.remove(&f.name); }
+    if module.units.is_empty() && unit_defs.is_empty() {
+        return;
+    }
+    fn rewrite_ty(ty: &mut TypeExpr, defs: &HashMap<String, UnitDef>) {
+        match ty {
+            TypeExpr::Named(n, args) => {
+                if args.is_empty() && defs.contains_key(n) {
+                    *ty = TypeExpr::Float;
+                    return;
+                }
+                for a in args.iter_mut() {
+                    rewrite_ty(a, defs);
+                }
+            }
+            TypeExpr::Result(a, b) => {
+                rewrite_ty(a, defs);
+                rewrite_ty(b, defs);
+            }
+            _ => {}
+        }
+    }
+    fn rewrite_expr(e: &mut Expr, defs: &HashMap<String, UnitDef>) {
+        match &mut e.kind {
+            ExprKind::Call { callee, args } => {
+                for a in args.iter_mut() {
+                    rewrite_expr(a, defs);
+                }
+                if (callee == "strip_unit" || callee == "deg_to_rad") && args.len() == 1 {
+                    *e = args.remove(0);
+                    return;
+                }
+                if let Some(ud) = defs.get(callee).copied() {
+                    if args.len() == 1 {
+                        let sp = e.span;
+                        let mut arg = args.remove(0);
+                        if let ExprKind::Int(i) = arg.kind {
+                            arg.kind = ExprKind::Float(i as f64);
+                        }
+                        let f = ud.factor();
+                        let off = ud.offset();
+                        let mut res = if (f - 1.0).abs() > 0.0 {
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(arg),
+                                    rhs: Box::new(Expr { kind: ExprKind::Float(f), span: sp }),
+                                },
+                                span: sp,
+                            }
+                        } else {
+                            arg
+                        };
+                        if off != 0.0 {
+                            res = Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(res),
+                                    rhs: Box::new(Expr { kind: ExprKind::Float(off), span: sp }),
+                                },
+                                span: sp,
+                            };
+                        }
+                        *e = res;
+                        return;
+                    }
+                }
+            }
+            ExprKind::Unary { expr: inner, .. } => rewrite_expr(inner, defs),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                rewrite_expr(lhs, defs);
+                rewrite_expr(rhs, defs);
+            }
+            ExprKind::Field { target, .. } => rewrite_expr(target, defs),
+            ExprKind::Index { target, index } => {
+                rewrite_expr(target, defs);
+                rewrite_expr(index, defs);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                rewrite_expr(receiver, defs);
+                for a in args.iter_mut() { rewrite_expr(a, defs); }
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fe) in fields.iter_mut() { rewrite_expr(fe, defs); }
+            }
+            ExprKind::EnumVariant { args, .. } | ExprKind::ListLit(args) => {
+                for a in args.iter_mut() { rewrite_expr(a, defs); }
+            }
+            ExprKind::Closure { body, .. } => rewrite_expr(body, defs),
+            ExprKind::Try(inner) => rewrite_expr(inner, defs),
+            _ => {}
+        }
+    }
+    fn rewrite_stmts(stmts: &mut [Stmt], defs: &HashMap<String, UnitDef>) {
+        for st in stmts.iter_mut() {
+            match st {
+                Stmt::Let { ty, value, .. } => {
+                    if let Some(t) = ty.as_mut() { rewrite_ty(t, defs); }
+                    rewrite_expr(value, defs);
+                }
+                Stmt::Assign { value, .. } => rewrite_expr(value, defs),
+                Stmt::FieldAssign { value, .. } => rewrite_expr(value, defs),
+                Stmt::IndexAssign { index, value, .. } => {
+                    rewrite_expr(index, defs);
+                    rewrite_expr(value, defs);
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    rewrite_expr(cond, defs);
+                    rewrite_stmts(then_body, defs);
+                    rewrite_stmts(else_body, defs);
+                }
+                Stmt::While { cond, body, .. } => {
+                    rewrite_expr(cond, defs);
+                    rewrite_stmts(body, defs);
+                }
+                Stmt::ForRange { start, end, body, .. } => {
+                    rewrite_expr(start, defs);
+                    rewrite_expr(end, defs);
+                    rewrite_stmts(body, defs);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    rewrite_expr(iter, defs);
+                    rewrite_stmts(body, defs);
+                }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    rewrite_expr(scrutinee, defs);
+                    for arm in arms.iter_mut() { rewrite_stmts(&mut arm.body, defs); }
+                }
+                Stmt::Guard { cond, else_stmt, .. } => {
+                    rewrite_expr(cond, defs);
+                    rewrite_stmts(std::slice::from_mut(else_stmt.as_mut()), defs);
+                }
+                Stmt::Return { value: Some(e), .. } | Stmt::Fail { value: e, .. } | Stmt::ExprStmt { expr: e, .. } => {
+                    rewrite_expr(e, defs);
+                }
+                _ => {}
+            }
+        }
+    }
+    for st in module.structs.iter_mut() {
+        for fld in st.fields.iter_mut() { rewrite_ty(&mut fld.ty, &unit_defs); }
+    }
+    for en in module.enums.iter_mut() {
+        for pts in en.variant_payloads.iter_mut() {
+            for pt in pts.iter_mut() { rewrite_ty(pt, &unit_defs); }
+        }
+    }
+    for f in module.functions.iter_mut() {
+        let mut local_defs = unit_defs.clone();
+        for tp in &f.type_params { local_defs.remove(tp); }
+        for p in f.params.iter_mut() { rewrite_ty(&mut p.ty, &local_defs); }
+        rewrite_ty(&mut f.ret_ty, &local_defs);
+        for c in f.pre_conds.iter_mut() { rewrite_expr(c, &local_defs); }
+        for c in f.post_conds.iter_mut() { rewrite_expr(c, &local_defs); }
+        rewrite_stmts(&mut f.body, &local_defs);
+    }
+    for t in module.tests.iter_mut() {
+        rewrite_stmts(&mut t.body, &unit_defs);
+    }
+}
+
 pub fn desugar_impls_and_methods(module: &mut Module) {
     let impls = std::mem::take(&mut module.impls);
     for imp in impls {
@@ -3722,6 +4351,7 @@ pub fn desugar_impls_and_methods(module: &mut Module) {
             module.functions.push(method);
         }
     }
+    erase_units(module);
     let mut struct_fields: HashMap<String, HashMap<String, TypeExpr>> = HashMap::new();
     for st in &module.structs {
         let mut fmap = HashMap::new();
@@ -5464,4 +6094,85 @@ mod tests {
         assert!(m.functions.iter().any(|f| f.name == "Vec2__dot"));
     }
 
+
+    #[test]
+    fn v30_units_rational_exponents_and_affine_rules() {
+        let src = r#"
+unit N = kg * m / s^2;
+unit J = N * m;
+unit K_IC = Pa * m^(1/2);
+unit Pa = N / m^2;
+
+fn heat_diff(t1: degC, t2: degC) -> K {
+    return t1 - t2;
+}
+fn trig_ok(a: rad) -> float {
+    return sin(a);
+}
+fn trig_deg(a: deg) -> float {
+    return cos(deg_to_rad(a));
+}
+fn main() -> int {
+    let d: K = heat_diff(degC(100.0), degC(25.0));
+    let _x: float = strip_unit(d) + trig_ok(rad(0.5)) + trig_deg(deg(60.0));
+    return 0;
+}
+"#;
+        let (_m, res, pre) = check_with_speculative_patches(src); assert!(pre.is_empty(), "pre errs: {:?}", pre); let diags = res.diagnostics;
+        assert!(diags.is_empty(), "unexpected diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn v30_affine_addition_and_mul_rejected() {
+        let src = r#"
+fn bad_add(a: degC, b: degC) -> degC {
+    return a + b;
+}
+fn bad_mul(a: degC, b: s) -> float {
+    return strip_unit(a * b);
+}
+"#;
+        let (_m, res, pre) = check_with_speculative_patches(src); assert!(pre.is_empty(), "pre errs: {:?}", pre); let diags = res.diagnostics;
+        assert!(diags.iter().any(|d| d.code == "VXL-S001"), "expected VXL-S001, got {:?}", diags);
+    }
+
+    #[test]
+    fn v30_trig_with_degrees_rejected_vxl_s004() {
+        let src = r#"
+fn bad_trig(a: deg) -> float {
+    return sin(a);
+}
+"#;
+        let (_m, res, pre) = check_with_speculative_patches(src); assert!(pre.is_empty(), "pre errs: {:?}", pre); let diags = res.diagnostics;
+        assert!(diags.iter().any(|d| d.code == "VXL-S004"), "expected VXL-S004, got {:?}", diags);
+    }
+
+    #[test]
+    fn v30_dimension_mismatch_rejected() {
+        let src = r#"
+fn bad_dim(a: m, b: s) -> m {
+    return a + b;
+}
+"#;
+        let (_m, res, pre) = check_with_speculative_patches(src); assert!(pre.is_empty(), "pre errs: {:?}", pre); let diags = res.diagnostics;
+        assert!(!diags.is_empty(), "expected dimension mismatch error");
+    }
+
+    #[test]
+    fn v30_law_and_rand_assumed_effects() {
+        let src = r#"
+law energy_conservation(e_in: float, e_out: float) {
+    e_in == e_out;
+}
+
+fn sample_u() -> float @[rand] {
+    return 0.5;
+}
+fn empirical_fit(x: float) -> float @[assumed] {
+    return x * 1.25;
+}
+"#;
+        let (_m, res, pre) = check_with_speculative_patches(src); assert!(pre.is_empty(), "pre errs: {:?}", pre); let diags = res.diagnostics;
+        assert!(diags.is_empty(), "unexpected diagnostics: {:?}", diags);
+    }
 }
