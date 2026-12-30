@@ -1,11 +1,23 @@
 //! Stateful 2-tool MCP v4 runtime (`vexil_find` + `vexil_exec`, std-only, MSRV 1.63.0).
 
+use crate::sidecar::{SidecarPool, SidecarSpec};
 use std::collections::{HashMap, VecDeque};
+use vexil_verify::sci_kernels_p3a::{
+    exec_bio_mm_kinetics, exec_bio_oligo_tm, exec_chem_arrhenius, exec_chem_nernst,
+    exec_chem_ph_buffer, exec_phys_carnot, exec_phys_coulomb, exec_phys_snell, exec_stat_chi2_gof,
+    exec_stat_spearman,
+};
+use vexil_verify::sci_kernels_p3b::{
+    exec_clim_albedo_eq, exec_clim_clausius, exec_clim_co2_forcing, exec_clim_planck,
+    exec_mat_fick, exec_mat_hall_petch, exec_mat_young, exec_sig_fir, exec_sig_hann,
+    exec_sig_snr_db,
+};
 use vexil_verify::sci_tools::{
     exec_chem_balance, exec_ode_rk4_harmonic, exec_phys_unit_convert, exec_stat_desc,
     exec_stat_fdr_bh, exec_stat_ols, find_tools,
 };
 use vexil_verify::sha256_hex;
+use vexil_verify::viz_ext::render_hist_ecdf_svg;
 use vexil_verify::viz_ir::{
     render_svg, verify_scene, VizAxis, VizLayer, VizLayerKind, VizScale, VizScene,
 };
@@ -13,6 +25,7 @@ use vexil_verify::viz_ir::{
 pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 const TOOLS: &[(&str, usize)] = &[
+    // Phase 1 & 2 native tools (14)
     ("stat.desc.summary", 1),
     ("stat.ols.fit", 2),
     ("phys.unit.convert", 3),
@@ -27,6 +40,33 @@ const TOOLS: &[(&str, usize)] = &[
     ("bio.seq.gc", 1),
     ("stat.welch.ttest", 2),
     ("sig.fft.power", 1),
+    // Phase 3A & 3B native tools (20) + viz aliases (2) -> 36 native Rust tools
+    ("stat.corr.spearman", 2),
+    ("stat.chi2.gof", 2),
+    ("phys.em.coulomb", 3),
+    ("phys.thermo.carnot", 2),
+    ("phys.optics.snell", 3),
+    ("chem.ph.buffer", 3),
+    ("chem.arrhenius.k", 3),
+    ("chem.nernst.emf", 3),
+    ("bio.seq.tm", 1),
+    ("bio.kin.mm", 3),
+    ("sig.win.hann", 1),
+    ("sig.snr.db", 2),
+    ("sig.filt.fir", 2),
+    ("clim.rad.planck", 2),
+    ("clim.albedo.eq", 2),
+    ("clim.sat.clausius", 1),
+    ("clim.co2.forcing", 2),
+    ("mat.mech.young", 2),
+    ("mat.diff.fick", 2),
+    ("mat.hall.petch", 3),
+    ("viz.svg.scatter", 2),
+    ("viz.svg.hist", 2),
+    // [S]-tier live Python sidecar tools (3) -> 39 executable tools total
+    ("stat.boot.ci", 2),
+    ("sig.stft.spec", 2),
+    ("chem.rdkit.desc", 1),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +127,7 @@ pub struct CachedNode {
     pub val: RefValue,
     pub unit: String,
     pub summary: String,
+    pub opaque_axiom: Option<String>,
 }
 
 pub struct SessionStore {
@@ -360,6 +401,53 @@ fn parse_i128_vec(arg: &str) -> Result<Vec<i128>, String> {
         .collect()
 }
 
+fn fmt_json_f64_vec(xs: &[f64]) -> String {
+    let parts: Vec<String> = xs.iter().map(|v| format!("{}", v)).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn resolve_sidecar_worker() -> Result<String, String> {
+    if let Ok(path) = std::env::var("VEXIL_SIDECAR_PY") {
+        if std::path::Path::new(&path).exists() {
+            return Ok(path);
+        }
+        return Err(format!("VEXIL_SIDECAR_PY not found: {}", path));
+    }
+    for cand in &[
+        "examples/vexil_sidecar_worker.py",
+        "../../examples/vexil_sidecar_worker.py",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return Ok((*cand).to_string());
+        }
+    }
+    Err("sidecar worker not found (set VEXIL_SIDECAR_PY or run from repo root)".into())
+}
+
+fn run_sidecar(id: &str, payload: &str) -> Result<(String, String), String> {
+    let worker = resolve_sidecar_worker()?;
+    let bytes = std::fs::read(&worker).map_err(|e| format!("read sidecar {}: {}", worker, e))?;
+    let lock = sha256_hex(&bytes);
+    let mut pool = SidecarPool::new();
+    pool.register(SidecarSpec {
+        id: id.to_string(),
+        lock_sha256: lock.clone(),
+        program: "python3".to_string(),
+        args: vec![worker],
+        canary_input: "{\"tool\":\"__canary__\"}".to_string(),
+        canary_expected_substr: "vexil-sidecar-v1-ok".to_string(),
+    })?;
+    if !pool.run_canary(&lock)? {
+        return Err(format!("sidecar canary failed for `{}`", id));
+    }
+    let rc = pool.invoke(&lock, payload)?;
+    let out = rc.stdout.trim().to_string();
+    if !out.contains("\"ok\":true") {
+        return Err(format!("sidecar `{}` rejected input: {}", id, out));
+    }
+    Ok((out, format!("sidecar:{}:{}", id, &lock[..12])))
+}
+
 fn resolved_cache_key(tool: &str, args: &[String], store: &SessionStore) -> String {
     let mut parts = format!("T({}:{})#", tool.len(), tool);
     for a in args {
@@ -367,7 +455,13 @@ fn resolved_cache_key(tool: &str, args: &[String], store: &SessionStore) -> Stri
             match store.peek(id) {
                 Some(e) => {
                     let fp = e.val.fingerprint();
-                    parts.push_str(&format!("R({}:{},{}:{})#", e.unit.len(), e.unit, fp.len(), fp));
+                    parts.push_str(&format!(
+                        "R({}:{},{}:{})#",
+                        e.unit.len(),
+                        e.unit,
+                        fp.len(),
+                        fp
+                    ));
                 }
                 None => parts.push_str(&format!("M({}:{})#", id.len(), id)),
             }
@@ -382,23 +476,26 @@ fn eval_node(
     tool: &str,
     args: &[String],
     store: &mut SessionStore,
-) -> Result<(RefValue, &'static str), String> {
+) -> Result<(RefValue, &'static str, Option<String>), String> {
     match tool {
         "stat.desc.summary" => {
             let v = parse_vec(&args[0], store)?;
             let (mean, std, min_v, max_v) = exec_stat_desc(&v)?;
-            Ok((RefValue::VecF64(vec![mean, std, min_v, max_v]), "tuple4"))
+            Ok((RefValue::VecF64(vec![mean, std, min_v, max_v]), "tuple4", None))
         }
         "stat.ols.fit" => {
             let (x, y) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
             let (slope, intercept, r2) = exec_stat_ols(&x, &y)?;
-            Ok((RefValue::VecF64(vec![slope, intercept, r2]), "fit"))
+            Ok((RefValue::VecF64(vec![slope, intercept, r2]), "fit", None))
         }
         "phys.unit.convert" => {
             let val = parse_finite_f64(&args[0], "scalar")?;
-            let (u0, u1) = (args[1].trim_matches('"'), args[2].trim_matches('"'));
+            let (u0, u1) = (
+                strip_matching_quotes(&args[1])?,
+                strip_matching_quotes(&args[2])?,
+            );
             let out = exec_phys_unit_convert(val, u0, u1)?;
-            Ok((RefValue::Scalar(out), "converted"))
+            Ok((RefValue::Scalar(out), "converted", None))
         }
         "phys.ode.rk4_harmonic" => {
             let x0 = parse_finite_f64(&args[0], "x0")?;
@@ -407,7 +504,7 @@ fn eval_node(
             let dt = parse_finite_f64(&args[3], "dt")?;
             let steps: usize = args[4].trim().parse().map_err(|_| "bad steps".to_string())?;
             let (x, v, drift) = exec_ode_rk4_harmonic(x0, v0, omega, dt, steps)?;
-            Ok((RefValue::VecF64(vec![x, v, drift]), "state"))
+            Ok((RefValue::VecF64(vec![x, v, drift]), "state", None))
         }
         "chem.balance.check" => {
             let lhs = parse_i128_vec(&args[0])?;
@@ -416,24 +513,43 @@ fn eval_node(
             Ok((
                 RefValue::Text(if ok { "balanced" } else { "unbalanced" }.to_string()),
                 "bool",
+                None,
             ))
         }
         "stat.test.fdr_bh" => {
             let p = parse_vec(&args[0], store)?;
             let q = exec_stat_fdr_bh(&p)?;
-            Ok((RefValue::VecF64(q), "qval"))
+            Ok((RefValue::VecF64(q), "qval", None))
         }
-        "viz.plot.scatter_ci" => {
+        "viz.plot.scatter_ci" | "viz.svg.scatter" => {
             let (x, y) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
-            let n = x.len().min(y.len());
-            let (xmin, xmax) = x
-                .iter()
-                .take(n)
-                .fold((0.0f64, 1.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-            let (ymin, ymax) = y
-                .iter()
-                .take(n)
-                .fold((0.0f64, 1.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            if x.is_empty() || x.len() != y.len() {
+                return Err("x and y must be non-empty and same length".into());
+            }
+            let (mut xmin, mut xmax) = (x[0], x[0]);
+            let (mut ymin, mut ymax) = (y[0], y[0]);
+            for (&xv, &yv) in x.iter().zip(y.iter()) {
+                if xv < xmin {
+                    xmin = xv;
+                }
+                if xv > xmax {
+                    xmax = xv;
+                }
+                if yv < ymin {
+                    ymin = yv;
+                }
+                if yv > ymax {
+                    ymax = yv;
+                }
+            }
+            if (xmax - xmin).abs() < 1e-12 {
+                xmin -= 0.5;
+                xmax += 0.5;
+            }
+            if (ymax - ymin).abs() < 1e-12 {
+                ymin -= 0.5;
+                ymax += 0.5;
+            }
             let scene = VizScene {
                 title: "Scatter CI".to_string(),
                 width: 480,
@@ -464,15 +580,24 @@ fn eval_node(
                     alpha: 0.7,
                 }],
                 data_sha256: sha256_hex(format!("{:?}", args).as_bytes()),
-                code_sha256: sha256_hex(b"viz.plot.scatter_ci"),
+                code_sha256: sha256_hex(tool.as_bytes()),
             };
             let svg = render_svg(&scene)?;
-            Ok((RefValue::Svg(svg), "svg"))
+            Ok((RefValue::Svg(svg), "svg", None))
+        }
+        "viz.svg.hist" => {
+            let x = parse_vec(&args[0], store)?;
+            let bins: usize = args[1]
+                .trim()
+                .parse()
+                .map_err(|_| "bad bins".to_string())?;
+            let svg = render_hist_ecdf_svg("Histogram", &x, bins, "1")?;
+            Ok((RefValue::Svg(svg), "svg", None))
         }
         "viz.check.prepixel" => {
             let ymin = parse_finite_f64(&args[0], "ymin")?;
             let ymax = parse_finite_f64(&args[1], "ymax")?;
-            let cmap = args[2].trim_matches('"');
+            let cmap = strip_matching_quotes(&args[2])?;
             let scene = VizScene {
                 title: "Bar Audit".to_string(),
                 width: 400,
@@ -506,14 +631,14 @@ fn eval_node(
                 code_sha256: sha256_hex(b"viz.check.prepixel"),
             };
             let manifest = verify_scene(&scene);
-            Ok((RefValue::Text(manifest.to_compact_json()), "manifest"))
+            Ok((RefValue::Text(manifest.to_compact_json()), "manifest", None))
         }
         "phys.gas.ideal" => {
             let n = parse_finite_f64(&args[0], "n_mol")?;
             let t = parse_finite_f64(&args[1], "temp_k")?;
             let v = parse_finite_f64(&args[2], "vol_m3")?;
             let p = vexil_verify::sci_tools_ext::exec_phys_ideal_gas(n, t, v)?;
-            Ok((RefValue::Scalar(p), "Pa"))
+            Ok((RefValue::Scalar(p), "Pa", None))
         }
         "mat.xrd.bragg" => {
             let lam = parse_finite_f64(&args[0], "lambda_nm")?;
@@ -523,28 +648,208 @@ fn eval_node(
                 return Err("order must be positive integer >= 1".to_string());
             }
             let d = vexil_verify::sci_tools_ext::exec_mat_bragg_d(lam, theta, ord_f as u32)?;
-            Ok((RefValue::Scalar(d), "nm"))
+            Ok((RefValue::Scalar(d), "nm", None))
         }
         "chem.mass.molar" => {
             let formula = strip_matching_quotes(&args[0])?;
             let mass = vexil_verify::sci_tools_ext::exec_chem_molar_mass(formula)?;
-            Ok((RefValue::Scalar(mass), "g/mol"))
+            Ok((RefValue::Scalar(mass), "g/mol", None))
         }
         "bio.seq.gc" => {
             let seq = strip_matching_quotes(&args[0])?;
             let (gc, len) = vexil_verify::sci_tools_ext::exec_bio_gc_content(seq)?;
-            Ok((RefValue::Text(format!("{{\"gc\":{:.6},\"len\":{}}}", gc, len)), "ratio"))
+            Ok((
+                RefValue::Text(format!("{{\"gc\":{:.6},\"len\":{}}}", gc, len)),
+                "ratio",
+                None,
+            ))
         }
         "stat.welch.ttest" => {
             let a = parse_vec(&args[0], store)?;
             let b = parse_vec(&args[1], store)?;
             let (t, df) = vexil_verify::sci_tools_ext::exec_stat_ttest(&a, &b)?;
-            Ok((RefValue::Text(format!("{{\"t\":{:.6},\"df\":{:.4}}}", t, df)), "t_stat"))
+            Ok((
+                RefValue::Text(format!("{{\"t\":{:.6},\"df\":{:.4}}}", t, df)),
+                "t_stat",
+                None,
+            ))
         }
         "sig.fft.power" => {
             let sig = parse_vec(&args[0], store)?;
             let pwr = vexil_verify::sci_tools_ext::exec_sig_fft_power(&sig)?;
-            Ok((RefValue::VecF64(pwr), "power"))
+            Ok((RefValue::VecF64(pwr), "power", None))
+        }
+        // --- Phase 3A native kernels ---
+        "stat.corr.spearman" => {
+            let (x, y) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            Ok((RefValue::Scalar(exec_stat_spearman(&x, &y)?), "rho", None))
+        }
+        "stat.chi2.gof" => {
+            let (obs, exp) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            Ok((
+                RefValue::Scalar(exec_stat_chi2_gof(&obs, &exp)?),
+                "chi2",
+                None,
+            ))
+        }
+        "phys.em.coulomb" => {
+            let q1 = parse_finite_f64(&args[0], "q1")?;
+            let q2 = parse_finite_f64(&args[1], "q2")?;
+            let r = parse_finite_f64(&args[2], "r")?;
+            Ok((RefValue::Scalar(exec_phys_coulomb(q1, q2, r)?), "N", None))
+        }
+        "phys.thermo.carnot" => {
+            let th = parse_finite_f64(&args[0], "t_hot_k")?;
+            let tc = parse_finite_f64(&args[1], "t_cold_k")?;
+            Ok((RefValue::Scalar(exec_phys_carnot(th, tc)?), "frac", None))
+        }
+        "phys.optics.snell" => {
+            let n1 = parse_finite_f64(&args[0], "n1")?;
+            let n2 = parse_finite_f64(&args[1], "n2")?;
+            let th = parse_finite_f64(&args[2], "theta1_deg")?;
+            Ok((RefValue::Scalar(exec_phys_snell(n1, n2, th)?), "deg", None))
+        }
+        "chem.ph.buffer" => {
+            let pka = parse_finite_f64(&args[0], "pka")?;
+            let base = parse_finite_f64(&args[1], "base_m")?;
+            let acid = parse_finite_f64(&args[2], "acid_m")?;
+            Ok((
+                RefValue::Scalar(exec_chem_ph_buffer(pka, base, acid)?),
+                "pH",
+                None,
+            ))
+        }
+        "chem.arrhenius.k" => {
+            let a = parse_finite_f64(&args[0], "a_pre")?;
+            let ea = parse_finite_f64(&args[1], "ea_j_mol")?;
+            let t = parse_finite_f64(&args[2], "temp_k")?;
+            Ok((
+                RefValue::Scalar(exec_chem_arrhenius(a, ea, t)?),
+                "1/s",
+                None,
+            ))
+        }
+        "chem.nernst.emf" => {
+            let e0 = parse_finite_f64(&args[0], "e0_v")?;
+            let n = parse_finite_f64(&args[1], "n_elec")?;
+            let q = parse_finite_f64(&args[2], "q_rxn")?;
+            Ok((RefValue::Scalar(exec_chem_nernst(e0, n, q)?), "V", None))
+        }
+        "bio.seq.tm" => {
+            let seq = strip_matching_quotes(&args[0])?;
+            Ok((RefValue::Scalar(exec_bio_oligo_tm(seq)?), "C", None))
+        }
+        "bio.kin.mm" => {
+            let s = parse_finite_f64(&args[0], "s_conc")?;
+            let vmax = parse_finite_f64(&args[1], "vmax")?;
+            let km = parse_finite_f64(&args[2], "km")?;
+            Ok((
+                RefValue::Scalar(exec_bio_mm_kinetics(s, vmax, km)?),
+                "rate",
+                None,
+            ))
+        }
+        // --- Phase 3B native kernels ---
+        "sig.win.hann" => {
+            let x = parse_vec(&args[0], store)?;
+            Ok((RefValue::VecF64(exec_sig_hann(&x)?), "x[]", None))
+        }
+        "sig.snr.db" => {
+            let (s, n) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            Ok((RefValue::Scalar(exec_sig_snr_db(&s, &n)?), "dB", None))
+        }
+        "sig.filt.fir" => {
+            let (x, h) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            Ok((RefValue::VecF64(exec_sig_fir(&x, &h)?), "y[]", None))
+        }
+        "clim.rad.planck" => {
+            let lam = parse_finite_f64(&args[0], "lambda_m")?;
+            let t = parse_finite_f64(&args[1], "temp_k")?;
+            Ok((
+                RefValue::Scalar(exec_clim_planck(lam, t)?),
+                "W/sr/m3",
+                None,
+            ))
+        }
+        "clim.albedo.eq" => {
+            let s0 = parse_finite_f64(&args[0], "s0_wm2")?;
+            let a = parse_finite_f64(&args[1], "albedo")?;
+            Ok((RefValue::Scalar(exec_clim_albedo_eq(s0, a)?), "K", None))
+        }
+        "clim.sat.clausius" => {
+            let t = parse_finite_f64(&args[0], "temp_k")?;
+            Ok((RefValue::Scalar(exec_clim_clausius(t)?), "Pa", None))
+        }
+        "clim.co2.forcing" => {
+            let c = parse_finite_f64(&args[0], "c_ppm")?;
+            let c0 = parse_finite_f64(&args[1], "c0_ppm")?;
+            Ok((
+                RefValue::Scalar(exec_clim_co2_forcing(c, c0)?),
+                "W/m2",
+                None,
+            ))
+        }
+        "mat.mech.young" => {
+            let stress = parse_finite_f64(&args[0], "stress_pa")?;
+            let strain = parse_finite_f64(&args[1], "strain")?;
+            Ok((
+                RefValue::Scalar(exec_mat_young(stress, strain)?),
+                "Pa",
+                None,
+            ))
+        }
+        "mat.diff.fick" => {
+            let d = parse_finite_f64(&args[0], "d_m2_s")?;
+            let t = parse_finite_f64(&args[1], "time_s")?;
+            Ok((RefValue::Scalar(exec_mat_fick(d, t)?), "m", None))
+        }
+        "mat.hall.petch" => {
+            let s0 = parse_finite_f64(&args[0], "sigma0_pa")?;
+            let ky = parse_finite_f64(&args[1], "k_y")?;
+            let d = parse_finite_f64(&args[2], "d_m")?;
+            Ok((
+                RefValue::Scalar(exec_mat_hall_petch(s0, ky, d)?),
+                "Pa",
+                None,
+            ))
+        }
+        // --- [S]-tier live Python sidecar tools ---
+        "stat.boot.ci" => {
+            let x = parse_vec(&args[0], store)?;
+            let n: usize = args[1]
+                .trim()
+                .parse()
+                .map_err(|_| "bad n_boot".to_string())?;
+            let payload = format!(
+                "{{\"tool\":\"stat.boot.ci\",\"args\":[{},{}]}}",
+                fmt_json_f64_vec(&x),
+                n
+            );
+            let (out, ax) = run_sidecar("stat.boot.ci", &payload)?;
+            Ok((RefValue::Text(out), "ci2", Some(ax)))
+        }
+        "sig.stft.spec" => {
+            let x = parse_vec(&args[0], store)?;
+            let win: usize = args[1]
+                .trim()
+                .parse()
+                .map_err(|_| "bad win_len".to_string())?;
+            let payload = format!(
+                "{{\"tool\":\"sig.stft.spec\",\"args\":[{},{}]}}",
+                fmt_json_f64_vec(&x),
+                win
+            );
+            let (out, ax) = run_sidecar("sig.stft.spec", &payload)?;
+            Ok((RefValue::Text(out), "mat", Some(ax)))
+        }
+        "chem.rdkit.desc" => {
+            let smiles = strip_matching_quotes(&args[0])?;
+            let payload = format!(
+                "{{\"tool\":\"chem.rdkit.desc\",\"args\":[\"{}\"]}}",
+                esc(smiles)
+            );
+            let (out, ax) = run_sidecar("chem.rdkit.desc", &payload)?;
+            Ok((RefValue::Text(out), "desc", Some(ax)))
         }
         _ => Err(format!("unknown tool `{}`", tool)),
     }
@@ -585,53 +890,93 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
             .collect();
         return format!("{{\"ok\":true,\"plan\":[{}]}}", plan.join(","));
     }
-    let (mut refs, mut sum, mut receipt_parts) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut refs, mut sum, mut receipt_parts, mut axioms) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (lhs, tool, args) in &nodes {
         let key = resolved_cache_key(tool, args, store);
         if let Some(cached) = store.node_cache.get(&key).cloned() {
             let fp = cached.val.fingerprint();
-            receipt_parts.push(format!("{}:{}:{}:{}:{}:{}", lhs.len(), lhs, tool.len(), tool, fp.len(), fp));
-            store.put(
+            receipt_parts.push(format!(
+                "{}:{}:{}:{}:{}:{}",
+                lhs.len(),
                 lhs,
-                cached.val,
-                &cached.unit,
-                &format!("{{\"tool\":\"{}\",\"cached\":true}}", esc(tool)),
-            );
+                tool.len(),
+                tool,
+                fp.len(),
+                fp
+            ));
+            let ev = match &cached.opaque_axiom {
+                Some(ax) => {
+                    axioms.push(format!("\"{}\"", esc(ax)));
+                    format!(
+                        "{{\"tool\":\"{}\",\"cached\":true,\"opaque_axiom\":\"{}\"}}",
+                        esc(tool),
+                        esc(ax)
+                    )
+                }
+                None => format!("{{\"tool\":\"{}\",\"cached\":true}}", esc(tool)),
+            };
+            store.put(lhs, cached.val, &cached.unit, &ev);
             refs.push(format!("\"{}\"", esc(lhs)));
             sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&cached.summary)));
             continue;
         }
-        let (val, unit) = match eval_node(tool, args, store) {
+        let (val, unit, opaque) = match eval_node(tool, args, store) {
             Ok(v) => v,
             Err(e) => return err_json(&e, &format!("check args for {}", tool)),
         };
         let s = val.summary();
-        store.put(
-            lhs,
-            val.clone(),
-            unit,
-            &format!("{{\"tool\":\"{}\"}}", esc(tool)),
-        );
+        let ev = match &opaque {
+            Some(ax) => {
+                axioms.push(format!("\"{}\"", esc(ax)));
+                format!(
+                    "{{\"tool\":\"{}\",\"opaque_axiom\":\"{}\"}}",
+                    esc(tool),
+                    esc(ax)
+                )
+            }
+            None => format!("{{\"tool\":\"{}\"}}", esc(tool)),
+        };
+        store.put(lhs, val.clone(), unit, &ev);
         let fp = val.fingerprint();
-        receipt_parts.push(format!("{}:{}:{}:{}:{}:{}", lhs.len(), lhs, tool.len(), tool, fp.len(), fp));
+        receipt_parts.push(format!(
+            "{}:{}:{}:{}:{}:{}",
+            lhs.len(),
+            lhs,
+            tool.len(),
+            tool,
+            fp.len(),
+            fp
+        ));
         store.node_cache.insert(
             key,
             CachedNode {
                 val,
                 unit: unit.to_string(),
                 summary: s.clone(),
+                opaque_axiom: opaque,
             },
         );
         refs.push(format!("\"{}\"", esc(lhs)));
         sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&s)));
     }
     let sha = sha256_hex(receipt_parts.join("|").as_bytes());
-    format!(
-        "{{\"ok\":true,\"refs\":[{}],\"summary\":{{{}}},\"receipt_sha256\":\"{}\"}}",
-        refs.join(","),
-        sum.join(","),
-        sha
-    )
+    if axioms.is_empty() {
+        format!(
+            "{{\"ok\":true,\"refs\":[{}],\"summary\":{{{}}},\"receipt_sha256\":\"{}\"}}",
+            refs.join(","),
+            sum.join(","),
+            sha
+        )
+    } else {
+        format!(
+            "{{\"ok\":true,\"refs\":[{}],\"summary\":{{{}}},\"opaque_axioms\":[{}],\"receipt_sha256\":\"{}\"}}",
+            refs.join(","),
+            sum.join(","),
+            axioms.join(","),
+            sha
+        )
+    }
 }
 
 #[cfg(test)]
@@ -655,7 +1000,6 @@ mod tests {
         assert!(res.contains("\"ok\":true") && res.contains("\"receipt_sha256\":"));
         assert!(s.get("r2").is_some() && s.get("r3").is_some());
 
-        // Rebinding r1 must NOT return stale cached r2
         let res2 = handle_vexil_exec(
             &mut s,
             "r1 = stat.desc.summary([0.2, 0.4, 0.6])\nr2 = stat.test.fdr_bh(ref:r1)",
@@ -668,8 +1012,10 @@ mod tests {
     #[test]
     fn test_rejects_nan_and_rk4_dos() {
         let mut s = SessionStore::default();
-        assert!(handle_vexil_exec(&mut s, "r1 = stat.desc.summary([1.0, NaN])", false)
-            .contains("\"ok\":false"));
+        assert!(
+            handle_vexil_exec(&mut s, "r1 = stat.desc.summary([1.0, NaN])", false)
+                .contains("\"ok\":false")
+        );
         assert!(handle_vexil_exec(
             &mut s,
             "r1 = phys.ode.rk4_harmonic(1.0, 0.0, 1.0, 0.01, 99999999)",
@@ -681,12 +1027,21 @@ mod tests {
     #[test]
     fn test_p3_strict_brackets_quotes_and_full_fingerprint_receipt() {
         let mut st = SessionStore::default();
-        assert!(handle_vexil_exec(&mut st, "r = stat.desc.summary([1,2)", false).contains("\"ok\":false"));
-        assert!(handle_vexil_exec(&mut st, "r = chem.mass.molar(\"H2O')", false).contains("\"ok\":false"));
+        assert!(
+            handle_vexil_exec(&mut st, "r = stat.desc.summary([1,2)", false)
+                .contains("\"ok\":false")
+        );
+        assert!(
+            handle_vexil_exec(&mut st, "r = chem.mass.molar(\"H2O')", false)
+                .contains("\"ok\":false")
+        );
         let r1 = handle_vexil_exec(&mut st, "r = sig.fft.power([1,0,0,0,0,0])", false);
         let r2 = handle_vexil_exec(&mut st, "r = sig.fft.power([1,0,0,0,0,0.00001])", false);
         assert!(r1.contains("\"ok\":true") && r2.contains("\"ok\":true"));
-        assert_ne!(r1, r2, "full-fingerprint receipt_sha256 must distinguish vectors past index 3 / 1e-4");
+        assert_ne!(
+            r1, r2,
+            "full-fingerprint receipt_sha256 must distinguish vectors past index 3 / 1e-4"
+        );
     }
 
     #[test]
@@ -704,5 +1059,18 @@ mod tests {
         let mut s = SessionStore::default();
         let res = handle_vexil_exec(&mut s, "r1 = stat.ols.fiit([1,2],[2,4])", false);
         assert!(res.contains("\"ok\":false") && res.contains("stat.ols.fit"));
+    }
+
+    #[test]
+    fn test_p3_native_and_sidecar_tools() {
+        let mut s = SessionStore::default();
+        let ir = "r1 = phys.thermo.carnot(600.0, 300.0)\nr2 = clim.co2.forcing(560.0, 280.0)\nr3 = viz.svg.hist([1,2,2,3,4], 4)";
+        let res = handle_vexil_exec(&mut s, ir, false);
+        assert!(res.contains("\"ok\":true") && res.contains("0.500000"));
+        assert!(handle_vexil_exec(&mut s, "r = viz.svg.scatter([1,2], [1])", false)
+            .contains("\"ok\":false"));
+        let sc = handle_vexil_exec(&mut s, "r1 = stat.boot.ci([1.0,2.0,3.0,4.0], 100)", false);
+        assert!(sc.contains("\"ok\":true") && sc.contains("\"opaque_axioms\":[\"sidecar:stat.boot.ci:"));
+        assert!(s.peek("r1").unwrap().evidence_json.contains("opaque_axiom"));
     }
 }

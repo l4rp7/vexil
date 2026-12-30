@@ -305,9 +305,22 @@ pub fn exec_phys_unit_convert(val: f64, from: &str, to: &str) -> Result<f64, Str
         };
     }
     match (from, to) {
-        ("K", "K") | ("C", "C") => Ok(val),
-        ("K", "C") => Ok(val - 273.15),
-        ("C", "K") => Ok(val + 273.15),
+        ("K", "K") => {
+            if val < 0.0 { return Err("temperature below absolute zero (0 K)".into()); }
+            Ok(val)
+        }
+        ("C", "C") => {
+            if val < -273.15 { return Err("temperature below absolute zero (-273.15 C)".into()); }
+            Ok(val)
+        }
+        ("K", "C") => {
+            if val < 0.0 { return Err("temperature below absolute zero (0 K)".into()); }
+            Ok(val - 273.15)
+        }
+        ("C", "K") => {
+            if val < -273.15 { return Err("temperature below absolute zero (-273.15 C)".into()); }
+            Ok(val + 273.15)
+        }
         _ => Err("unsupported unit pair".into()),
     }
 }

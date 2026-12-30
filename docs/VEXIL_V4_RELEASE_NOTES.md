@@ -1,0 +1,39 @@
+# Vexil v4.0.0 Release Notes
+
+**Release Date:** 2026-12-30 · **Zero external Rust crates** · **MSRV:** `rustc 1.63.0`
+
+Vexil v4.0.0 extends the pure-Rust compiler and agent oracle into a **stateful scientific platform** built around compact agent interaction, dimensional/statistical rigor, and reproducible verification bundles.
+
+## Highlights
+
+- **2-Tool Stateful MCP Runtime (`vexil_find` + `vexil_exec`)**
+  - Replaces large multi-tool prompt overhead with on-demand discovery (`vexil_find`) and persistent flat-IR execution (`vexil_exec`).
+  - SSA registers and `ref:rN` handles keep large arrays and intermediate objects inside `SessionStore` with LRU eviction and content-addressed node caching.
+  - Supports `dry_run` planning, typo-tolerant repair hints, and deterministic SHA-256 receipts (`receipt_sha256`).
+- **4-Axis Orthogonal `Evidence` Model**
+  - Tracks `FormalAxis`, `NumericAxis`, `EmpiricalAxis`, and `ReproAxis` independently with monotone-meet `join` semantics.
+  - Adds `OpaqueAxiom` attestation checks and `BlindHoldoutGuard` commitment/re-entry protection to guard against unverified claims and holdout leakage.
+- **60-Tool Scientific Catalog & 39 Executable Tools**
+  - Catalog spans 60 domain tools across Statistics, Physics, Materials/XRD, Chemistry/Stoichiometry, Biology/Sequences, Signal/FFT, Climate, and Pre-Pixel Visualization.
+  - Ships **36 native zero-dependency Rust tools** directly in the Vexil runtime plus **3 live `[S]`-tier Python sidecar tools** (`stat.boot.ci`, `sig.stft.spec`, `chem.rdkit.desc`) routed through `SidecarPool` with golden-input canary checks and explicit `"opaque_axiom"` evidence tags.
+- **Pre-Pixel Visualization Audit (`viz.check.prepixel` / `viz.plot.*` / `viz.svg.*`)**
+  - Verifies bar zero-baselines, colormap monotonicity (flagging rainbow/`jet`), finite bounds, and layout metadata *before* pixel rendering, paired with SVG generation (`viz.plot.scatter_ci`, `viz.svg.scatter`, `viz.svg.hist`).
+- **Reproducible Packaging (`vexil wrap --bundle`)**
+  - Bundles executed IR, session inputs, and hash-sealed SHA-256 receipts into self-contained artifacts (`vexil wrap-verify` for tamper detection).
+
+## Benchmarks (100-Task Live Eval)
+
+{{BENCH_TABLE}}
+
+## Upgrade & Verification
+
+- Check the compact agent reference: [`docs/VEXIL_AI_CARD.md`](VEXIL_AI_CARD.md).
+- Verify build & workspace suite: `RUSTFLAGS="-D warnings" cargo test --workspace`.
+- Try the CLI directly:
+  ```bash
+  vexil sci-find "bragg"
+  vexil sci-exec 'r1 = phys.unit.convert(1.5, "km", "m")'
+  vexil sci-exec 'r1 = viz.check.prepixel(0.0, 10.0, "viridis")'
+  vexil sci-exec 'r1 = stat.boot.ci([1.0, 2.0, 3.0, 4.0], 200)'
+  vexil wrap --bundle
+  ```

@@ -10,6 +10,26 @@ Vexil is a zero-dependency pure-Rust compiler (13 crates, 0 external crates) des
 
 ---
 
+
+## Vexil v4 Scientific Platform
+
+**Verified scientific computing for AI agents—without bloated tool schemas or silent errors.**
+
+Vexil v4 turns the zero-dependency `vexil` binary into a stateful scientific runtime designed for LLM workflows. Instead of loading dozens of JSON schemas into context or blindly trusting unverified Python snippets, agents interact with **just two MCP tools** and receive tamper-evident receipts on every step:
+
+- **2-Tool Stateful MCP (`vexil_find` + `vexil_exec`)**:
+  - `vexil_find(query, k)` searches the 60-tool scientific catalog on demand and returns compact signatures, unit contracts, and negative scopes (`not`).
+  - `vexil_exec(ir, dry_run)` runs flat SSA-style lines (`r1 = op(args...)`), passes intermediate results across calls via `ref:r1` handles, and emits a deterministic `receipt_sha256` JSON receipt with actionable repair patches on error.
+- **4-Axis `Evidence` Product**: Every result tracks four orthogonal verification axes—**Formal** (`none`/`checked`/`proven`), **Numeric** (`none`/`tol_banded`/`outward_bound`), **Empirical** (`none`/`sampled`/`controlled`/`blinded`), and **Repro** (`none`/`seeded`/`locked`/`bit_exact`)—so unverified external sidecars (`OpaqueAxiom`) or holdout re-entry (`BlindHoldoutGuard`) downgrade evidence explicitly rather than inflating confidence.
+- **60-Tool Catalog · 36 Native Rust Tools · Live Python Sidecar Bridge (39 Executable Tools)**: Covers Statistics, Physics, Chemistry, Biology, Signal/FFT, Climate, Materials/XRD, and Pre-Pixel Visualization (`viz.check.prepixel` catches truncated bar axes, non-monotonic colormaps, and layout issues before rendering). Native Rust kernels execute in-process with zero external crates; `[S]`-tier sidecar tools (`stat.boot.ci`, `sig.stft.spec`, `chem.rdkit.desc`) run via `SidecarPool` with golden-input canary checks and `"opaque_axiom"` evidence tags.
+- **Reproducible Bundles (`vexil wrap --bundle` / `vexil wrap-verify`)**: Package scientific runs, inputs, flat-IR DAGs, and SHA-256 receipts into portable, tamper-evident bundles.
+
+### v4 Benchmark Snapshot (100-Task Live Eval)
+
+{{BENCH_TABLE}}
+
+> Quick start: `vexil sci-find "ode"` · `vexil sci-exec 'r1 = phys.unit.convert(100, "C", "K")'` · `vexil wrap --bundle` · Release notes: [`docs/VEXIL_V4_RELEASE_NOTES.md`](docs/VEXIL_V4_RELEASE_NOTES.md) · Cheat-sheet: [`docs/VEXIL_AI_CARD.md`](docs/VEXIL_AI_CARD.md)
+
 ## 10-Second Install
 
 ```bash
