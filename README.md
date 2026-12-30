@@ -21,8 +21,29 @@ Vexil v4 turns the zero-dependency `vexil` binary into a stateful scientific run
   - `vexil_find(query, k)` searches the 60-tool scientific catalog on demand and returns compact signatures, unit contracts, and negative scopes (`not`).
   - `vexil_exec(ir, dry_run)` runs flat SSA-style lines (`r1 = op(args...)`), passes intermediate results across calls via `ref:r1` handles, and emits a deterministic `receipt_sha256` JSON receipt with actionable repair patches on error.
 - **4-Axis `Evidence` Product**: Every result tracks four orthogonal verification axes—**Formal** (`none`/`checked`/`proven`), **Numeric** (`none`/`tol_banded`/`outward_bound`), **Empirical** (`none`/`sampled`/`controlled`/`blinded`), and **Repro** (`none`/`seeded`/`locked`/`bit_exact`)—so unverified external sidecars (`OpaqueAxiom`) or holdout re-entry (`BlindHoldoutGuard`) downgrade evidence explicitly rather than inflating confidence.
-- **60-Tool Catalog · 36 Native Rust Tools · Live Python Sidecar Bridge (39 Executable Tools)**: Covers Statistics, Physics, Chemistry, Biology, Signal/FFT, Climate, Materials/XRD, and Pre-Pixel Visualization (`viz.check.prepixel` catches truncated bar axes, non-monotonic colormaps, and layout issues before rendering). Native Rust kernels execute in-process with zero external crates; `[S]`-tier sidecar tools (`stat.boot.ci`, `sig.stft.spec`, `chem.rdkit.desc`) run via `SidecarPool` with golden-input canary checks and `"opaque_axiom"` evidence tags.
+- **100% Executable Scientific Catalog (47 Native Rust Tools + 12 Live Python Sidecars = 59 Unique / 60 Catalog Entries)**: Covers Statistics, Physics, Chemistry, Biology, Signal/FFT, Climate, Materials/XRD, and Pre-Pixel Visualization (`viz.check.prepixel` catches truncated bar axes, non-monotonic colormaps, and layout issues before rendering). Native Rust kernels execute in-process with zero external crates; `[S]`-tier sidecar tools (`stat.boot.ci`, `sig.stft.spec`, `chem.rdkit.desc`) run via `SidecarPool` with golden-input canary checks and `"opaque_axiom"` evidence tags.
 - **Reproducible Bundles (`vexil wrap --bundle` / `vexil wrap-verify`)**: Package scientific runs, inputs, flat-IR DAGs, and SHA-256 receipts into portable, tamper-evident bundles.
+
+
+### Quick Install & MCP Setup (Claude Desktop / Cursor / Any MCP Client)
+
+Download the prebuilt binary archive for Linux, macOS, or Windows from [GitHub Releases](https://github.com/l4rp7/vexil/releases/latest) (each archive includes `vexil`, `vexild`, `examples/vexil_sidecar_worker.py`, and `docs/VEXIL_AI_CARD.md`), or build locally with `cargo build --release --bin vexil`.
+
+Add Vexil to your MCP client config (`claude_desktop_config.json` or `.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "vexil": {
+      "command": "/path/to/vexil",
+      "args": ["mcp"],
+      "env": {
+        "VEXIL_SIDECAR_PY": "/path/to/examples/vexil_sidecar_worker.py"
+      }
+    }
+  }
+}
+```
 
 ### v4 Benchmark Snapshot (100-Task Live Eval)
 

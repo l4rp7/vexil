@@ -17,7 +17,11 @@ use vexil_verify::sci_tools::{
     exec_stat_fdr_bh, exec_stat_ols, find_tools,
 };
 use vexil_verify::sha256_hex;
-use vexil_verify::viz_ext::render_hist_ecdf_svg;
+use vexil_verify::sci_kernels_p4::{
+    exec_bio_align_sw, exec_bio_phylo_nj, exec_clim_idx_enso, exec_mat_dos_smear,
+    exec_sig_welch_psd, exec_stat_anova_oneway, render_heatmap_svg, render_violin_svg,
+};
+use vexil_verify::viz_ext::{render_hist_ecdf_svg, render_line_band_svg};
 use vexil_verify::viz_ir::{
     render_svg, verify_scene, VizAxis, VizLayer, VizLayerKind, VizScale, VizScene,
 };
@@ -63,10 +67,31 @@ const TOOLS: &[(&str, usize)] = &[
     ("mat.hall.petch", 3),
     ("viz.svg.scatter", 2),
     ("viz.svg.hist", 2),
-    // [S]-tier live Python sidecar tools (3) -> 39 executable tools total
+    // Phase 4 native tools (11) -> 47 native Rust tools
+    ("stat.test.ttest", 2),
+    ("viz.plot.line_band", 3),
+    ("viz.plot.hist_ecdf", 1),
+    ("stat.anova.oneway", 1),
+    ("bio.align.sw", 2),
+    ("bio.phylo.nj", 1),
+    ("sig.welch.psd", 2),
+    ("clim.idx.enso", 1),
+    ("mat.dos.smear", 2),
+    ("viz.svg.heatmap", 1),
+    ("viz.svg.violin", 1),
+    // [S]-tier live Python sidecar tools (12) -> 59 unique catalog tools (100% parity)
     ("stat.boot.ci", 2),
     ("sig.stft.spec", 2),
     ("chem.rdkit.desc", 1),
+    ("stat.mcmc.nuts", 1),
+    ("phys.fem.poisson", 1),
+    ("phys.quantum.tdse", 2),
+    ("chem.dft.sp", 1),
+    ("bio.fold.rna", 1),
+    ("clim.netcdf.slice", 2),
+    ("mat.md.lammps", 1),
+    ("viz.geo.choropleth", 2),
+    ("viz.mol.render", 1),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -860,6 +885,142 @@ fn eval_node(
             let (out, ax) = run_sidecar("chem.rdkit.desc", &payload)?;
             Ok((RefValue::Text(out), "desc", Some(ax)))
         }
+        // --- Phase 4 native tools (100% catalog parity) ---
+        "stat.test.ttest" => {
+            let (a, b) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            let (t, df) = vexil_verify::sci_tools_ext::exec_stat_ttest(&a, &b)?;
+            Ok((
+                RefValue::Text(format!("{{\"t\":{:.6},\"df\":{:.4}}}", t, df)),
+                "t_p",
+                None,
+            ))
+        }
+        "viz.plot.line_band" => {
+            let x = parse_vec(&args[0], store)?;
+            let y = parse_vec(&args[1], store)?;
+            let band = parse_vec(&args[2], store)?;
+            let svg = render_line_band_svg("Line Band", &x, &y, &band, "1", "1")?;
+            Ok((RefValue::Svg(svg), "svg", None))
+        }
+        "viz.plot.hist_ecdf" => {
+            let x = parse_vec(&args[0], store)?;
+            if x.is_empty() {
+                return Err("empty histogram input".into());
+            }
+            let bins = ((x.len() as f64).log2().ceil() as usize + 1).clamp(1, 64);
+            let svg = render_hist_ecdf_svg("Hist + ECDF", &x, bins, "1")?;
+            Ok((RefValue::Svg(svg), "svg", None))
+        }
+        "stat.anova.oneway" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            let (f, df1, df2) = exec_stat_anova_oneway(spec)?;
+            Ok((
+                RefValue::Text(format!("{{\"f\":{:.6},\"df1\":{},\"df2\":{}}}", f, df1, df2)),
+                "f_p",
+                None,
+            ))
+        }
+        "bio.align.sw" => {
+            let a = strip_matching_quotes(&args[0])?;
+            let b = strip_matching_quotes(&args[1])?;
+            Ok((RefValue::Scalar(exec_bio_align_sw(a, b)? as f64), "score", None))
+        }
+        "bio.phylo.nj" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            Ok((RefValue::Text(exec_bio_phylo_nj(spec)?), "nwk", None))
+        }
+        "sig.welch.psd" => {
+            let x = parse_vec(&args[0], store)?;
+            let fs = parse_finite_f64(&args[1], "fs")?;
+            Ok((RefValue::VecF64(exec_sig_welch_psd(&x, fs)?), "psd[]", None))
+        }
+        "clim.idx.enso" => {
+            let sst = parse_vec(&args[0], store)?;
+            Ok((RefValue::Scalar(exec_clim_idx_enso(&sst)?), "K", None))
+        }
+        "mat.dos.smear" => {
+            let e = parse_vec(&args[0], store)?;
+            let sigma = parse_finite_f64(&args[1], "sigma")?;
+            Ok((RefValue::VecF64(exec_mat_dos_smear(&e, sigma)?), "dos[]", None))
+        }
+        "viz.svg.heatmap" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            Ok((RefValue::Svg(render_heatmap_svg(spec)?), "svg", None))
+        }
+        "viz.svg.violin" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            Ok((RefValue::Svg(render_violin_svg(spec)?), "svg", None))
+        }
+        // --- Phase 4 [S]-tier live Python sidecar tools ---
+        "stat.mcmc.nuts" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            let payload = format!("{{\"tool\":\"stat.mcmc.nuts\",\"args\":[\"{}\"]}}", esc(spec));
+            let (out, ax) = run_sidecar("stat.mcmc.nuts", &payload)?;
+            Ok((RefValue::Text(out), "trace", Some(ax)))
+        }
+        "phys.fem.poisson" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            let payload = format!("{{\"tool\":\"phys.fem.poisson\",\"args\":[\"{}\"]}}", esc(spec));
+            let (out, ax) = run_sidecar("phys.fem.poisson", &payload)?;
+            Ok((RefValue::Text(out), "field", Some(ax)))
+        }
+        "phys.quantum.tdse" => {
+            let psi0 = parse_vec(&args[0], store)?;
+            let pot = parse_vec(&args[1], store)?;
+            let payload = format!(
+                "{{\"tool\":\"phys.quantum.tdse\",\"args\":[{},{}]}}",
+                fmt_json_f64_vec(&psi0),
+                fmt_json_f64_vec(&pot)
+            );
+            let (out, ax) = run_sidecar("phys.quantum.tdse", &payload)?;
+            Ok((RefValue::Text(out), "psi", Some(ax)))
+        }
+        "chem.dft.sp" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            let payload = format!("{{\"tool\":\"chem.dft.sp\",\"args\":[\"{}\"]}}", esc(spec));
+            let (out, ax) = run_sidecar("chem.dft.sp", &payload)?;
+            Ok((RefValue::Text(out), "Ha", Some(ax)))
+        }
+        "bio.fold.rna" => {
+            let seq = strip_matching_quotes(&args[0])?;
+            let payload = format!("{{\"tool\":\"bio.fold.rna\",\"args\":[\"{}\"]}}", esc(seq));
+            let (out, ax) = run_sidecar("bio.fold.rna", &payload)?;
+            Ok((RefValue::Text(out), "dot", Some(ax)))
+        }
+        "clim.netcdf.slice" => {
+            let grid = strip_matching_quotes(&args[0])?;
+            let box_s = strip_matching_quotes(&args[1])?;
+            let payload = format!(
+                "{{\"tool\":\"clim.netcdf.slice\",\"args\":[\"{}\",\"{}\"]}}",
+                esc(grid),
+                esc(box_s)
+            );
+            let (out, ax) = run_sidecar("clim.netcdf.slice", &payload)?;
+            Ok((RefValue::Text(out), "grid", Some(ax)))
+        }
+        "mat.md.lammps" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            let payload = format!("{{\"tool\":\"mat.md.lammps\",\"args\":[\"{}\"]}}", esc(spec));
+            let (out, ax) = run_sidecar("mat.md.lammps", &payload)?;
+            Ok((RefValue::Text(out), "dump", Some(ax)))
+        }
+        "viz.geo.choropleth" => {
+            let regs = strip_matching_quotes(&args[0])?;
+            let vals = parse_vec(&args[1], store)?;
+            let payload = format!(
+                "{{\"tool\":\"viz.geo.choropleth\",\"args\":[\"{}\",{}]}}",
+                esc(regs),
+                fmt_json_f64_vec(&vals)
+            );
+            let (out, ax) = run_sidecar("viz.geo.choropleth", &payload)?;
+            Ok((RefValue::Text(out), "svg", Some(ax)))
+        }
+        "viz.mol.render" => {
+            let spec = strip_matching_quotes(&args[0])?;
+            let payload = format!("{{\"tool\":\"viz.mol.render\",\"args\":[\"{}\"]}}", esc(spec));
+            let (out, ax) = run_sidecar("viz.mol.render", &payload)?;
+            Ok((RefValue::Text(out), "svg", Some(ax)))
+        }
         _ => Err(format!("unknown tool `{}`", tool)),
     }
 }
@@ -1081,5 +1242,49 @@ mod tests {
         let sc = handle_vexil_exec(&mut s, "r1 = stat.boot.ci([1.0,2.0,3.0,4.0], 100)", false);
         assert!(sc.contains("\"ok\":true") && sc.contains("\"opaque_axioms\":[\"sidecar:stat.boot.ci:"));
         assert!(s.peek("r1").unwrap().evidence_json.contains("opaque_axiom"));
+    }
+
+    #[test]
+    fn test_full_catalog_100pct_parity_and_p4_exec() {
+        for manifest in vexil_verify::sci_tools::catalog()
+            .iter()
+            .chain(vexil_verify::sci_tools_ext::ext_catalog().iter())
+        {
+            assert!(
+                TOOLS.iter().any(|(id, _)| *id == manifest.id),
+                "catalog tool `{}` missing from mcp_v4::TOOLS",
+                manifest.id
+            );
+        }
+        let mut s = SessionStore::default();
+        let native_ir = concat!(
+            "r1 = stat.test.ttest([10,11,12], [8,9,10])\n",
+            "r2 = viz.plot.line_band([0,1,2], [1,2,3], [0.2,0.2,0.2])\n",
+            "r3 = viz.plot.hist_ecdf([1,2,2,3,4,5])\n",
+            "r4 = stat.anova.oneway(\"1,2,3;10,11,12\")\n",
+            "r5 = bio.align.sw(\"ACGTACGT\", \"ACGTCGT\")\n",
+            "r6 = bio.phylo.nj(\"0,5,9;5,0,10;9,10,0\")\n",
+            "r7 = sig.welch.psd([1,0,-1,0,1,0,-1,0], 8.0)\n",
+            "r8 = clim.idx.enso([0.2,0.5,0.8,1.1])\n",
+            "r9 = mat.dos.smear([-1,0,1], 0.5)\n",
+            "r10 = viz.svg.heatmap(\"1,2;3,4\")\n",
+            "r11 = viz.svg.violin(\"1,2,3;4,5,6\")"
+        );
+        let res = handle_vexil_exec(&mut s, native_ir, false);
+        assert!(res.contains("\"ok\":true"), "native p4 failed: {}", res);
+
+        let sidecar_ir = concat!(
+            "s1 = stat.mcmc.nuts(\"normal(0,1,100)\")\n",
+            "s2 = phys.fem.poisson(\"5,5\")\n",
+            "s3 = phys.quantum.tdse([1,0,0,1], [0,1,1,0])\n",
+            "s4 = chem.dft.sp(\"H 0 0 0; H 0 0 0.74\")\n",
+            "s5 = bio.fold.rna(\"GGGAAACCC\")\n",
+            "s6 = clim.netcdf.slice(\"1,2,3;4,5,6;7,8,9\", \"0,1,0,1\")\n",
+            "s7 = mat.md.lammps(\"n=4,steps=10,dt=0.005\")\n",
+            "s8 = viz.geo.choropleth(\"A,B,C\", [10,20,30])\n",
+            "s9 = viz.mol.render(\"O 0 0 0; H 0.75 0.58 0; H -0.75 0.58 0\")"
+        );
+        let sc = handle_vexil_exec(&mut s, sidecar_ir, false);
+        assert!(sc.contains("\"ok\":true") && sc.contains("\"opaque_axioms\":"), "sidecar p4 failed: {}", sc);
     }
 }

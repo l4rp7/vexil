@@ -40,16 +40,20 @@ jobs:
       - name: Package Unix tarball
         if: matrix.archive == 'tar'
         run: |
-          mkdir -p dist
+          mkdir -p dist/examples dist/docs
           cp target/${{ matrix.target }}/release/vexil target/${{ matrix.target }}/release/vexild LICENSE README.md dist/
+          cp examples/vexil_sidecar_worker.py dist/examples/
+          cp docs/VEXIL_AI_CARD.md dist/docs/
           tar -czf ${{ matrix.asset }} -C dist .
           shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256 || sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
       - name: Package Windows zip
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist
+          New-Item -ItemType Directory -Force -Path dist/examples, dist/docs
           Copy-Item target/${{ matrix.target }}/release/vexil.exe, target/${{ matrix.target }}/release/vexild.exe, LICENSE, README.md dist/
+          Copy-Item examples/vexil_sidecar_worker.py dist/examples/
+          Copy-Item docs/VEXIL_AI_CARD.md dist/docs/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
           (Get-FileHash ${{ matrix.asset }} -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.asset }}" | Out-File -Encoding ascii ${{ matrix.asset }}.sha256
       - name: Upload to GitHub Release

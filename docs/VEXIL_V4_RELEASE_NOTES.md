@@ -13,9 +13,9 @@ Vexil v4.0.0 extends the pure-Rust compiler and agent oracle into a **stateful s
 - **4-Axis Orthogonal `Evidence` Model**
   - Tracks `FormalAxis`, `NumericAxis`, `EmpiricalAxis`, and `ReproAxis` independently with monotone-meet `join` semantics.
   - Adds `OpaqueAxiom` attestation checks and `BlindHoldoutGuard` commitment/re-entry protection to guard against unverified claims and holdout leakage.
-- **60-Tool Scientific Catalog & 39 Executable Tools**
+- **100% Executable Scientific Catalog (47 Native Rust + 12 Live Python Sidecars)**
   - Catalog spans 60 domain tools across Statistics, Physics, Materials/XRD, Chemistry/Stoichiometry, Biology/Sequences, Signal/FFT, Climate, and Pre-Pixel Visualization.
-  - Ships **36 native zero-dependency Rust tools** directly in the Vexil runtime plus **3 live `[S]`-tier Python sidecar tools** (`stat.boot.ci`, `sig.stft.spec`, `chem.rdkit.desc`) routed through `SidecarPool` with golden-input canary checks and explicit `"opaque_axiom"` evidence tags.
+  - Ships **47 native zero-dependency Rust tools** directly in the Vexil runtime plus **12 live `[S]`-tier Python sidecar tools** (`stat.boot.ci`, `stat.mcmc.nuts`, `phys.fem.poisson`, `phys.quantum.tdse`, `chem.rdkit.desc`, `chem.dft.sp`, `bio.fold.rna`, `sig.stft.spec`, `clim.netcdf.slice`, `mat.md.lammps`, `viz.geo.choropleth`, `viz.mol.render`) routed through `SidecarPool` with golden-input canary checks, optional `VEXIL_SIDECAR_LOCK_SHA256` pinning, and explicit `"opaque_axiom"` evidence tags — **100% of the 60-entry scientific catalog is live and executable**.
 - **Pre-Pixel Visualization Audit (`viz.check.prepixel` / `viz.plot.*` / `viz.svg.*`)**
   - Verifies bar zero-baselines, colormap monotonicity (flagging rainbow/`jet`), finite bounds, and layout metadata *before* pixel rendering, paired with SVG generation (`viz.plot.scatter_ci`, `viz.svg.scatter`, `viz.svg.hist`).
 - **Reproducible Packaging (`vexil wrap --bundle`)**
