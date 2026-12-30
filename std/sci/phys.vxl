@@ -13,6 +13,7 @@ fn carnot_efficiency(t_hot: degC, t_cold: degC) -> float
     pre(t_hot > t_cold)
 {
     let dt: K = t_hot - t_cold;
+    // Vexil normalizes affine degC to canonical SI Kelvin (x + 273.15) at erasure/FFI
     let th_k: float = strip_unit(t_hot);
     if th_k <= 0.0 {
         return 0.0;

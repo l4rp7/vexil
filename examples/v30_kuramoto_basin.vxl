@@ -59,7 +59,7 @@ fn accel_node3(phi12: float, phi23: float, w3: float, k_eff: float, alpha: float
 
 // RK4 integrator classifying an initial disturbance (dphi0, dw0) at ambient temp_c and frustration alpha.
 // Returns:
-//   1  = Converged to frequency-locked synchronous state (|w_rel| < 1e-3, no pole slip)
+//   1  = Converged to frequency-locked synchronous state (|w_rel| < 5e-3, no pole slip)
 //  -1  = Pole-slip / escape (|phi12| > 3.14159 or |phi23| > 3.14159)
 //   0  = Undecided / persistent oscillation or slow transient at horizon
 fn classify_kuramoto_basin(

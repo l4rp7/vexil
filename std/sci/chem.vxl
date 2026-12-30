@@ -8,6 +8,7 @@ fn arrhenius_rate(a_pre: float, ea_j_mol: float, temp_c: degC) -> float
     pre(ea_j_mol >= 0.0)
 {
     let r_gas: float = 8.31446261815324;
+    // Vexil normalizes affine degC to canonical SI Kelvin (x + 273.15) at erasure/FFI
     let t_k: float = strip_unit(temp_c);
     if t_k <= 0.0 {
         return 0.0;
