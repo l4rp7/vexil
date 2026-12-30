@@ -3,6 +3,7 @@
 mod diag;
 mod json;
 mod mcp;
+mod mcp_v4;
 
 use std::env;
 use std::fs;
@@ -388,6 +389,23 @@ fn main() {
         }
         "mcp" => {
             mcp::run_mcp_stdio();
+        }
+        "sci-find" => {
+            let query = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let k = flag_value(&args, "--k")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4);
+            println!("{}", mcp_v4::handle_vexil_find(query, k));
+        }
+        "sci-exec" => {
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            let ir = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let mut store = mcp_v4::SessionStore::default();
+            let out = mcp_v4::handle_vexil_exec(&mut store, ir, dry_run);
+            println!("{}", out);
+            if out.contains("\"ok\":false") {
+                process::exit(1);
+            }
         }
         "lsp" => {
             let mut srv = vexil_lsp::VexilServer::new();

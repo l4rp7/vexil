@@ -2,7 +2,11 @@
 //! - Tier 1: Sub-millisecond Static Interval Abstract Interpreter (proves div-by-zero & bounds).
 //! - Tier 3: Property-Based Shrinking Fuzzer (emits minimal counterexample JSON for LLM self-repair).
 
+pub mod evidence;
 pub mod kernel;
+pub mod packs;
+pub mod sci_tools;
+pub mod viz_ir;
 use std::collections::HashMap;
 use vexil_ast::*;
 

@@ -1,0 +1,490 @@
+//! Stateful 2-tool MCP v4 runtime (`vexil_find` + `vexil_exec`, std-only, MSRV 1.63.0).
+
+use std::collections::{HashMap, VecDeque};
+use vexil_verify::sci_tools::{
+    exec_chem_balance, exec_ode_rk4_harmonic, exec_phys_unit_convert, exec_stat_desc,
+    exec_stat_fdr_bh, exec_stat_ols, find_tools,
+};
+use vexil_verify::sha256_hex;
+use vexil_verify::viz_ir::{render_svg, VizAxis, VizLayer, VizLayerKind, VizScale, VizScene};
+
+pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+const TOOLS: &[(&str, usize)] = &[
+    ("stat.desc.summary", 1),
+    ("stat.ols.fit", 2),
+    ("phys.unit.convert", 3),
+    ("phys.ode.rk4_harmonic", 5),
+    ("chem.balance.check", 2),
+    ("stat.test.fdr_bh", 1),
+    ("viz.plot.scatter_ci", 2),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefValue {
+    Scalar(f64),
+    VecF64(Vec<f64>),
+    Text(String),
+    Svg(String),
+}
+
+impl RefValue {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            RefValue::Scalar(_) => 8,
+            RefValue::VecF64(v) => v.len() * 8,
+            RefValue::Text(s) | RefValue::Svg(s) => s.len(),
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            RefValue::Scalar(x) => format!("{:.6}", x),
+            RefValue::VecF64(v) => {
+                let preview: Vec<String> = v.iter().take(4).map(|x| format!("{:.4}", x)).collect();
+                format!("vec[{}]:[{}]", v.len(), preview.join(","))
+            }
+            RefValue::Text(s) => format!("text[{}]:{}", s.len(), s),
+            RefValue::Svg(s) => format!("svg[{}]", s.len()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RefEntry {
+    pub val: RefValue,
+    pub unit: String,
+    pub evidence_json: String,
+    pub bytes: usize,
+}
+
+pub struct SessionStore {
+    max_bytes: usize,
+    used_bytes: usize,
+    entries: HashMap<String, RefEntry>,
+    order: VecDeque<String>,
+    pub node_cache: HashMap<String, String>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_BYTES)
+    }
+}
+
+impl SessionStore {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            node_cache: HashMap::new(),
+        }
+    }
+
+    pub fn put(&mut self, ref_id: &str, val: RefValue, unit: &str, evidence_json: &str) {
+        self.drop_refs(&[ref_id.to_string()]);
+        let bytes = val.byte_len() + unit.len() + evidence_json.len();
+        self.entries.insert(
+            ref_id.to_string(),
+            RefEntry {
+                val,
+                unit: unit.to_string(),
+                evidence_json: evidence_json.to_string(),
+                bytes,
+            },
+        );
+        self.order.push_back(ref_id.to_string());
+        self.used_bytes += bytes;
+        while self.used_bytes > self.max_bytes {
+            match self.order.pop_front() {
+                Some(old) => {
+                    if let Some(e) = self.entries.remove(&old) {
+                        self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn get(&mut self, ref_id: &str) -> Option<&RefEntry> {
+        if !self.entries.contains_key(ref_id) {
+            return None;
+        }
+        self.order.retain(|k| k != ref_id);
+        self.order.push_back(ref_id.to_string());
+        self.entries.get(ref_id)
+    }
+
+    pub fn drop_refs(&mut self, refs: &[String]) {
+        for r in refs {
+            if let Some(e) = self.entries.remove(r) {
+                self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+            }
+            self.order.retain(|k| k != r);
+        }
+    }
+}
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn lev(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut dp: Vec<usize> = (0..=b.len()).collect();
+    for i in 0..a.len() {
+        let mut prev = dp[0];
+        dp[0] = i + 1;
+        for j in 0..b.len() {
+            let tmp = dp[j + 1];
+            dp[j + 1] = (dp[j] + 1)
+                .min(dp[j + 1] + 1)
+                .min(prev + if a[i] == b[j] { 0 } else { 1 });
+            prev = tmp;
+        }
+    }
+    dp[b.len()]
+}
+
+fn suggest_tool(name: &str) -> &'static str {
+    TOOLS
+        .iter()
+        .min_by_key(|(id, _)| lev(name, id))
+        .map(|(id, _)| *id)
+        .unwrap_or("stat.desc.summary")
+}
+
+fn err_json(msg: &str, patch: &str) -> String {
+    format!(
+        "{{\"ok\":false,\"error\":\"{}\",\"patch\":\"{}\"}}",
+        esc(msg),
+        esc(patch)
+    )
+}
+
+pub fn handle_vexil_find(query: &str, k: usize) -> String {
+    let hits = find_tools(query, k);
+    let items: Vec<String> = hits
+        .into_iter()
+        .map(|t| {
+            let not: Vec<String> = t
+                .neg_scope
+                .iter()
+                .map(|n| format!("\"{}\"", esc(n)))
+                .collect();
+            let units = format!("{}->{}", t.in_units, t.out_unit);
+            format!(
+                "{{\"id\":\"{}\",\"sig\":\"{}\",\"units\":\"{}\",\"not\":[{}]}}",
+                esc(t.id),
+                esc(t.ai_sig),
+                esc(&units),
+                not.join(",")
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn split_args(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut d, mut q) = (Vec::new(), String::new(), 0i32, false);
+    for c in s.chars() {
+        match c {
+            '"' => {
+                q = !q;
+                cur.push(c);
+            }
+            '[' if !q => {
+                d += 1;
+                cur.push(c);
+            }
+            ']' if !q => {
+                d -= 1;
+                cur.push(c);
+            }
+            ',' if !q && d == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn parse_line(line: &str) -> Result<(String, String, Vec<String>), String> {
+    let eq = match line.find('=') {
+        Some(i) => i,
+        None => return Err("missing `=`".into()),
+    };
+    let lhs = line[..eq].trim();
+    if lhs.is_empty() {
+        return Err("empty lhs binding".into());
+    }
+    let rhs = line[eq + 1..].trim();
+    let lp = match rhs.find('(') {
+        Some(i) => i,
+        None => return Err("missing `(`".into()),
+    };
+    if !rhs.ends_with(')') {
+        return Err("missing `)`".into());
+    }
+    Ok((
+        lhs.to_string(),
+        rhs[..lp].trim().to_string(),
+        split_args(&rhs[lp + 1..rhs.len() - 1]),
+    ))
+}
+
+fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
+    if let Some(id) = arg.strip_prefix("ref:") {
+        match store.get(id).map(|e| &e.val) {
+            Some(RefValue::VecF64(v)) => return Ok(v.clone()),
+            Some(RefValue::Scalar(x)) => return Ok(vec![*x]),
+            _ => return Err(format!("missing numeric ref `{}`", id)),
+        }
+    }
+    let body = arg.trim().trim_start_matches('[').trim_end_matches(']');
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    body.split(',')
+        .map(|t| {
+            t.trim()
+                .parse::<f64>()
+                .map_err(|_| format!("bad number `{}`", t))
+        })
+        .collect()
+}
+
+fn parse_i128_vec(arg: &str) -> Result<Vec<i128>, String> {
+    let body = arg.trim().trim_start_matches('[').trim_end_matches(']');
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    body.split(',')
+        .map(|t| {
+            t.trim()
+                .parse::<i128>()
+                .map_err(|_| format!("bad integer `{}`", t))
+        })
+        .collect()
+}
+
+fn eval_node(
+    tool: &str,
+    args: &[String],
+    store: &mut SessionStore,
+) -> Result<(RefValue, &'static str), String> {
+    match tool {
+        "stat.desc.summary" => {
+            let v = parse_vec(&args[0], store)?;
+            if v.is_empty() {
+                return Err("empty vector".into());
+            }
+            let (mean, std, min_v, max_v) = exec_stat_desc(&v);
+            Ok((RefValue::VecF64(vec![mean, std, min_v, max_v]), "tuple4"))
+        }
+        "stat.ols.fit" => {
+            let (x, y) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            let (slope, intercept, r2) = exec_stat_ols(&x, &y)?;
+            Ok((RefValue::VecF64(vec![slope, intercept, r2]), "fit"))
+        }
+        "phys.unit.convert" => {
+            let val: f64 = args[0]
+                .parse()
+                .map_err(|_| "bad scalar".to_string())?;
+            let (u0, u1) = (args[1].trim_matches('"'), args[2].trim_matches('"'));
+            let out = exec_phys_unit_convert(val, u0, u1)?;
+            Ok((RefValue::Scalar(out), "converted"))
+        }
+        "phys.ode.rk4_harmonic" => {
+            let x0: f64 = args[0].parse().map_err(|_| "bad x0".to_string())?;
+            let v0: f64 = args[1].parse().map_err(|_| "bad v0".to_string())?;
+            let omega: f64 = args[2].parse().map_err(|_| "bad omega".to_string())?;
+            let dt: f64 = args[3].parse().map_err(|_| "bad dt".to_string())?;
+            let steps: usize = args[4].parse().map_err(|_| "bad steps".to_string())?;
+            let (x, v, drift) = exec_ode_rk4_harmonic(x0, v0, omega, dt, steps);
+            Ok((RefValue::VecF64(vec![x, v, drift]), "state"))
+        }
+        "chem.balance.check" => {
+            let lhs = parse_i128_vec(&args[0])?;
+            let rhs = parse_i128_vec(&args[1])?;
+            let ok = exec_chem_balance(&lhs, &rhs);
+            Ok((
+                RefValue::Text(if ok { "balanced" } else { "unbalanced" }.to_string()),
+                "bool",
+            ))
+        }
+        "stat.test.fdr_bh" => {
+            let p = parse_vec(&args[0], store)?;
+            let q = exec_stat_fdr_bh(&p);
+            Ok((RefValue::VecF64(q), "qval"))
+        }
+        "viz.plot.scatter_ci" => {
+            let (x, y) = (parse_vec(&args[0], store)?, parse_vec(&args[1], store)?);
+            let n = x.len().min(y.len());
+            let (xmin, xmax) = x
+                .iter()
+                .take(n)
+                .fold((0.0f64, 1.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let (ymin, ymax) = y
+                .iter()
+                .take(n)
+                .fold((0.0f64, 1.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let scene = VizScene {
+                title: "Scatter CI".to_string(),
+                width: 480,
+                height: 320,
+                x_axis: VizAxis {
+                    label: "x".to_string(),
+                    unit: "1".to_string(),
+                    scale: VizScale::Linear,
+                    domain: (xmin, xmax),
+                },
+                y_axis: VizAxis {
+                    label: "y".to_string(),
+                    unit: "1".to_string(),
+                    scale: VizScale::Linear,
+                    domain: (ymin, ymax),
+                },
+                colormap: "viridis".to_string(),
+                facet_sync: false,
+                layers: vec![VizLayer {
+                    name: "series".to_string(),
+                    kind: VizLayerKind::Scatter,
+                    x,
+                    y,
+                    y_err: Vec::new(),
+                    x_unit: "1".to_string(),
+                    y_unit: "1".to_string(),
+                    color_hex: "#2563eb".to_string(),
+                    alpha: 0.7,
+                }],
+                data_sha256: sha256_hex(format!("{:?}", args).as_bytes()),
+                code_sha256: sha256_hex(b"viz.plot.scatter_ci"),
+            };
+            let svg = render_svg(&scene)?;
+            Ok((RefValue::Svg(svg), "svg"))
+        }
+        _ => Err(format!("unknown tool `{}`", tool)),
+    }
+}
+
+pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool) -> String {
+    let mut nodes = Vec::new();
+    for raw in flat_ir.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (lhs, tool, args) = match parse_line(line) {
+            Ok(t) => t,
+            Err(e) => return err_json(&e, "r1 = stat.desc.summary([1.0, 2.0])"),
+        };
+        let arity = match TOOLS.iter().find(|(id, _)| *id == tool) {
+            Some((_, n)) => *n,
+            None => {
+                return err_json(
+                    &format!("unknown tool `{}`", tool),
+                    &format!("{} = {}({})", lhs, suggest_tool(&tool), args.join(", ")),
+                );
+            }
+        };
+        if args.len() != arity {
+            return err_json(
+                &format!("{} expects {} args, got {}", tool, arity, args.len()),
+                &format!("adjust arg count for {}", tool),
+            );
+        }
+        nodes.push((lhs, tool, args));
+    }
+    if dry_run {
+        let plan: Vec<String> = nodes
+            .iter()
+            .map(|(l, t, a)| format!("\"{}={}:{}\"", esc(l), esc(t), a.len()))
+            .collect();
+        return format!("{{\"ok\":true,\"plan\":[{}]}}", plan.join(","));
+    }
+    let (mut refs, mut sum) = (Vec::new(), Vec::new());
+    for (lhs, tool, args) in &nodes {
+        let key = sha256_hex(format!("{}({})", tool, args.join(",")).as_bytes());
+        if let Some(cached) = store.node_cache.get(&key).cloned() {
+            refs.push(format!("\"{}\"", esc(lhs)));
+            sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&cached)));
+            continue;
+        }
+        let (val, unit) = match eval_node(tool, args, store) {
+            Ok(v) => v,
+            Err(e) => return err_json(&e, &format!("check args for {}", tool)),
+        };
+        let s = val.summary();
+        store.put(lhs, val, unit, &format!("{{\"tool\":\"{}\"}}", esc(tool)));
+        store.node_cache.insert(key, s.clone());
+        refs.push(format!("\"{}\"", esc(lhs)));
+        sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&s)));
+    }
+    let sha = sha256_hex(sum.join(",").as_bytes());
+    format!(
+        "{{\"ok\":true,\"refs\":[{}],\"summary\":{{{}}},\"receipt_sha256\":\"{}\"}}",
+        refs.join(","),
+        sum.join(","),
+        sha
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vexil_find() {
+        let out = handle_vexil_find("ols", 4);
+        assert!(out.starts_with('[') && out.ends_with(']'));
+        assert!(out.contains("stat.ols.fit"));
+    }
+
+    #[test]
+    fn test_exec_ref_reuse_and_dry_run() {
+        let mut s = SessionStore::default();
+        let ir = "r1 = stat.desc.summary([0.01, 0.04, 0.5])\nr2 = stat.test.fdr_bh(ref:r1)\nr3 = phys.unit.convert(100.0, \"C\", \"K\")";
+        let plan = handle_vexil_exec(&mut s, ir, true);
+        assert!(plan.contains("\"plan\":[") && s.get("r1").is_none());
+        let res = handle_vexil_exec(&mut s, ir, false);
+        assert!(res.contains("\"ok\":true") && res.contains("\"receipt_sha256\":"));
+        assert!(s.get("r2").is_some() && s.get("r3").is_some());
+    }
+
+    #[test]
+    fn test_lru_eviction() {
+        let mut s = SessionStore::new(24);
+        s.put("a", RefValue::Text("0123456789".into()), "u", "");
+        s.put("b", RefValue::Text("0123456789".into()), "u", "");
+        assert!(s.get("a").is_some());
+        s.put("c", RefValue::Text("0123456789".into()), "u", "");
+        assert!(s.get("b").is_none() && s.get("a").is_some() && s.get("c").is_some());
+    }
+
+    #[test]
+    fn test_typo_repair_patch() {
+        let mut s = SessionStore::default();
+        let res = handle_vexil_exec(&mut s, "r1 = stat.ols.fiit([1,2],[2,4])", false);
+        assert!(res.contains("\"ok\":false") && res.contains("stat.ols.fit"));
+    }
+}

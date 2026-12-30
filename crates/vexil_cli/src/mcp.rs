@@ -8,6 +8,11 @@ use std::path::Path;
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vexil_ir::{optimize_module, OptPolicyMode};
+use std::sync::Mutex;
+use crate::mcp_v4::{handle_vexil_exec, handle_vexil_find, SessionStore};
+
+static V4_STORE: Mutex<Option<SessionStore>> = Mutex::new(None);
+
 
 #[cfg(not(test))]
 use crate::json::{parse_json, JsonValue};
@@ -318,6 +323,35 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
             Ok(src) => run_vexil_doc_json(&src),
             Err(e) => (false, e),
         },
+        "vexil_find" => {
+            let q = args
+                .and_then(|a| a.get("query").or_else(|| a.get("q")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let k = args
+                .and_then(|a| a.get("k"))
+                .and_then(|v| v.as_i64())
+                .map(|n| n.max(1) as usize)
+                .unwrap_or(4);
+            (true, handle_vexil_find(q, k))
+        }
+        "vexil_exec" => {
+            let ir = args
+                .and_then(|a| a.get("ir").or_else(|| a.get("flat_ir")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let dry_run = args
+                .and_then(|a| a.get("dry_run"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut guard = V4_STORE.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(SessionStore::default());
+            }
+            let out = handle_vexil_exec(guard.as_mut().unwrap(), ir, dry_run);
+            let ok = !out.contains("\"ok\":false");
+            (ok, out)
+        },
         other => (false, format!("unknown MCP tool `{}`", other)),
     }
 }
@@ -558,6 +592,28 @@ fn tools_list_json() -> JsonValue {
             ("name", JsonValue::Str("vexil_doc_json".to_string())),
             ("description", JsonValue::Str("Extract machine-readable JSON symbol graph from Vexil source.".to_string())),
             ("inputSchema", tool_schema_source_or_path()),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_find".to_string())),
+            ("description", JsonValue::Str("Discover Vexil v4 scientific tools by keyword/domain with unit specs and negative scopes.".to_string())),
+            ("inputSchema", JsonValue::object(vec![
+                ("type", JsonValue::Str("object".to_string())),
+                ("properties", JsonValue::object(vec![
+                    ("query", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
+                    ("k", JsonValue::object(vec![("type", JsonValue::Str("integer".to_string()))])),
+                ])),
+            ])),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_exec".to_string())),
+            ("description", JsonValue::Str("Execute Vexil v4 flat line IR against stateful ref: session store with compact SHA-256 receipts.".to_string())),
+            ("inputSchema", JsonValue::object(vec![
+                ("type", JsonValue::Str("object".to_string())),
+                ("properties", JsonValue::object(vec![
+                    ("ir", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
+                    ("dry_run", JsonValue::object(vec![("type", JsonValue::Str("boolean".to_string()))])),
+                ])),
+            ])),
         ]),
     ];
     JsonValue::object(vec![("tools", JsonValue::Array(tools))])
