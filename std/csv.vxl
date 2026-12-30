@@ -1,0 +1,9 @@
+// Vexil-Science v3.0 — Minimal CSV Helper Utilities
+fn csv_pair(k: str, v: float) -> str {
+    return str_concat(str_concat(k, ","), float_to_str(v));
+}
+
+fn csv_triple(a: float, b: float, c: float) -> str {
+    let ab: str = str_concat(str_concat(float_to_str(a), ","), float_to_str(b));
+    return str_concat(str_concat(ab, ","), float_to_str(c));
+}

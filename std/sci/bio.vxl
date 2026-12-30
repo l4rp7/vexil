@@ -1,0 +1,25 @@
+// Vexil-Science v3.0 — Quantitative Biology & Enzyme Kinetics
+fn michaelis_menten(v_max: float, k_m: float, s_conc: float) -> float
+    pre(v_max >= 0.0)
+    pre(k_m > 0.0)
+    pre(s_conc >= 0.0)
+{
+    return (v_max * s_conc) / (k_m + s_conc);
+}
+
+fn hill_binding(s_conc: float, k_d: float, n_pow: float) -> float
+    pre(s_conc >= 0.0)
+    pre(k_d > 0.0)
+    pre(n_pow > 0.0)
+{
+    let sn: float = pow(s_conc, n_pow);
+    let kn: float = pow(k_d, n_pow);
+    return sn / (kn + sn);
+}
+
+fn logistic_step(pop: float, r: float, cap: float, dt: float) -> float
+    pre(cap > 0.0)
+    pre(dt > 0.0)
+{
+    return pop + dt * r * pop * (1.0 - pop / cap);
+}

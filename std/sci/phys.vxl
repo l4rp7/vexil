@@ -1,0 +1,25 @@
+// Vexil-Science v3.0 — Classical Mechanics, Thermodynamics & Oscillators
+unit N = kg * m / s^2;
+unit J = N * m;
+unit W = J / s;
+
+fn kinetic_energy(mass: kg, speed: float) -> float
+    pre(speed >= 0.0)
+{
+    return 0.5 * strip_unit(mass) * speed * speed;
+}
+
+fn carnot_efficiency(t_hot: degC, t_cold: degC) -> float
+    pre(t_hot > t_cold)
+{
+    let dt: K = t_hot - t_cold;
+    let th_k: float = strip_unit(t_hot);
+    if th_k <= 0.0 {
+        return 0.0;
+    }
+    return strip_unit(dt) / th_k;
+}
+
+fn harmonic_accel(k_over_m: float, x: float, damping: float, v: float) -> float {
+    return -k_over_m * x - damping * v;
+}

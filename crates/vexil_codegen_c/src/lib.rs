@@ -429,13 +429,22 @@ impl CodegenCtx {
                 "int_to_float"
                 | "sin"
                 | "cos"
+                | "tan"
+                | "exp"
+                | "log"
+                | "log10"
+                | "asin"
+                | "acos"
+                | "atan"
                 | "sqrt"
                 | "floor"
                 | "ceil"
                 | "fabs"
                 | "fmin"
                 | "fmax"
-                | "pow" => Some(TypeExpr::Float),
+                | "pow"
+                | "atan2"
+                | "hypot" => Some(TypeExpr::Float),
                 "str_concat"
                 | "str_slice"
                 | "str_join"
@@ -2370,6 +2379,15 @@ VXL_MAYBE_UNUSED static inline int64_t vxl_now_ms(void) {
   return vxl_add_i64(vxl_mul_i64((int64_t)ts.tv_sec, 1000LL), (int64_t)(ts.tv_nsec / 1000000L));
 }
 VXL_MAYBE_UNUSED static inline double vxl_sin(double x) { return sin(x); }
+VXL_MAYBE_UNUSED static inline double vxl_tan(double x) { return tan(x); }
+VXL_MAYBE_UNUSED static inline double vxl_exp(double x) { return exp(x); }
+VXL_MAYBE_UNUSED static inline double vxl_log(double x) { return log(x); }
+VXL_MAYBE_UNUSED static inline double vxl_log10(double x) { return log10(x); }
+VXL_MAYBE_UNUSED static inline double vxl_asin(double x) { return asin(x); }
+VXL_MAYBE_UNUSED static inline double vxl_acos(double x) { return acos(x); }
+VXL_MAYBE_UNUSED static inline double vxl_atan(double x) { return atan(x); }
+VXL_MAYBE_UNUSED static inline double vxl_atan2(double y, double x) { return atan2(y, x); }
+VXL_MAYBE_UNUSED static inline double vxl_hypot(double x, double y) { return hypot(x, y); }
 VXL_MAYBE_UNUSED static inline double vxl_cos(double x) { return cos(x); }
 VXL_MAYBE_UNUSED static inline double vxl_sqrt(double x) { return sqrt(x); }
 VXL_MAYBE_UNUSED static inline double vxl_floor(double x) { return floor(x); }
@@ -4414,39 +4432,80 @@ fn py_ctype_name(t: &TypeExpr) -> &'static str {
 /// Emits a hardened C11 shared library with `#pragma STDC FP_CONTRACT OFF` and
 /// `int32_t`-status C-ABI wrappers (`vxl_abi_<fn>`) enforcing `ptr != NULL`,
 /// `isfinite()` on inputs & outputs, and `pre(...)` bounds before invoking the kernel.
-pub fn emit_cdylib_c(m: &Module, decisions: &[OptDecision]) -> String {
-    let mut base = emit_c(m, decisions, false);
-    // Avoid duplicate `main` symbol in shared libraries if user wrote a `main` fn
-    if let Some(pos) = base.find("\nint main(") {
-        base.truncate(pos);
-        base.push('\n');
+fn emit_cdylib_pre_expr(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Int(v) => Some(format!("{}LL", v)),
+        ExprKind::Float(v) => Some(format!("{:?}", v)),
+        ExprKind::Bool(b) => Some(if *b { "1".to_string() } else { "0".to_string() }),
+        ExprKind::Var(n) => Some(c_var_name(n)),
+        ExprKind::Unary { op, expr } => {
+            let inner = emit_cdylib_pre_expr(expr)?;
+            match op {
+                UnOp::Neg => Some(format!("(-({}))", inner)),
+                UnOp::Not => Some(format!("(!({}))", inner)),
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let l = emit_cdylib_pre_expr(lhs)?;
+            let r = emit_cdylib_pre_expr(rhs)?;
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+                _ => return None,
+            };
+            Some(format!("(({}) {} ({}))", l, sym, r))
+        }
+        _ => None,
     }
+}
+
+pub fn emit_cdylib_c(m: &Module, decisions: &[OptDecision]) -> String {
+    // Clone module without `main` so emit_c never emits a duplicate main symbol or truncates later functions
+    let mut lib_mod = m.clone();
+    lib_mod.functions.retain(|f| f.name != "main");
+    let base = emit_c(&lib_mod, decisions, false);
     let mut out = String::with_capacity(base.len() + 2048);
     out.push_str("#pragma STDC FP_CONTRACT OFF\n");
     out.push_str(&base);
     out.push_str("\n/* === Vexil-Science v3.0 Hardened C-ABI Boundary Wrappers === */\n");
-    for f in &m.functions {
-        if f.name == "main" {
-            continue;
-        }
+    for f in &lib_mod.functions {
         if !f.params.iter().all(|p| is_cdylib_scalar(&p.ty)) || !is_cdylib_scalar(&f.ret_ty) {
             continue;
         }
         let mut sig_params: Vec<String> = f.params.iter()
-            .map(|p| format!("{} {}", c_abi_param_ty(&p.ty), p.name))
+            .map(|p| format!("{} {}", c_abi_param_ty(&p.ty), c_var_name(&p.name)))
             .collect();
         sig_params.push(format!("{}* vxl_out", c_abi_param_ty(&f.ret_ty)));
         out.push_str(&format!("int32_t vxl_abi_{}({}) {{\n", f.name, sig_params.join(", ")));
         out.push_str("    if (!vxl_out) return 1;\n");
         for p in &f.params {
             if matches!(p.ty, TypeExpr::Float) {
-                out.push_str(&format!("    if (!isfinite({})) return 3;\n", p.name));
+                out.push_str(&format!("    if (!isfinite({})) return 3;\n", c_var_name(&p.name)));
+            }
+        }
+        for pre in &f.pre_conds {
+            if let Some(cond_c) = emit_cdylib_pre_expr(pre) {
+                out.push_str(&format!("    if (!({})) return 4;\n", cond_c));
             }
         }
         let call_args: Vec<String> = f.params.iter()
-            .map(|p| if matches!(p.ty, TypeExpr::Bool) { format!("({} != 0)", p.name) } else { p.name.clone() })
+            .map(|p| {
+                let vn = c_var_name(&p.name);
+                if matches!(p.ty, TypeExpr::Bool) { format!("({} != 0)", vn) } else { vn }
+            })
             .collect();
-        let ret_expr = format!("vxl_{}({})", f.name, call_args.join(", "));
+        let ret_expr = format!("{}({})", c_fn_name(&f.name), call_args.join(", "));
         if matches!(f.ret_ty, TypeExpr::Bool) {
             out.push_str(&format!("    *vxl_out = ({}) ? 1 : 0;\n", ret_expr));
         } else {
@@ -4463,9 +4522,37 @@ pub fn emit_cdylib_c(m: &Module, decisions: &[OptDecision]) -> String {
 
 /// Emits a zero-dependency Python `ctypes` wrapper with explicit `argtypes`/`restype`,
 /// `isfinite()` + `ValueError` boundary guards, and `.proof_cert.v2.json` sidecar loading.
-pub fn emit_python_ctypes(m: &Module, lib_filename: &str, cert_filename: &str) -> String {
+pub fn emit_python_ctypes(
+    m: &Module,
+    lib_filename: &str,
+    cert_filename: &str,
+    unit_scales: &std::collections::HashMap<String, (f64, f64)>,
+) -> String {
+    let is_scalar_or_unit = |t: &TypeExpr| -> bool {
+        if is_cdylib_scalar(t) { return true; }
+        matches!(t, TypeExpr::Named(n, args) if args.is_empty() && unit_scales.contains_key(n))
+    };
+    let ctype_for = |t: &TypeExpr| -> &'static str {
+        if matches!(t, TypeExpr::Named(n, args) if args.is_empty() && unit_scales.contains_key(n)) {
+            "ctypes.c_double"
+        } else {
+            py_ctype_name(t)
+        }
+    };
+    let unit_info = |t: &TypeExpr| -> Option<(String, f64, f64)> {
+        if let TypeExpr::Named(n, args) = t {
+            if args.is_empty() {
+                if let Some(&(factor, offset)) = unit_scales.get(n) {
+                    return Some((n.clone(), factor, offset));
+                }
+            }
+        }
+        None
+    };
+
     let mut py = String::new();
     py.push_str("# Auto-generated by Vexil-Science v3.0 (`vexil build --target cdylib`)\n");
+    py.push_str("# Unit-aware C-ABI wrapper: inputs in declared units are automatically normalized to SI.\n");
     py.push_str("import ctypes\nimport json\nimport math\nimport os\n\n");
     py.push_str("_DIR = os.path.dirname(os.path.abspath(__file__))\n");
     py.push_str(&format!("_LIB = ctypes.CDLL(os.path.join(_DIR, {:?}))\n", lib_filename));
@@ -4476,17 +4563,31 @@ pub fn emit_python_ctypes(m: &Module, lib_filename: &str, cert_filename: &str) -
         if f.name == "main" {
             continue;
         }
-        if !f.params.iter().all(|p| is_cdylib_scalar(&p.ty)) || !is_cdylib_scalar(&f.ret_ty) {
+        if !f.params.iter().all(|p| is_scalar_or_unit(&p.ty)) || !is_scalar_or_unit(&f.ret_ty) {
             continue;
         }
-        let mut argtypes: Vec<String> = f.params.iter().map(|p| py_ctype_name(&p.ty).to_string()).collect();
-        argtypes.push(format!("ctypes.POINTER({})", py_ctype_name(&f.ret_ty)));
+        let mut argtypes: Vec<String> = f.params.iter().map(|p| ctype_for(&p.ty).to_string()).collect();
+        argtypes.push(format!("ctypes.POINTER({})", ctype_for(&f.ret_ty)));
         py.push_str(&format!("_LIB.vxl_abi_{}.argtypes = [{}]\n", f.name, argtypes.join(", ")));
         py.push_str(&format!("_LIB.vxl_abi_{}.restype = ctypes.c_int32\n", f.name));
         let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        let doc_params: Vec<String> = f.params.iter().map(|p| {
+            if let Some((u, _, _)) = unit_info(&p.ty) {
+                format!("{}: {}", p.name, u)
+            } else {
+                format!("{}: {}", p.name, p.ty.display_str())
+            }
+        }).collect();
+        let doc_ret = if let Some((u, _, _)) = unit_info(&f.ret_ty) { u.to_string() } else { f.ret_ty.display_str() };
         py.push_str(&format!("def {}({}):\n", f.name, pnames.join(", ")));
+        py.push_str(&format!("    \"\"\"Vexil-Science C-ABI kernel ({}) -> {}\"\"\"\n", doc_params.join(", "), doc_ret));
         for p in &f.params {
-            if matches!(p.ty, TypeExpr::Float) {
+            if let Some((_, factor, offset)) = unit_info(&p.ty) {
+                py.push_str(&format!("    {} = float({})\n    if not math.isfinite({}):\n        raise ValueError('Vexil C-ABI rejected non-finite argument `{}`')\n", p.name, p.name, p.name, p.name));
+                if (factor - 1.0).abs() > 0.0 || offset != 0.0 {
+                    py.push_str(&format!("    {} = ({} * {:?}) + {:?}\n", p.name, p.name, factor, offset));
+                }
+            } else if matches!(p.ty, TypeExpr::Float) {
                 py.push_str(&format!("    {} = float({})\n    if not math.isfinite({}):\n        raise ValueError('Vexil C-ABI rejected non-finite argument `{}`')\n", p.name, p.name, p.name, p.name));
             } else if matches!(p.ty, TypeExpr::Int) {
                 py.push_str(&format!("    {} = int({})\n", p.name, p.name));
@@ -4494,7 +4595,7 @@ pub fn emit_python_ctypes(m: &Module, lib_filename: &str, cert_filename: &str) -
                 py.push_str(&format!("    {} = 1 if bool({}) else 0\n", p.name, p.name));
             }
         }
-        py.push_str(&format!("    _out = {}()\n", py_ctype_name(&f.ret_ty)));
+        py.push_str(&format!("    _out = {}()\n", ctype_for(&f.ret_ty)));
         let mut cargs = pnames.clone();
         cargs.push("ctypes.byref(_out)".to_string());
         py.push_str(&format!("    _rc = _LIB.vxl_abi_{}({})\n", f.name, cargs.join(", ")));
@@ -4502,6 +4603,12 @@ pub fn emit_python_ctypes(m: &Module, lib_filename: &str, cert_filename: &str) -
         py.push_str("        raise ValueError(f'Vexil C-ABI error {_rc}: {_STATUS_ERR.get(_rc, \"UNKNOWN\")}')\n");
         if matches!(f.ret_ty, TypeExpr::Bool) {
             py.push_str("    return bool(_out.value)\n\n");
+        } else if let Some((_, factor, offset)) = unit_info(&f.ret_ty) {
+            if (factor - 1.0).abs() > 0.0 || offset != 0.0 {
+                py.push_str(&format!("    return (_out.value - {:?}) / {:?}\n\n", offset, factor));
+            } else {
+                py.push_str("    return _out.value\n\n");
+            }
         } else {
             py.push_str("    return _out.value\n\n");
         }

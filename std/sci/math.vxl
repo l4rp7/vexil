@@ -1,0 +1,28 @@
+// Vexil-Science v3.0 — Pure Deterministic Scientific Math Primitives
+fn abs_f(x: float) -> float {
+    if x < 0.0 {
+        return -x;
+    }
+    return x;
+}
+
+fn clamp_f(x: float, lo: float, hi: float) -> float
+    pre(lo <= hi)
+{
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    return x;
+}
+
+fn wrap_pi(theta: float) -> float {
+    let pi: float = 3.141592653589793;
+    let two_pi: float = 6.283185307179586;
+    mut x: float = theta;
+    while x > pi { x = x - two_pi; }
+    while x <= -pi { x = x + two_pi; }
+    return x;
+}
+
+fn lerp(a: float, b: float, t: float) -> float {
+    return a + (b - a) * t;
+}

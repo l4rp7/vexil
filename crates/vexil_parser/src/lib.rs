@@ -356,20 +356,37 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unit_expr(&mut self) -> Option<UnitExpr> {
-        let scale_opt = match self.peek().kind {
+        let mut scale_opt = None;
+        let mut inv_first = false;
+        match self.peek().kind {
             TokenKind::FloatLit(f) => {
                 self.bump();
-                self.expect(&TokenKind::Star, "expected `*` after scale factor in unit expression");
-                Some(f)
+                if matches!(self.peek().kind, TokenKind::Slash) {
+                    self.bump();
+                    inv_first = true;
+                    if (f - 1.0).abs() > 0.0 { scale_opt = Some(f); }
+                } else {
+                    self.expect(&TokenKind::Star, "expected `*` or `/` after scale factor in unit expression");
+                    scale_opt = Some(f);
+                }
             }
             TokenKind::IntLit(i) => {
                 self.bump();
-                self.expect(&TokenKind::Star, "expected `*` after scale factor in unit expression");
-                Some(i as f64)
+                if matches!(self.peek().kind, TokenKind::Slash) {
+                    self.bump();
+                    inv_first = true;
+                    if i != 1 { scale_opt = Some(i as f64); }
+                } else {
+                    self.expect(&TokenKind::Star, "expected `*` or `/` after scale factor in unit expression");
+                    scale_opt = Some(i as f64);
+                }
             }
-            _ => None,
-        };
+            _ => {}
+        }
         let mut lhs = self.parse_unit_term()?;
+        if inv_first {
+            lhs = match lhs { UnitExpr::Pow(n, num, den) => UnitExpr::Pow(n, -num, den), other => other };
+        }
         while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash) {
             let is_mul = matches!(self.bump().kind, TokenKind::Star);
             let rhs = self.parse_unit_term()?;

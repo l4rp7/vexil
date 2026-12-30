@@ -1,0 +1,18 @@
+// Vexil-Science v3.0 — Deterministic PRNG & Online Statistics
+fn splitmix64_next(state: int) -> int @[rand] {
+    let z1: int = (state + 7046029254386353131);
+    let z2: int = z1 ^ (z1 >> 30);
+    return z2;
+}
+
+fn welford_mean_update(mean: float, x: float, n: int) -> float
+    pre(n >= 1)
+{
+    return mean + (x - mean) / int_to_float(n);
+}
+
+fn z_score(x: float, mean: float, std_dev: float) -> float
+    pre(std_dev > 0.0)
+{
+    return (x - mean) / std_dev;
+}

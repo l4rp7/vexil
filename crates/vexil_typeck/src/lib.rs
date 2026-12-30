@@ -928,14 +928,14 @@ fn builtin_fn_sigs() -> HashMap<String, FnSig> {
         ret_ty: Ty::Int,
     });
     // v2.1 [G01] Pure float math builtins
-    for &m1 in &["sin", "cos", "sqrt", "floor", "ceil", "fabs"] {
+    for &m1 in &["sin", "cos", "tan", "exp", "log", "log10", "asin", "acos", "atan", "sqrt", "floor", "ceil", "fabs"] {
         fn_sigs.insert(m1.into(), FnSig {
             params: vec![("x".into(), Ownership::Let, Ty::Float)],
             effects: HashSet::new(),
             ret_ty: Ty::Float,
         });
     }
-    for &m2 in &["fmin", "fmax", "pow"] {
+    for &m2 in &["fmin", "fmax", "pow", "atan2", "hypot"] {
         fn_sigs.insert(m2.into(), FnSig {
             params: vec![
                 ("a".into(), Ownership::Let, Ty::Float),
@@ -1282,7 +1282,10 @@ pub fn check_module(m: &Module) -> CheckResult {
         checker.loop_depth = 0;
         let mut lenv: HashMap<String, VarInfo> = HashMap::new();
         for p in &l.params {
-            let pty = Ty::from_ast_with_units(&p.ty, &structs_set, &enums_set, &unit_defs).unwrap_or(Ty::Float);
+            let pty = match Ty::from_ast_with_units(&p.ty, &structs_set, &enums_set, &unit_defs) {
+                    Ok(t) => t,
+                    Err(msg) => { let id = checker.emit("VXL-T001", msg, p.span); Ty::Poison(id) }
+                };
             lenv.insert(p.name.clone(), VarInfo {
                 ty: pty,
                 ownership: p.ownership,
@@ -2460,6 +2463,9 @@ impl Checker {
                                         Ty::Poison(id)
                                     } else if a.is_affine && b.is_affine {
                                         Ty::Qty(QtySpec { dim: a.dim, is_affine: false, tag: NominalTag::None })
+                                    } else if !a.is_affine && b.is_affine {
+                                        let id = self.emit("VXL-S001", format!("cannot subtract affine `{}` from ratio `{}`", b.format_dim(), a.format_dim()), expr.span);
+                                        Ty::Poison(id)
                                     } else {
                                         Ty::Qty(QtySpec { dim: a.dim, is_affine: a.is_affine, tag: a.tag })
                                     }
@@ -2633,7 +2639,7 @@ impl Checker {
                     }
                     let at = self.check_expr(&args[0], env, ret_ty, allowed_effects);
                     if let Ty::Poison(r) = at { self.suppress_cascade(r); return Ty::Poison(r); }
-                    if matches!(at, Ty::Qty(q) if q.tag == NominalTag::Deg) || at == Ty::Float {
+                    if matches!(at, Ty::Qty(q) if q.tag == NominalTag::Deg) {
                         return Ty::Qty(QtySpec { dim: [Rational16::ZERO; 7], is_affine: false, tag: NominalTag::Rad });
                     }
                     let id = self.emit("VXL-S004", format!("`deg_to_rad` expects `deg`, found `{}`", at.display_str()), args[0].span);
@@ -4270,6 +4276,11 @@ pub fn erase_units(module: &mut Module) {
             ExprKind::EnumVariant { args, .. } | ExprKind::ListLit(args) => {
                 for a in args.iter_mut() { rewrite_expr(a, defs); }
             }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                rewrite_expr(cond, defs);
+                rewrite_expr(then_expr, defs);
+                rewrite_expr(else_expr, defs);
+            }
             ExprKind::Closure { body, .. } => rewrite_expr(body, defs),
             ExprKind::Try(inner) => rewrite_expr(inner, defs),
             _ => {}
@@ -4337,6 +4348,10 @@ pub fn erase_units(module: &mut Module) {
         for c in f.pre_conds.iter_mut() { rewrite_expr(c, &local_defs); }
         for c in f.post_conds.iter_mut() { rewrite_expr(c, &local_defs); }
         rewrite_stmts(&mut f.body, &local_defs);
+    }
+    for l in module.laws.iter_mut() {
+        for p in l.params.iter_mut() { rewrite_ty(&mut p.ty, &unit_defs); }
+        rewrite_stmts(&mut l.body, &unit_defs);
     }
     for t in module.tests.iter_mut() {
         rewrite_stmts(&mut t.body, &unit_defs);

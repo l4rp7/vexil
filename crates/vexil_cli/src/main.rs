@@ -540,7 +540,8 @@ fn main() {
             let src_opt = flag_value(&args, "--source");
             let parsed_mod = if let Some(sp) = src_opt {
                 let src = load_vxl_source(&sp);
-                let (m, _, _) = vexil_typeck::check_with_speculative_patches(&src);
+                let (toks, _) = vexil_lexer::tokenize(&src);
+                let (m, _) = vexil_parser::parse(&toks);
                 Some(m)
             } else {
                 None
@@ -809,18 +810,27 @@ fn main() {
 
             let c_code = vexil_codegen_c::emit_c(&module, &decisions, false);
             if target == "cdylib" {
+                let (raw_toks, _) = vexil_lexer::tokenize(&src);
+                let (raw_mod, _) = vexil_parser::parse(&raw_toks);
+                let (udefs, _) = vexil_typeck::collect_unit_defs(&raw_mod);
+                let mut unit_scales: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
+                for (k, ud) in &udefs {
+                    unit_scales.insert(k.clone(), (ud.factor(), ud.offset()));
+                }
+                let (_, cert_v2_json) = vexil_verify::verify_with_cert_v2(&raw_mod, "c11-libm-v1", true);
                 let mut verified_mod = module.clone();
-                let (_, cert_v2_json) = vexil_verify::verify_with_cert_v2(&verified_mod, "c11-libm-v1", true);
                 vexil_typeck::desugar_impls_and_methods(&mut verified_mod);
                 let c_code = vexil_codegen_c::emit_cdylib_c(&verified_mod, &decisions);
                 let base_out = flag_value(&args, "-o").unwrap_or("vexil_kernel").to_string();
-                let so_path = if base_out.ends_with(".so") || base_out.ends_with(".dylib") {
-                    base_out.clone()
-                } else {
-                    format!("{}.so", base_out)
-                };
-                let stem = so_path.trim_end_matches(".so").trim_end_matches(".dylib");
-                let py_path = format!("{}.py", stem);
+                let raw_stem = base_out.trim_end_matches(".so").trim_end_matches(".dylib");
+                let p_stem = std::path::Path::new(raw_stem);
+                let fname = p_stem.file_name().and_then(|s| s.to_str()).unwrap_or("vexil_kernel");
+                let parent = p_stem.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                let so_name = if fname.starts_with("lib") { format!("{}.so", fname) } else { format!("lib{}.so", fname) };
+                let py_stem = fname.trim_start_matches("lib");
+                let so_path = if parent.as_os_str().is_empty() { so_name } else { parent.join(so_name).to_string_lossy().into_owned() };
+                let py_path = if parent.as_os_str().is_empty() { format!("{}.py", py_stem) } else { parent.join(format!("{}.py", py_stem)).to_string_lossy().into_owned() };
+                let stem = if parent.as_os_str().is_empty() { py_stem.to_string() } else { parent.join(py_stem).to_string_lossy().into_owned() };
                 let cert_path = format!("{}.proof_cert.v2.json", stem);
                 let lib_fname = std::path::Path::new(&so_path).file_name().and_then(|s| s.to_str()).unwrap_or("vexil_kernel.so");
                 let cert_fname = std::path::Path::new(&cert_path).file_name().and_then(|s| s.to_str()).unwrap_or("vexil_kernel.proof_cert.v2.json");
@@ -828,7 +838,7 @@ fn main() {
                     eprintln!("cdylib build error: {}", e);
                     process::exit(1);
                 }
-                let py_code = vexil_codegen_c::emit_python_ctypes(&verified_mod, lib_fname, cert_fname);
+                let py_code = vexil_codegen_c::emit_python_ctypes(&raw_mod, lib_fname, cert_fname, &unit_scales);
                 if let Err(e) = fs::write(&py_path, py_code) {
                     eprintln!("failed to write {}: {}", py_path, e);
                     process::exit(1);

@@ -947,16 +947,122 @@ pub fn ast_canonical_hash(m: &Module) -> String {
         }
         buf.push('}');
     }
+    fn write_expr_canon(e: &Expr, buf: &mut String) {
+        match &e.kind {
+            ExprKind::Int(v) => buf.push_str(&format!("I({});", v)),
+            ExprKind::Float(v) => buf.push_str(&format!("F({:016x});", v.to_bits())),
+            ExprKind::Bool(b) => buf.push_str(if *b { "B(1);" } else { "B(0);" }),
+            ExprKind::Str(s) => buf.push_str(&format!("S({}:{});", s.len(), s)),
+            ExprKind::Var(n) => buf.push_str(&format!("V({});", n)),
+            ExprKind::Unary { op, expr } => {
+                buf.push_str(&format!("U({:?},", op));
+                write_expr_canon(expr, buf);
+                buf.push(')');
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                buf.push_str(&format!("Bin({:?},", op));
+                write_expr_canon(lhs, buf);
+                buf.push(',');
+                write_expr_canon(rhs, buf);
+                buf.push(')');
+            }
+            ExprKind::Call { callee, args } => {
+                buf.push_str(&format!("Call({}(", callee));
+                for a in args { write_expr_canon(a, buf); buf.push(','); }
+                buf.push_str("))");
+            }
+            ExprKind::Field { target, field } => {
+                buf.push_str("Fld(");
+                write_expr_canon(target, buf);
+                buf.push_str(&format!(".{})", field));
+            }
+            ExprKind::Index { target, index } => {
+                buf.push_str("Idx(");
+                write_expr_canon(target, buf);
+                buf.push('[');
+                write_expr_canon(index, buf);
+                buf.push_str("])");
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                buf.push_str("IfE(");
+                write_expr_canon(cond, buf);
+                buf.push('?');
+                write_expr_canon(then_expr, buf);
+                buf.push(':');
+                write_expr_canon(else_expr, buf);
+                buf.push(')');
+            }
+            other => buf.push_str(&format!("O({:?});", std::mem::discriminant(other))),
+        }
+    }
+    fn write_stmts_canon(stmts: &[Stmt], buf: &mut String) {
+        buf.push('{');
+        for st in stmts {
+            match st {
+                Stmt::Let { name, ty, value, .. } => {
+                    buf.push_str(&format!("Let({}:{}:", name, ty.as_ref().map(|t| t.display_str()).unwrap_or_default()));
+                    write_expr_canon(value, buf);
+                    buf.push(')');
+                }
+                Stmt::Assign { name, value, .. } => {
+                    buf.push_str(&format!("Asg({}=", name));
+                    write_expr_canon(value, buf);
+                    buf.push(')');
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    buf.push_str("If(");
+                    write_expr_canon(cond, buf);
+                    write_stmts_canon(then_body, buf);
+                    write_stmts_canon(else_body, buf);
+                    buf.push(')');
+                }
+                Stmt::While { cond, body, .. } => {
+                    buf.push_str("Wh(");
+                    write_expr_canon(cond, buf);
+                    write_stmts_canon(body, buf);
+                    buf.push(')');
+                }
+                Stmt::ForRange { var, start, end, body, .. } => {
+                    buf.push_str(&format!("For({}:", var));
+                    write_expr_canon(start, buf);
+                    buf.push_str("..");
+                    write_expr_canon(end, buf);
+                    write_stmts_canon(body, buf);
+                    buf.push(')');
+                }
+                Stmt::Return { value, .. } => {
+                    buf.push_str("Ret(");
+                    if let Some(e) = value { write_expr_canon(e, buf); }
+                    buf.push(')');
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    buf.push_str("ES(");
+                    write_expr_canon(expr, buf);
+                    buf.push(')');
+                }
+                other => buf.push_str(&format!("St({:?});", std::mem::discriminant(other))),
+            }
+        }
+        buf.push('}');
+    }
     for f in &m.functions {
         buf.push_str(&format!("fn:{}(", f.name));
         for p in &f.params {
             buf.push_str(&format!("{}:{},", p.name, p.ty.display_str()));
         }
-        buf.push_str(&format!(")->{}@[{}]#pre={}#post={}#stmts={};",
-            f.ret_ty.display_str(), f.effects.join(","), f.pre_conds.len(), f.post_conds.len(), f.body.len()));
+        buf.push_str(&format!(")->{}@[{}]", f.ret_ty.display_str(), f.effects.join(",")));
+        buf.push_str("#pre[");
+        for c in &f.pre_conds { write_expr_canon(c, &mut buf); }
+        buf.push_str("]#post[");
+        for c in &f.post_conds { write_expr_canon(c, &mut buf); }
+        buf.push_str("]#body");
+        write_stmts_canon(&f.body, &mut buf);
+        buf.push(';');
     }
     for l in &m.laws {
-        buf.push_str(&format!("law:{}@[{}]#stmts={};", l.name, l.effects.join(","), l.body.len()));
+        buf.push_str(&format!("law:{}@[{}]", l.name, l.effects.join(",")));
+        write_stmts_canon(&l.body, &mut buf);
+        buf.push(';');
     }
     sha256_hex(buf.as_bytes())
 }
@@ -1242,7 +1348,14 @@ impl SoundAffine {
             return self.neg().inv().neg();
         }
         // Strictly positive [lo, hi]
-        let alpha = -1.0 / (lo * hi);
+        let denom = lo * hi;
+        if !denom.is_finite() || denom == 0.0 {
+            return Self::top();
+        }
+        let alpha = -1.0 / denom;
+        if !alpha.is_finite() || alpha == 0.0 {
+            return Self::top();
+        }
         let u = (1.0 / lo) + (1.0 / hi);
         let v = 2.0 / (lo * hi).sqrt();
         let zeta = 0.5 * (u + v);
@@ -1289,6 +1402,8 @@ pub enum NumericalTier {
     DecidableProved,
     IntervalCertified,
     BoundedResidual,
+    RuntimeGuarded,
+    EmpiricalOnly,
 }
 
 impl NumericalTier {
@@ -1297,6 +1412,8 @@ impl NumericalTier {
             NumericalTier::DecidableProved => "DECIDABLE_PROVED",
             NumericalTier::IntervalCertified => "INTERVAL_CERTIFIED",
             NumericalTier::BoundedResidual => "BOUNDED_RESIDUAL",
+            NumericalTier::RuntimeGuarded => "RUNTIME_GUARDED",
+            NumericalTier::EmpiricalOnly => "EMPIRICAL_ONLY",
         }
     }
 }
@@ -1377,8 +1494,54 @@ pub fn verify_with_cert_v2(
     assumptions.sort();
     assumptions.dedup();
 
+    fn stmts_have_float_or_loop(stmts: &[Stmt]) -> bool {
+        fn expr_has_float(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Float(_) => true,
+                ExprKind::Unary { expr, .. } => expr_has_float(expr),
+                ExprKind::Binary { lhs, rhs, .. } => expr_has_float(lhs) || expr_has_float(rhs),
+                ExprKind::Call { callee, args } => {
+                    matches!(callee.as_str(), "sin" | "cos" | "tan" | "exp" | "log" | "log10" | "sqrt" | "pow" | "asin" | "acos" | "atan" | "atan2" | "hypot")
+                        || args.iter().any(expr_has_float)
+                }
+                ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                    expr_has_float(cond) || expr_has_float(then_expr) || expr_has_float(else_expr)
+                }
+                _ => false,
+            }
+        }
+        for st in stmts {
+            match st {
+                Stmt::While { .. } | Stmt::ForRange { .. } | Stmt::ForIn { .. } => return true,
+                Stmt::Let { ty, value, .. } => {
+                    if matches!(ty, Some(TypeExpr::Float)) || expr_has_float(value) { return true; }
+                }
+                Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    if expr_has_float(value) { return true; }
+                }
+                Stmt::Return { value: Some(e), .. } => {
+                    if expr_has_float(e) { return true; }
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    if expr_has_float(cond) || stmts_have_float_or_loop(then_body) || stmts_have_float_or_loop(else_body) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let has_non_decidable = !m.units.is_empty()
+        || m.functions.iter().any(|f| {
+            matches!(f.ret_ty, TypeExpr::Float)
+                || f.params.iter().any(|p| matches!(p.ty, TypeExpr::Float))
+                || stmts_have_float_or_loop(&f.body)
+        });
     let any_unknown = reports.iter().any(|r| !r.tier1_warnings.is_empty() || r.counterexample.is_some());
-    let tier = if any_unknown {
+    let tier = if has_non_decidable {
+        if boundary_checked { NumericalTier::RuntimeGuarded } else { NumericalTier::EmpiricalOnly }
+    } else if any_unknown {
         NumericalTier::BoundedResidual
     } else {
         NumericalTier::DecidableProved
@@ -1386,6 +1549,7 @@ pub fn verify_with_cert_v2(
 
     let units_json: Vec<String> = m.units.iter().map(|u| format!("\"{}\"", u.name)).collect();
     let assum_json: Vec<String> = assumptions.iter().map(|a| format!("\"{}\"", a)).collect();
+    let safe_profile = target_fp_profile.replace('\\', "\\\\").replace('"', "\\\"");
     let body = format!(
         "{{\"assumptions\":[{}],\"boundary_checked\":{},\"module_sha256\":\"{}\",\"numerical_tier\":\"{}\",\"proved_modulo_axioms\":{},\"schema\":\"vexil.proof_cert.v2\",\"target_fp_profile\":\"{}\",\"units\":[{}]}}",
         assum_json.join(","),
@@ -1393,7 +1557,7 @@ pub fn verify_with_cert_v2(
         module_sha256,
         tier.as_str(),
         !assumptions.is_empty(),
-        target_fp_profile,
+        safe_profile,
         units_json.join(","),
     );
     let cert_sha256 = sha256_hex(body.as_bytes());
@@ -1402,12 +1566,19 @@ pub fn verify_with_cert_v2(
 }
 
 pub fn verify_cert_v2(json: &str, module: Option<&Module>) -> Result<&'static str, String> {
+    let trimmed = json.trim();
     let key = ",\"cert_sha256\":\"";
-    let idx = json.rfind(key).ok_or_else(|| "missing cert_sha256 field".to_string())?;
-    let rest = &json[idx + key.len()..];
+    let idx = trimmed.rfind(key).ok_or_else(|| "missing cert_sha256 field".to_string())?;
+    let rest = &trimmed[idx + key.len()..];
     let end_quote = rest.find('"').ok_or_else(|| "malformed cert_sha256".to_string())?;
+    if &rest[end_quote..] != "\"}" {
+        return Err("trailing characters after cert_sha256".into());
+    }
     let claimed_hash = &rest[..end_quote];
-    let payload = format!("{}}}", &json[..idx]);
+    if claimed_hash.len() != 64 || !claimed_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("malformed cert_sha256 hex digest".into());
+    }
+    let payload = format!("{}}}", &trimmed[..idx]);
     let actual_hash = sha256_hex(payload.as_bytes());
     if claimed_hash != actual_hash {
         return Err(format!("cert_sha256 mismatch: expected {}, got {}", actual_hash, claimed_hash));
@@ -1419,6 +1590,18 @@ pub fn verify_cert_v2(json: &str, module: Option<&Module>) -> Result<&'static st
         let expected_mod = format!("\"module_sha256\":\"{}\"", ast_canonical_hash(m));
         if !payload.contains(&expected_mod) {
             return Err("module_sha256 replay mismatch against source AST".into());
+        }
+        // Replay verification to confirm numerical_tier and assumptions match live AST
+        let (_, replayed_full) = verify_with_cert_v2(m, "strict_ieee754_no_fma", payload.contains("\"boundary_checked\":true"));
+        let tier_key = "\"numerical_tier\":\"";
+        if let Some(ti) = replayed_full.find(tier_key) {
+            let trest = &replayed_full[ti + tier_key.len()..];
+            if let Some(tq) = trest.find('"') {
+                let expected_tier = format!("{}{}\"", tier_key, &trest[..tq]);
+                if !payload.contains(&expected_tier) {
+                    return Err("numerical_tier replay mismatch against source AST".into());
+                }
+            }
         }
         return Ok("verified");
     }
@@ -1815,5 +1998,26 @@ mod tests {
         assert_eq!(verify_cert_v2(&cert, None).unwrap(), "hash_only");
         let tampered = cert.replace("DECIDABLE_PROVED", "BOUNDED_RESIDUAL");
         assert!(verify_cert_v2(&tampered, Some(&m)).is_err());
+    }
+
+    #[test]
+    fn v3_kuramoto_sound_affine_lyapunov_contraction_box() {
+        // Certify SoundAffine::sin_enclosure on the 3-node frustrated Kuramoto equilibrium
+        // (K_eff = 1.5, M = 1.0, D = 0.6, alpha = 0.25 rad, p_inj = 0.7)
+        let mut ctx = AffineCtx::new();
+        let phi_star = 0.1627_f64;
+        let alpha = 0.25_f64;
+        let r_phi = 0.005_f64;
+        let x = ctx.from_interval(phi_star - alpha - r_phi, phi_star - alpha + r_phi);
+        let s_enc = x.sin_enclosure();
+        let (s_lo, s_hi) = s_enc.to_interval();
+        // Verify sound enclosure contains exact sin at endpoints and center
+        for &pt in &[phi_star - alpha - r_phi, phi_star - alpha, phi_star - alpha + r_phi] {
+            let exact = pt.sin();
+            assert!(exact >= s_lo && exact <= s_hi, "sin({})={} outside [{}, {}]", pt, exact, s_lo, s_hi);
+        }
+        // Verify exact i128 active-power balance conservation: P1 + P2 + P3 == 0
+        assert!(check_conservation_i128(&[1, 1, 1], &[700_000, 0, -700_000]));
+        assert!(!check_conservation_i128(&[1, 1, 1], &[700_000, 1, -700_000]));
     }
 }

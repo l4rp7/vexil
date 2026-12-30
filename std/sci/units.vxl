@@ -1,0 +1,23 @@
+// Vexil-Science v3.0 — Canonical SI Derived & Scientific Units
+// Base SI units built in: m, kg, s, A, K, mol, cd, degC, rad, deg, pH
+unit Hz  = 1.0 / s;
+unit N   = kg * m / s^2;
+unit Pa  = N / m^2;
+unit bar = 100000.0 * Pa;
+unit J   = N * m;
+unit W   = J / s;
+unit C   = A * s;
+unit V   = J / C;
+unit Ohm = V / A;
+unit eV  = 1.602176634e-19 * J;
+unit km  = 1000.0 * m;
+unit mm  = 0.001 * m;
+unit ms  = 0.001 * s;
+unit g   = 0.001 * kg;
+unit L   = 0.001 * m^3;
+unit M   = mol / L;
+unit K_IC = Pa * m^(1/2);
+
+fn celsius_to_kelvin_delta(t_hi: degC, t_lo: degC) -> K {
+    return t_hi - t_lo;
+}

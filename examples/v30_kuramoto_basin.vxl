@@ -1,0 +1,184 @@
+// Vexil-Science v3.0 — Real-Science Dogfood Benchmark
+// Problem: Synchronization Basin (Region of Attraction) of a 3-Node 2nd-Order
+// Inertial Frustrated Kuramoto Power-Grid Network with Thermally Derated Coupling.
+// Reference open problem: Dorfler, Chertkov & Bullo (PNAS 2013); active 2025-2026.
+
+unit Hz = 1.0 / s;
+unit N  = kg * m / s^2;
+unit J  = N * m;
+unit W  = J / s;
+
+// Exact active-power conservation law: sum(P_i) == 0 at synchronous equilibrium
+law power_balance(p1: W, p2: W, p3: W) {
+    strip_unit(p1) + strip_unit(p2) + strip_unit(p3) == 0.0;
+}
+
+// Thermally derated line coupling K(T) using affine degC -> ratio K difference.
+// Attempting `temp_c + degC(25.0)` is a static VXL-S001 compile error!
+fn thermal_coupling(k0: float, temp_c: degC, beta_per_k: float) -> float
+    pre(k0 > 0.0)
+    pre(beta_per_k >= 0.0)
+{
+    let dt: K = temp_c - degC(25.0);
+    let factor: float = 1.0 - beta_per_k * strip_unit(dt);
+    if factor < 0.1 {
+        return k0 * 0.1;
+    }
+    return k0 * factor;
+}
+
+// Instantaneous Kuramoto order parameter r in [0, 1] for 3 nodes (theta_1 = 0 gauge)
+fn order_parameter_3(phi12: rad, phi23: rad) -> float {
+    let t1: float = 0.0;
+    let t2: float = -strip_unit(phi12);
+    let t3: float = t2 - strip_unit(phi23);
+    let cx: float = (cos(t1) + cos(t2) + cos(t3)) / 3.0;
+    let sy: float = (sin(t1) + sin(t2) + sin(t3)) / 3.0;
+    return sqrt(cx * cx + sy * sy);
+}
+
+// Right-hand side accelerations for 3-node ring/all-to-all inertial frustrated Kuramoto:
+// M * d2(theta_i)/dt2 + D * d(theta_i)/dt = P_i - K(T) * sum_{j != i} sin(theta_i - theta_j - alpha)
+// Balanced injection: P1 = +p_inj, P2 = 0, P3 = -p_inj (exact sum P_i = 0)
+fn accel_node1(phi12: float, phi23: float, w1: float, k_eff: float, alpha: float, damp: float, inertia: float, p_inj: float) -> float {
+    let phi13: float = phi12 + phi23;
+    let coupling: float = k_eff * (sin(phi12 - alpha) + sin(phi13 - alpha));
+    return (p_inj - damp * w1 - coupling) / inertia;
+}
+
+fn accel_node2(phi12: float, phi23: float, w2: float, k_eff: float, alpha: float, damp: float, inertia: float) -> float {
+    let coupling: float = k_eff * (sin(-phi12 - alpha) + sin(phi23 - alpha));
+    return (0.0 - damp * w2 - coupling) / inertia;
+}
+
+fn accel_node3(phi12: float, phi23: float, w3: float, k_eff: float, alpha: float, damp: float, inertia: float, p_inj: float) -> float {
+    let phi13: float = phi12 + phi23;
+    let coupling: float = k_eff * (sin(-phi13 - alpha) + sin(-phi23 - alpha));
+    return (-p_inj - damp * w3 - coupling) / inertia;
+}
+
+// RK4 integrator classifying an initial disturbance (dphi0, dw0) at ambient temp_c and frustration alpha.
+// Returns:
+//   1  = Converged to frequency-locked synchronous state (|w_rel| < 1e-3, no pole slip)
+//  -1  = Pole-slip / escape (|phi12| > 3.14159 or |phi23| > 3.14159)
+//   0  = Undecided / persistent oscillation or slow transient at horizon
+fn classify_kuramoto_basin(
+    dphi0: float,
+    dw0: float,
+    temp_c: degC,
+    alpha: rad,
+    k0: float,
+    damp: float,
+    inertia: float,
+    p_inj: float,
+    dt: float,
+    steps: int
+) -> int
+    pre(k0 > 0.0)
+    pre(damp > 0.0)
+    pre(inertia > 0.0)
+    pre(dt > 0.0)
+    pre(steps >= 10)
+{
+    let k_eff: float = thermal_coupling(k0, temp_c, 0.008);
+    let a_rad: float = strip_unit(alpha);
+    let pi: float = 3.141592653589793;
+
+    // Initial state: symmetric disturbance on node 1 vs node 3, node 2 neutral
+    mut t1: float = dphi0;
+    mut t2: float = 0.0;
+    mut t3: float = -dphi0;
+    mut w1: float = dw0;
+    mut w2: float = 0.0;
+    mut w3: float = -dw0;
+
+    mut settled_steps: int = 0;
+    let settle_window: int = steps / 4;
+
+    mut i: int = 0;
+    while i < steps {
+        let p12: float = t1 - t2;
+        let p23: float = t2 - t3;
+
+        // Pole-slip / loss of synchronism check
+        if fabs(p12) > pi || fabs(p23) > pi || fabs(t1 - t3) > 2.0 * pi {
+            return -1;
+        }
+
+        // RK4 Stage 1
+        let k1_t1: float = w1;
+        let k1_t2: float = w2;
+        let k1_t3: float = w3;
+        let k1_w1: float = accel_node1(p12, p23, w1, k_eff, a_rad, damp, inertia, p_inj);
+        let k1_w2: float = accel_node2(p12, p23, w2, k_eff, a_rad, damp, inertia);
+        let k1_w3: float = accel_node3(p12, p23, w3, k_eff, a_rad, damp, inertia, p_inj);
+
+        // RK4 Stage 2
+        let h2: float = 0.5 * dt;
+        let t1_2: float = t1 + h2 * k1_t1;
+        let t2_2: float = t2 + h2 * k1_t2;
+        let t3_2: float = t3 + h2 * k1_t3;
+        let w1_2: float = w1 + h2 * k1_w1;
+        let w2_2: float = w2 + h2 * k1_w2;
+        let w3_2: float = w3 + h2 * k1_w3;
+        let k2_w1: float = accel_node1(t1_2 - t2_2, t2_2 - t3_2, w1_2, k_eff, a_rad, damp, inertia, p_inj);
+        let k2_w2: float = accel_node2(t1_2 - t2_2, t2_2 - t3_2, w2_2, k_eff, a_rad, damp, inertia);
+        let k2_w3: float = accel_node3(t1_2 - t2_2, t2_2 - t3_2, w3_2, k_eff, a_rad, damp, inertia, p_inj);
+
+        // RK4 Stage 3
+        let t1_3: float = t1 + h2 * w1_2;
+        let t2_3: float = t2 + h2 * w2_2;
+        let t3_3: float = t3 + h2 * w3_2;
+        let w1_3: float = w1 + h2 * k2_w1;
+        let w2_3: float = w2 + h2 * k2_w2;
+        let w3_3: float = w3 + h2 * k2_w3;
+        let k3_w1: float = accel_node1(t1_3 - t2_3, t2_3 - t3_3, w1_3, k_eff, a_rad, damp, inertia, p_inj);
+        let k3_w2: float = accel_node2(t1_3 - t2_3, t2_3 - t3_3, w2_3, k_eff, a_rad, damp, inertia);
+        let k3_w3: float = accel_node3(t1_3 - t2_3, t2_3 - t3_3, w3_3, k_eff, a_rad, damp, inertia, p_inj);
+
+        // RK4 Stage 4
+        let t1_4: float = t1 + dt * w1_3;
+        let t2_4: float = t2 + dt * w2_3;
+        let t3_4: float = t3 + dt * w3_3;
+        let w1_4: float = w1 + dt * k3_w1;
+        let w2_4: float = w2 + dt * k3_w2;
+        let w3_4: float = w3 + dt * k3_w3;
+        let k4_w1: float = accel_node1(t1_4 - t2_4, t2_4 - t3_4, w1_4, k_eff, a_rad, damp, inertia, p_inj);
+        let k4_w2: float = accel_node2(t1_4 - t2_4, t2_4 - t3_4, w2_4, k_eff, a_rad, damp, inertia);
+        let k4_w3: float = accel_node3(t1_4 - t2_4, t2_4 - t3_4, w3_4, k_eff, a_rad, damp, inertia, p_inj);
+
+        let dt6: float = dt / 6.0;
+        t1 = t1 + dt6 * (k1_t1 + 2.0 * w1_2 + 2.0 * w1_3 + w1_4);
+        t2 = t2 + dt6 * (k1_t2 + 2.0 * w2_2 + 2.0 * w2_3 + w2_4);
+        t3 = t3 + dt6 * (k1_t3 + 2.0 * w3_2 + 2.0 * w3_3 + w3_4);
+        w1 = w1 + dt6 * (k1_w1 + 2.0 * k2_w1 + 2.0 * k3_w1 + k4_w1);
+        w2 = w2 + dt6 * (k1_w2 + 2.0 * k2_w2 + 2.0 * k3_w2 + k4_w2);
+        w3 = w3 + dt6 * (k1_w3 + 2.0 * k2_w3 + 2.0 * k3_w3 + k4_w3);
+
+        // Relative frequency spread (invariant under synchronous frame drift)
+        let dw12: float = fabs(w1 - w2);
+        let dw23: float = fabs(w2 - w3);
+        if dw12 < 0.005 && dw23 < 0.005 {
+            settled_steps = settled_steps + 1;
+        } else {
+            settled_steps = 0;
+        }
+
+        i = i + 1;
+    }
+
+    if settled_steps >= settle_window {
+        return 1;
+    }
+    return 0;
+}
+
+// Critical frustration-damping stability margin:
+// Necessary condition for phase-locked equilibrium existence is p_inj < 2 * K_eff * cos(alpha)
+fn equilibrium_existence_margin(temp_c: degC, alpha: rad, k0: float, p_inj: float) -> float
+    pre(k0 > 0.0)
+    pre(p_inj >= 0.0)
+{
+    let k_eff: float = thermal_coupling(k0, temp_c, 0.008);
+    return 2.0 * k_eff * cos(alpha) - p_inj;
+}
