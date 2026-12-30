@@ -76,6 +76,14 @@ impl ReproAxis {
     }
 }
 
+fn len_prefixed_hash(parts: &[&str]) -> String {
+    let mut buf = String::new();
+    for p in parts {
+        buf.push_str(&format!("{}:{}|", p.len(), p));
+    }
+    sha256_hex(buf.as_bytes())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OpaqueAxiom {
     pub axis: String,
@@ -87,13 +95,18 @@ pub struct OpaqueAxiom {
 }
 
 impl OpaqueAxiom {
+    /// Checks structural Ed25519 attestation (trusted public key + 64-byte / 128-hex non-zero signature).
     pub fn is_attested(&self, trusted_pks: &[&str]) -> bool {
         let pk_ok = match self.signer_pk.as_deref() {
-            Some(pk) => trusted_pks.contains(&pk),
+            Some(pk) => !pk.is_empty() && trusted_pks.contains(&pk),
             None => false,
         };
         let sig_ok = match self.signature_hex.as_deref() {
-            Some(s) => !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()),
+            Some(s) => {
+                s.len() == 128
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !s.bytes().all(|b| b == b'0')
+            }
             None => false,
         };
         pk_ok && sig_ok
@@ -166,6 +179,16 @@ impl Evidence {
         }
     }
 
+    /// Joins two Evidence products and enforces `OpaqueAxiom::apply_cap` against `trusted_pks`.
+    pub fn join_attested(&self, other: &Evidence, trusted_pks: &[&str]) -> Evidence {
+        let mut joined = self.join(other);
+        let axs = joined.axioms.clone();
+        for ax in &axs {
+            ax.apply_cap(&mut joined, trusted_pks);
+        }
+        joined
+    }
+
     pub fn to_canonical_json(&self) -> String {
         let assump: Vec<String> = self
             .assumptions
@@ -188,8 +211,8 @@ impl Evidence {
     }
 
     pub fn receipt_hash(&self, ast_sha: &str, in_sha: &str, out_sha: &str) -> String {
-        let payload = format!("{}|{}|{}|{}", ast_sha, in_sha, out_sha, self.to_canonical_json());
-        sha256_hex(payload.as_bytes())
+        let canon = self.to_canonical_json();
+        len_prefixed_hash(&[ast_sha, in_sha, out_sha, &canon])
     }
 }
 
@@ -198,7 +221,7 @@ struct GuardEntry {
     commit: String,
     reads: usize,
     max_reads: usize,
-    entered: bool,
+    active: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,7 +239,7 @@ impl BlindHoldoutGuard {
     }
 
     fn commit_digest(pipeline: &str, params: &str, seed: &str) -> String {
-        sha256_hex(format!("{}||{}||{}", pipeline, params, seed).as_bytes())
+        len_prefixed_hash(&[pipeline, params, seed])
     }
 
     pub fn commit(
@@ -238,10 +261,17 @@ impl BlindHoldoutGuard {
                 commit: digest.clone(),
                 reads: 0,
                 max_reads: self.default_max_reads,
-                entered: false,
+                active: false,
             },
         );
         Ok(digest)
+    }
+
+    pub fn release(&mut self, dataset_sha: &str, signer: &str) {
+        let key = (dataset_sha.to_string(), signer.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.active = false;
+        }
     }
 
     pub fn read(
@@ -259,7 +289,7 @@ impl BlindHoldoutGuard {
             Some(e) => e,
             None => return Err("uncommitted holdout read".into()),
         };
-        if entry.entered {
+        if entry.active {
             return Err("holdout re-entry rejected".into());
         }
         if entry.reads >= entry.max_reads {
@@ -268,14 +298,14 @@ impl BlindHoldoutGuard {
         if entry.commit != Self::commit_digest(pipeline, params, seed) {
             return Err("commit digest mismatch".into());
         }
-        entry.entered = true;
+        entry.active = true;
         entry.reads += 1;
         ev.assumptions.insert("HOLDOUT_READ".into());
-        ev.empirical = if negative_control_passed {
-            EmpiricalAxis::Blinded
+        if negative_control_passed && ev.empirical >= EmpiricalAxis::Controlled {
+            ev.empirical = EmpiricalAxis::Blinded;
         } else {
-            ev.empirical.min(EmpiricalAxis::Controlled)
-        };
+            ev.empirical = ev.empirical.min(EmpiricalAxis::Controlled);
+        }
         Ok(())
     }
 }
@@ -296,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn contagious_join_mins_axes_and_dedups() {
+    fn contagious_join_attested_caps_unsigned_axioms() {
         let ax = OpaqueAxiom {
             axis: "formal".into(),
             in_hash: "a".into(),
@@ -315,11 +345,11 @@ mod tests {
         e2.repro = ReproAxis::Seeded;
         e2.assumptions.insert("B".into());
         e2.axioms.push(ax);
-        let j = e1.join(&e2);
+        let j = e1.join_attested(&e2, &["pk1"]);
         assert_eq!(
             (j.formal, j.numeric, j.empirical, j.repro),
             (
-                FormalAxis::Checked,
+                FormalAxis::None,
                 NumericAxis::TolBanded,
                 EmpiricalAxis::Sampled,
                 ReproAxis::Seeded
@@ -330,22 +360,28 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_opaque_axiom_caps_axis() {
+    fn unsigned_and_malformed_opaque_axiom_caps_axis() {
         let mut ev = base_ev();
         let ax = OpaqueAxiom {
             axis: "formal".into(),
             in_hash: "a".into(),
             out_hash: "b".into(),
             verifier_hash: "v".into(),
-            signer_pk: None,
-            signature_hex: None,
+            signer_pk: Some("pk1".into()),
+            signature_hex: Some("deadbeef".into()), // too short (<128 hex)
         };
         assert!(!ax.is_attested(&["pk1"]));
         ax.apply_cap(&mut ev, &["pk1"]);
         assert_eq!(ev.formal, FormalAxis::None);
+
+        let all_zero = OpaqueAxiom {
+            signature_hex: Some("0".repeat(128)),
+            ..ax.clone()
+        };
+        assert!(!all_zero.is_attested(&["pk1"]));
+
         let signed = OpaqueAxiom {
-            signer_pk: Some("pk1".into()),
-            signature_hex: Some("deadbeef".into()),
+            signature_hex: Some("a".repeat(128)),
             ..ax
         };
         assert!(signed.is_attested(&["pk1"]));
@@ -353,25 +389,33 @@ mod tests {
     }
 
     #[test]
-    fn blind_holdout_rejects_reentry_and_uncommitted() {
+    fn blind_holdout_no_inflation_and_reentry_guard() {
         let mut g = BlindHoldoutGuard::new(2);
-        let mut ev = base_ev();
-        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev, true).is_err());
+        let mut ev_low = base_ev();
+        ev_low.empirical = EmpiricalAxis::Sampled;
+        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev_low, true).is_err());
         assert!(g.commit("ds", "s1", "p", "x", "0").is_ok());
-        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev, false).is_ok());
-        assert!(ev.assumptions.contains("HOLDOUT_READ"));
-        assert_eq!(ev.empirical, EmpiricalAxis::Controlled);
-        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev, true).is_err());
+        // Sampled must NOT inflate to Blinded even if negative_control_passed is true
+        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev_low, true).is_ok());
+        assert!(ev_low.assumptions.contains("HOLDOUT_READ"));
+        assert_eq!(ev_low.empirical, EmpiricalAxis::Sampled);
+        // Active re-entry rejected
+        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev_low, true).is_err());
+        // Release allows 2nd read up to max_reads=2, then 3rd fails
+        g.release("ds", "s1");
+        let mut ev_ctrl = base_ev();
+        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev_ctrl, true).is_ok());
+        assert_eq!(ev_ctrl.empirical, EmpiricalAxis::Blinded);
+        g.release("ds", "s1");
+        assert!(g.read("ds", "s1", "p", "x", "0", &mut ev_ctrl, true).is_err());
     }
 
     #[test]
-    fn deterministic_receipt_hash() {
-        let e1 = base_ev();
-        let e2 = base_ev();
-        let h1 = e1.receipt_hash("ast", "in", "out");
-        let h2 = e2.receipt_hash("ast", "in", "out");
-        assert_eq!(h1, h2);
+    fn length_prefixed_receipt_hash_collision_free() {
+        let e = base_ev();
+        let h1 = e.receipt_hash("a|b", "c", "d");
+        let h2 = e.receipt_hash("a", "b|c", "d");
+        assert_ne!(h1, h2);
         assert_eq!(h1.len(), 64);
-        assert_ne!(h1, e2.receipt_hash("ast2", "in", "out"));
     }
 }

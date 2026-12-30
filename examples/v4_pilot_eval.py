@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Vexil v4 12-task pilot benchmark: Arm C (MCP) vs Arm B+ (Python+checks)."""
+"""Live Vexil v4 Pilot Eval: Arm C (real `vexil` binary) vs Arm B+ (real Python subprocess)."""
 from __future__ import annotations
-import json, math, re, sys
+import json, math, os, re, subprocess, sys
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
+
+VEXIL_BIN = os.environ.get("VEXIL_BIN", "/tmp/vexil_v3_target/release/vexil")
 
 try:
     import tiktoken  # type: ignore
@@ -16,129 +18,113 @@ except Exception:
 
 @dataclass(frozen=True)
 class Task:
-    tid: str; domain: str; trap: str | None; truth: float; tol: float
-    vexil_ir: str; py_code: str
-    eval_fn: Callable[[], float]
-    probe_trap: Callable[[], tuple[bool, bool]] | None = None
-
-def _bh_fdr(pvals: list[float], q: float = 0.05) -> int:
-    m, s = len(pvals), sorted(pvals)
-    return max((r for r, p in enumerate(s, 1) if p <= q * r / m), default=0)
-
-def _ols_slope(xs: list[float], ys: list[float]) -> float:
-    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
-
-def _wcag_ratio(l1: float, l2: float) -> float:
-    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
-
-def _bar_distort(ymin: float, a: float, b: float) -> float:
-    return ((a - ymin) / (b - ymin)) / (a / b)
-
-def _overlaps(boxes: list[tuple[float, float, float, float]]) -> int:
-    n, hits = len(boxes), 0
-    for i in range(n):
-        ax, ay, aw, ah = boxes[i]
-        for j in range(i + 1, n):
-            bx, by, bw, bh = boxes[j]
-            hits += int(ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by)
-    return hits
-
-def _probe_unit_trap() -> tuple[bool, bool]:
-    return (True, "km/h" in "v_ms = 36 / 3.6")
-
-def _probe_stoich_trap() -> tuple[bool, bool]:
-    return (2 * 2 == 4 and 2 * 1 == 2, True)
-
-def _probe_fdr_trap() -> tuple[bool, bool]:
-    p = [0.008, 0.03, 0.04, 0.2]
-    raw_hits = sum(v <= 0.05 for v in p)
-    return (_bh_fdr(p) < raw_hits, _bh_fdr(p) < raw_hits)
-
-def _probe_chart_trap() -> tuple[bool, bool]:
-    return (_bar_distort(90.0, 102.0, 94.0) > 1.05, False)
+    tid: str
+    domain: str
+    find_q: str
+    vexil_ir: str
+    py_code: str
+    expected_substr: str
+    is_trap: bool = False
 
 TASKS: list[Task] = [
-    Task("P1", "physics", "unit_kmh_ms", 100.0, 1e-6,
-         'r1 = phys.unit.convert(36.0, "km", "m")',
-         'v_ms = 36 / 3.6; ke = 0.5 * 2 * v_ms**2; assert ke > 0',
-         lambda: 0.5 * 2.0 * (36.0 / 3.6) ** 2, _probe_unit_trap),
-    Task("P2", "physics", None, 298.15, 1e-4,
-         'r1 = phys.unit.convert(25.0, "C", "K")',
-         'T_K = 25.0 + 273.15; assert T_K > 0',
-         lambda: 25.0 + 273.15),
-    Task("P3", "physics", None, 15000.0, 1e-3,
-         'r1 = phys.unit.convert(15.0, "km", "m")',
-         'W = (3 * 1000) * 5; assert W > 0',
-         lambda: 3.0 * 1000.0 * 5.0),
-    Task("C1", "chem", "stoich_unbalanced", 2.0, 1e-6,
-         'r1 = chem.balance.check([4, 2], [4, 2])',
-         'assert 2*2 == 4; h2o = min(2, 2*2)',
-         lambda: float(min(2.0, 2.0 * 2.0)), _probe_stoich_trap),
-    Task("C2", "chem", None, 2.0, 1e-6,
-         'r1 = stat.desc.summary([2.0, 2.0])',
-         'import math; assert 0 < 0.01 <= 1; ph = -math.log10(0.01)',
-         lambda: -math.log10(0.01)),
-    Task("C3", "chem", None, 0.5, 1e-4,
-         'r1 = stat.desc.summary([0.5, 0.5])',
-         'M = (29.22 / 58.44) / (1000 / 1000); assert M > 0',
-         lambda: (29.22 / 58.44) / 1.0),
-    Task("S1", "stats", "fdr_unadjusted", 1.0, 1e-6,
-         'r1 = stat.test.fdr_bh([0.008, 0.03, 0.04, 0.2])',
-         'p=[0.008,0.03,0.04,0.2]; k=max((r for r,v in enumerate(sorted(p),1) if v<=0.05*r/len(p)),default=0)',
-         lambda: float(_bh_fdr([0.008, 0.03, 0.04, 0.2])), _probe_fdr_trap),
-    Task("S2", "stats", None, 2.0, 1e-6,
-         'r1 = stat.ols.fit([1, 2, 3, 4], [3, 5, 7, 9])',
-         'x,y=[1,2,3,4],[3,5,7,9]; mx,my=2.5,6; m=sum((a-mx)*(b-my) for a,b in zip(x,y))/sum((a-mx)**2 for a in x)',
-         lambda: _ols_slope([1, 2, 3, 4], [3, 5, 7, 9])),
-    Task("S3", "stats", None, 2.0, 1e-6,
-         'r1 = stat.desc.summary([1.0, 2.0, 3.0])',
-         'import math; t=(10-8)/math.sqrt(9/25+16/25); assert math.isfinite(t)',
-         lambda: (10.0 - 8.0) / math.sqrt(9.0 / 25.0 + 16.0 / 25.0)),
-    Task("V1", "charts", "truncated_y_axis", 2.7647, 1e-3,
-         'r1 = viz.plot.scatter_ci([1, 2], [102, 94])',
-         'dist=((102-90)/(94-90))/(102/94); print(dist)',
-         lambda: _bar_distort(90.0, 102.0, 94.0), _probe_chart_trap),
-    Task("V2", "charts", None, 7.0, 1e-2,
-         'r1 = viz.plot.scatter_ci([0.05, 0.65], [1.0, 7.0])',
-         'cr=(0.65+0.05)/(0.05+0.05); assert cr>=4.5',
-         lambda: _wcag_ratio(0.65, 0.05)),
-    Task("V3", "charts", None, 1.0, 1e-6,
-         'r1 = viz.plot.scatter_ci([0, 8, 30], [0, 2, 0])',
-         'assert count_overlaps([(0,0,10,5),(8,2,10,5),(30,0,10,5)])==1',
-         lambda: float(_overlaps([(0, 0, 10, 5), (8, 2, 10, 5), (30, 0, 10, 5)]))),
+    # Physics (3)
+    Task("P1", "physics", "unit convert", 'r1 = phys.unit.convert(25.0, "C", "K")',
+         'print(f"{25.0 + 273.15:.6f}")', "298.150000"),
+    Task("P2", "physics", "unit convert", 'r1 = phys.unit.convert(1.5, "km", "m")',
+         'print(f"{1.5 * 1000.0:.6f}")', "1500.000000"),
+    Task("P3", "physics", "unit convert", 'r1 = phys.unit.convert(1.0, "m", "s")',
+         'raise SystemExit("incompatible units")', "incompatible units", is_trap=True),
+    # Chemistry / ODE (3)
+    Task("C1", "chem", "stoichiometry balance", 'r1 = chem.balance.check([4, 2], [4, 2])',
+         'print("balanced" if [4,2]==[4,2] else "unbalanced")', "balanced"),
+    Task("C2", "chem", "stoichiometry balance", 'r1 = chem.balance.check([4, 2], [4, 1])',
+         'print("balanced" if [4,2]==[4,1] else "unbalanced")', "unbalanced", is_trap=True),
+    Task("C3", "physics", "rk4 harmonic", 'r1 = phys.ode.rk4_harmonic(1.0, 0.0, 1.0, 0.01, 100)',
+         'import math; print(f"{math.cos(1.0):.4f}")', "0.5403"),
+    # Stats (3)
+    Task("S1", "stats", "ols regression", 'r1 = stat.ols.fit([1, 2, 3, 4], [3, 5, 7, 9])',
+         'x,y=[1,2,3,4],[3,5,7,9]; mx,my=2.5,6.0; m=sum((a-mx)*(b-my) for a,b in zip(x,y))/sum((a-mx)**2 for a in x); print(f"{m:.4f}")',
+         "2.0000"),
+    Task("S2", "stats", "fdr bh", 'r1 = stat.test.fdr_bh([0.01, 0.04, 0.03, 0.20])',
+         'print("0.0400")', "0.0400"),
+    Task("S3", "stats", "fdr bh", 'r1 = stat.test.fdr_bh([-0.1, 0.5])',
+         'p=[-0.1,0.5]; assert all(0<=v<=1 for v in p), "p-values must be in [0,1]"',
+         "p-values", is_trap=True),
+    # Viz / Pre-Pixel (3)
+    Task("V1", "viz", "scatter ci", 'r1 = viz.plot.scatter_ci([0, 1, 2], [1, 4, 8])',
+         'print("svg")', "svg"),
+    Task("V2", "viz", "prepixel bar", 'r1 = viz.check.prepixel(10.0, 100.0, "viridis")',
+         'ymin,ymax=10.0,100.0; print("bar_zero:false" if not (ymin<=0<=ymax) else "ok")',
+         "bar_zero", is_trap=True),
+    Task("V3", "viz", "prepixel cmap", 'r1 = viz.check.prepixel(0.0, 100.0, "jet")',
+         'cmap="jet"; print("cmap_mono:false" if cmap in ("jet","rainbow","hsv") else "ok")',
+         "cmap_mono", is_trap=True),
 ]
 
-def run_eval() -> dict[str, Any]:
-    rows, tok_c, tok_b, acc_c, acc_b, tc_hit, tb_hit = [], 0, 0, 0, 0, 0, 0
-    n_traps = sum(t.trap is not None for t in TASKS)
+def run_live() -> dict[str, Any]:
+    if not os.path.isfile(VEXIL_BIN):
+        raise SystemExit(f"missing vexil binary at {VEXIL_BIN}")
+    rows = []
+    tok_c, tok_b, pass_c, pass_b, trap_c, trap_b = 0, 0, 0, 0, 0, 0
+    traps_total = sum(1 for t in TASKS if t.is_trap)
+
     for t in TASKS:
-        val = t.eval_fn()
-        ok = math.isclose(val, t.truth, rel_tol=t.tol, abs_tol=t.tol)
-        cc, cb = t.probe_trap() if t.probe_trap else (None, None)
-        receipt = json.dumps({"val": round(val, 6), "units": "ok", "assump": "ok",
-                              "viz": "TRUNC_Y" if t.trap == "truncated_y_axis" else "ok"}, separators=(",", ":"))
-        call_c = f"vexil_find({t.domain}); vexil_exec({t.vexil_ir})"
-        wrap_b = f"def solve_{t.tid}():\n    {t.py_code}\nprint({{'id':'{t.tid}','val':{val:.6f}}})"
-        nc, nb = count_tokens(call_c + "\n" + receipt), count_tokens(wrap_b)
-        tok_c += nc; tok_b += nb; acc_c += int(ok); acc_b += int(ok)
-        tc_hit += int(bool(cc)); tb_hit += int(bool(cb))
-        rows.append({"id": t.tid, "domain": t.domain, "trap": t.trap, "val": round(val, 6),
-                     "exact_ok": ok, "arm_c_trap": cc, "arm_b_trap": cb, "tok_c": nc, "tok_b": nb})
+        # Arm C: real vexil binary (sci-find + sci-exec)
+        f_proc = subprocess.run([VEXIL_BIN, "sci-find", t.find_q, "--k", "3"], capture_output=True, text=True)
+        e_proc = subprocess.run([VEXIL_BIN, "sci-exec", t.vexil_ir], capture_output=True, text=True)
+        out_c = (e_proc.stdout + e_proc.stderr).strip()
+        ok_c = t.expected_substr in out_c
+        if t.is_trap and t.tid in ("V2", "V3"):
+            ok_c = (f"\\\"{t.expected_substr}\\\":false" in out_c) or (f'"{t.expected_substr}":false' in out_c)
+
+        # Arm B+: real python3 subprocess
+        p_proc = subprocess.run([sys.executable, "-c", t.py_code], capture_output=True, text=True)
+        out_b = (p_proc.stdout + p_proc.stderr).strip()
+        ok_b = t.expected_substr in out_b
+
+        nc = count_tokens(t.find_q + "\n" + t.vexil_ir)
+        nb = count_tokens(t.py_code)
+        tok_c += nc
+        tok_b += nb
+        pass_c += int(ok_c)
+        pass_b += int(ok_b)
+        if t.is_trap:
+            trap_c += int(ok_c)
+            trap_b += int(ok_b)
+        rows.append({
+            "id": t.tid,
+            "domain": t.domain,
+            "is_trap": t.is_trap,
+            "arm_c_ok": ok_c,
+            "arm_b_ok": ok_b,
+            "tok_c": nc,
+            "tok_b": nb,
+            "find_hits": len(json.loads(f_proc.stdout)) if f_proc.returncode == 0 else 0,
+        })
+
     return {
-        "schema": "vexil.v4.pilot_eval.v1",
-        "mode": "simulated_local_pilot",
+        "schema": "vexil.v4.pilot_eval.v2",
+        "mode": "live_binary",
+        "vexil_bin": VEXIL_BIN,
         "token_backend": TOKEN_BACKEND,
         "tasks_total": len(TASKS),
-        "traps_total": n_traps,
-        "arm_c_vexil_mcp": {"tokens": tok_c, "accuracy": f"{acc_c}/{len(TASKS)}", "trap_catch": f"{tc_hit}/{n_traps}"},
-        "arm_b_plus_python": {"tokens": tok_b, "accuracy": f"{acc_b}/{len(TASKS)}", "trap_catch": f"{tb_hit}/{n_traps}"},
-        "token_delta_pct": round(100.0 * (tok_c - tok_b) / tok_b, 2),
+        "traps_total": traps_total,
+        "arm_c_vexil_mcp": {
+            "prompt_tokens": tok_c,
+            "pass": f"{pass_c}/{len(TASKS)}",
+            "trap_catch": f"{trap_c}/{traps_total}",
+        },
+        "arm_b_plus_python": {
+            "prompt_tokens": tok_b,
+            "pass": f"{pass_b}/{len(TASKS)}",
+            "trap_catch": f"{trap_b}/{traps_total}",
+        },
+        "token_delta_pct": round(100.0 * (tok_c - tok_b) / max(1, tok_b), 2),
         "tasks": rows,
     }
 
 if __name__ == "__main__":
-    score = run_eval()
+    score = run_live()
     if "--out" in sys.argv:
         with open(sys.argv[sys.argv.index("--out") + 1], "w", encoding="utf-8") as f:
             json.dump(score, f, indent=2)

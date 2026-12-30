@@ -6,7 +6,9 @@ use vexil_verify::sci_tools::{
     exec_stat_fdr_bh, exec_stat_ols, find_tools,
 };
 use vexil_verify::sha256_hex;
-use vexil_verify::viz_ir::{render_svg, VizAxis, VizLayer, VizLayerKind, VizScale, VizScene};
+use vexil_verify::viz_ir::{
+    render_svg, verify_scene, VizAxis, VizLayer, VizLayerKind, VizScale, VizScene,
+};
 
 pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -18,6 +20,7 @@ const TOOLS: &[(&str, usize)] = &[
     ("chem.balance.check", 2),
     ("stat.test.fdr_bh", 1),
     ("viz.plot.scatter_ci", 2),
+    ("viz.check.prepixel", 3),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +37,21 @@ impl RefValue {
             RefValue::Scalar(_) => 8,
             RefValue::VecF64(v) => v.len() * 8,
             RefValue::Text(s) | RefValue::Svg(s) => s.len(),
+        }
+    }
+
+    pub fn fingerprint(&self) -> String {
+        match self {
+            RefValue::Scalar(x) => format!("S:{:016x}", x.to_bits()),
+            RefValue::VecF64(v) => {
+                let mut s = format!("V:{}:", v.len());
+                for x in v {
+                    s.push_str(&format!("{:016x},", x.to_bits()));
+                }
+                sha256_hex(s.as_bytes())
+            }
+            RefValue::Text(t) => sha256_hex(format!("T:{}:{}", t.len(), t).as_bytes()),
+            RefValue::Svg(t) => sha256_hex(format!("G:{}:{}", t.len(), t).as_bytes()),
         }
     }
 
@@ -58,12 +76,19 @@ pub struct RefEntry {
     pub bytes: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct CachedNode {
+    pub val: RefValue,
+    pub unit: String,
+    pub summary: String,
+}
+
 pub struct SessionStore {
     max_bytes: usize,
     used_bytes: usize,
     entries: HashMap<String, RefEntry>,
     order: VecDeque<String>,
-    pub node_cache: HashMap<String, String>,
+    pub node_cache: HashMap<String, CachedNode>,
 }
 
 impl Default for SessionStore {
@@ -86,6 +111,9 @@ impl SessionStore {
     pub fn put(&mut self, ref_id: &str, val: RefValue, unit: &str, evidence_json: &str) {
         self.drop_refs(&[ref_id.to_string()]);
         let bytes = val.byte_len() + unit.len() + evidence_json.len();
+        if bytes > self.max_bytes {
+            return;
+        }
         self.entries.insert(
             ref_id.to_string(),
             RefEntry {
@@ -115,6 +143,10 @@ impl SessionStore {
         }
         self.order.retain(|k| k != ref_id);
         self.order.push_back(ref_id.to_string());
+        self.entries.get(ref_id)
+    }
+
+    pub fn peek(&self, ref_id: &str) -> Option<&RefEntry> {
         self.entries.get(ref_id)
     }
 
@@ -252,6 +284,14 @@ fn parse_line(line: &str) -> Result<(String, String, Vec<String>), String> {
     ))
 }
 
+fn parse_finite_f64(s: &str, label: &str) -> Result<f64, String> {
+    let v: f64 = s.trim().parse().map_err(|_| format!("bad {} `{}`", label, s))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite {} `{}`", label, s));
+    }
+    Ok(v)
+}
+
 fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
     if let Some(id) = arg.strip_prefix("ref:") {
         match store.get(id).map(|e| &e.val) {
@@ -265,11 +305,7 @@ fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
         return Ok(Vec::new());
     }
     body.split(',')
-        .map(|t| {
-            t.trim()
-                .parse::<f64>()
-                .map_err(|_| format!("bad number `{}`", t))
-        })
+        .map(|t| parse_finite_f64(t, "number"))
         .collect()
 }
 
@@ -287,6 +323,23 @@ fn parse_i128_vec(arg: &str) -> Result<Vec<i128>, String> {
         .collect()
 }
 
+fn resolved_cache_key(tool: &str, args: &[String], store: &SessionStore) -> String {
+    let mut parts = format!("{}:", tool);
+    for a in args {
+        if let Some(id) = a.strip_prefix("ref:") {
+            match store.peek(id) {
+                Some(e) => {
+                    parts.push_str(&format!("REF({}:{})|", e.unit, e.val.fingerprint()));
+                }
+                None => parts.push_str(&format!("MISSING({})|", id)),
+            }
+        } else {
+            parts.push_str(&format!("LIT({}:{})|", a.len(), a));
+        }
+    }
+    sha256_hex(parts.as_bytes())
+}
+
 fn eval_node(
     tool: &str,
     args: &[String],
@@ -295,10 +348,7 @@ fn eval_node(
     match tool {
         "stat.desc.summary" => {
             let v = parse_vec(&args[0], store)?;
-            if v.is_empty() {
-                return Err("empty vector".into());
-            }
-            let (mean, std, min_v, max_v) = exec_stat_desc(&v);
+            let (mean, std, min_v, max_v) = exec_stat_desc(&v)?;
             Ok((RefValue::VecF64(vec![mean, std, min_v, max_v]), "tuple4"))
         }
         "stat.ols.fit" => {
@@ -307,20 +357,18 @@ fn eval_node(
             Ok((RefValue::VecF64(vec![slope, intercept, r2]), "fit"))
         }
         "phys.unit.convert" => {
-            let val: f64 = args[0]
-                .parse()
-                .map_err(|_| "bad scalar".to_string())?;
+            let val = parse_finite_f64(&args[0], "scalar")?;
             let (u0, u1) = (args[1].trim_matches('"'), args[2].trim_matches('"'));
             let out = exec_phys_unit_convert(val, u0, u1)?;
             Ok((RefValue::Scalar(out), "converted"))
         }
         "phys.ode.rk4_harmonic" => {
-            let x0: f64 = args[0].parse().map_err(|_| "bad x0".to_string())?;
-            let v0: f64 = args[1].parse().map_err(|_| "bad v0".to_string())?;
-            let omega: f64 = args[2].parse().map_err(|_| "bad omega".to_string())?;
-            let dt: f64 = args[3].parse().map_err(|_| "bad dt".to_string())?;
-            let steps: usize = args[4].parse().map_err(|_| "bad steps".to_string())?;
-            let (x, v, drift) = exec_ode_rk4_harmonic(x0, v0, omega, dt, steps);
+            let x0 = parse_finite_f64(&args[0], "x0")?;
+            let v0 = parse_finite_f64(&args[1], "v0")?;
+            let omega = parse_finite_f64(&args[2], "omega")?;
+            let dt = parse_finite_f64(&args[3], "dt")?;
+            let steps: usize = args[4].trim().parse().map_err(|_| "bad steps".to_string())?;
+            let (x, v, drift) = exec_ode_rk4_harmonic(x0, v0, omega, dt, steps)?;
             Ok((RefValue::VecF64(vec![x, v, drift]), "state"))
         }
         "chem.balance.check" => {
@@ -334,7 +382,7 @@ fn eval_node(
         }
         "stat.test.fdr_bh" => {
             let p = parse_vec(&args[0], store)?;
-            let q = exec_stat_fdr_bh(&p);
+            let q = exec_stat_fdr_bh(&p)?;
             Ok((RefValue::VecF64(q), "qval"))
         }
         "viz.plot.scatter_ci" => {
@@ -383,6 +431,45 @@ fn eval_node(
             let svg = render_svg(&scene)?;
             Ok((RefValue::Svg(svg), "svg"))
         }
+        "viz.check.prepixel" => {
+            let ymin = parse_finite_f64(&args[0], "ymin")?;
+            let ymax = parse_finite_f64(&args[1], "ymax")?;
+            let cmap = args[2].trim_matches('"');
+            let scene = VizScene {
+                title: "Bar Audit".to_string(),
+                width: 400,
+                height: 300,
+                x_axis: VizAxis {
+                    label: "x".to_string(),
+                    unit: "1".to_string(),
+                    scale: VizScale::Linear,
+                    domain: (0.0, 2.0),
+                },
+                y_axis: VizAxis {
+                    label: "y".to_string(),
+                    unit: "1".to_string(),
+                    scale: VizScale::Linear,
+                    domain: (ymin, ymax),
+                },
+                colormap: cmap.to_string(),
+                facet_sync: false,
+                layers: vec![VizLayer {
+                    name: "bars".to_string(),
+                    kind: VizLayerKind::Bar,
+                    x: vec![1.0, 2.0],
+                    y: vec![ymin.max(0.0) + 1.0, ymax],
+                    y_err: Vec::new(),
+                    x_unit: "1".to_string(),
+                    y_unit: "1".to_string(),
+                    color_hex: "#2563eb".to_string(),
+                    alpha: 0.9,
+                }],
+                data_sha256: sha256_hex(format!("{:?}", args).as_bytes()),
+                code_sha256: sha256_hex(b"viz.check.prepixel"),
+            };
+            let manifest = verify_scene(&scene);
+            Ok((RefValue::Text(manifest.to_compact_json()), "manifest"))
+        }
         _ => Err(format!("unknown tool `{}`", tool)),
     }
 }
@@ -424,10 +511,16 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
     }
     let (mut refs, mut sum) = (Vec::new(), Vec::new());
     for (lhs, tool, args) in &nodes {
-        let key = sha256_hex(format!("{}({})", tool, args.join(",")).as_bytes());
+        let key = resolved_cache_key(tool, args, store);
         if let Some(cached) = store.node_cache.get(&key).cloned() {
+            store.put(
+                lhs,
+                cached.val,
+                &cached.unit,
+                &format!("{{\"tool\":\"{}\",\"cached\":true}}", esc(tool)),
+            );
             refs.push(format!("\"{}\"", esc(lhs)));
-            sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&cached)));
+            sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&cached.summary)));
             continue;
         }
         let (val, unit) = match eval_node(tool, args, store) {
@@ -435,8 +528,20 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
             Err(e) => return err_json(&e, &format!("check args for {}", tool)),
         };
         let s = val.summary();
-        store.put(lhs, val, unit, &format!("{{\"tool\":\"{}\"}}", esc(tool)));
-        store.node_cache.insert(key, s.clone());
+        store.put(
+            lhs,
+            val.clone(),
+            unit,
+            &format!("{{\"tool\":\"{}\"}}", esc(tool)),
+        );
+        store.node_cache.insert(
+            key,
+            CachedNode {
+                val,
+                unit: unit.to_string(),
+                summary: s.clone(),
+            },
+        );
         refs.push(format!("\"{}\"", esc(lhs)));
         sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&s)));
     }
@@ -461,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn test_exec_ref_reuse_and_dry_run() {
+    fn test_exec_ref_reuse_rebind_and_dry_run() {
         let mut s = SessionStore::default();
         let ir = "r1 = stat.desc.summary([0.01, 0.04, 0.5])\nr2 = stat.test.fdr_bh(ref:r1)\nr3 = phys.unit.convert(100.0, \"C\", \"K\")";
         let plan = handle_vexil_exec(&mut s, ir, true);
@@ -469,6 +574,28 @@ mod tests {
         let res = handle_vexil_exec(&mut s, ir, false);
         assert!(res.contains("\"ok\":true") && res.contains("\"receipt_sha256\":"));
         assert!(s.get("r2").is_some() && s.get("r3").is_some());
+
+        // Rebinding r1 must NOT return stale cached r2
+        let res2 = handle_vexil_exec(
+            &mut s,
+            "r1 = stat.desc.summary([0.2, 0.4, 0.6])\nr2 = stat.test.fdr_bh(ref:r1)",
+            false,
+        );
+        assert!(res2.contains("\"ok\":true"));
+        assert_ne!(res, res2);
+    }
+
+    #[test]
+    fn test_rejects_nan_and_rk4_dos() {
+        let mut s = SessionStore::default();
+        assert!(handle_vexil_exec(&mut s, "r1 = stat.desc.summary([1.0, NaN])", false)
+            .contains("\"ok\":false"));
+        assert!(handle_vexil_exec(
+            &mut s,
+            "r1 = phys.ode.rk4_harmonic(1.0, 0.0, 1.0, 0.01, 99999999)",
+            false
+        )
+        .contains("\"ok\":false"));
     }
 
     #[test]

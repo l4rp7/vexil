@@ -61,6 +61,7 @@ pub struct PrePixelManifest {
     pub log_safe: bool,
     pub bar_zero: bool,
     pub cmap_mono: bool,
+    pub finite_ok: bool,
     pub oob_pts: usize,
     pub occ_max: f64,
     pub overplot_flag: bool,
@@ -72,11 +73,12 @@ pub struct PrePixelManifest {
 impl PrePixelManifest {
     pub fn to_compact_json(&self) -> String {
         format!(
-            "{{\"stage\":\"ir\",\"unit_ok\":{},\"log_safe\":{},\"bar_zero\":{},\"cmap_mono\":{},\"oob_pts\":{},\"occ_max\":{:.3},\"overplot\":{},\"overlaps\":{},\"auto_raster\":{},\"sha\":\"{}\"}}",
+            "{{\"stage\":\"ir\",\"unit_ok\":{},\"log_safe\":{},\"bar_zero\":{},\"cmap_mono\":{},\"finite_ok\":{},\"oob_pts\":{},\"occ_max\":{:.3},\"overplot\":{},\"overlaps\":{},\"auto_raster\":{},\"sha\":\"{}\"}}",
             self.unit_ok,
             self.log_safe,
             self.bar_zero,
             self.cmap_mono,
+            self.finite_ok,
             self.oob_pts,
             self.occ_max,
             self.overplot_flag,
@@ -87,21 +89,44 @@ impl PrePixelManifest {
     }
 }
 
+fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'#') {
+        return false;
+    }
+    let hex = &bytes[1..];
+    (hex.len() == 3 || hex.len() == 6 || hex.len() == 8)
+        && hex.iter().all(|b| b.is_ascii_hexdigit())
+}
+
 fn map_val(v: f64, s: VizScale) -> f64 {
+    if !v.is_finite() {
+        return f64::NAN;
+    }
     match s {
         VizScale::Linear => v,
-        VizScale::Log => v.ln(),
+        VizScale::Log => {
+            if v <= 0.0 {
+                f64::NAN
+            } else {
+                v.ln()
+            }
+        }
         VizScale::Symlog => v.signum() * (1.0 + v.abs()).ln(),
     }
 }
 
 fn norm(v: f64, ax: &VizAxis) -> f64 {
     let (a, b) = (map_val(ax.domain.0, ax.scale), map_val(ax.domain.1, ax.scale));
+    let mv = map_val(v, ax.scale);
+    if !a.is_finite() || !b.is_finite() || !mv.is_finite() {
+        return f64::NAN;
+    }
     let span = b - a;
     if span.abs() < 1e-12 {
         0.0
     } else {
-        (map_val(v, ax.scale) - a) / span
+        (mv - a) / span
     }
 }
 
@@ -113,6 +138,7 @@ fn esc(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             _ => out.push(c),
         }
     }
@@ -124,7 +150,7 @@ fn aabb_hit(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
 }
 
 pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
-    let (mut unit_ok, mut log_safe, mut bar_zero) = (true, true, true);
+    let (mut unit_ok, mut log_safe, mut bar_zero, mut finite_ok) = (true, true, true, true);
     let (mut oob_pts, mut total_pts) = (0usize, 0usize);
     let mut solid_alpha = false;
     let mut grid = [0u32; 64 * 64];
@@ -132,14 +158,23 @@ pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
     let cmap = scene.colormap.to_ascii_lowercase();
     let cmap_mono = cmap != "jet" && cmap != "rainbow" && cmap != "hsv";
 
+    if !scene.x_axis.domain.0.is_finite()
+        || !scene.x_axis.domain.1.is_finite()
+        || !scene.y_axis.domain.0.is_finite()
+        || !scene.y_axis.domain.1.is_finite()
+    {
+        finite_ok = false;
+        log_safe = false;
+    }
+
     let (ylo, yhi) = (
         scene.y_axis.domain.0.min(scene.y_axis.domain.1),
         scene.y_axis.domain.0.max(scene.y_axis.domain.1),
     );
     if (scene.x_axis.scale == VizScale::Log
-        && (scene.x_axis.domain.0 <= 0.0 || scene.x_axis.domain.1 <= 0.0))
+        && (!(scene.x_axis.domain.0 > 0.0) || !(scene.x_axis.domain.1 > 0.0)))
         || (scene.y_axis.scale == VizScale::Log
-            && (scene.y_axis.domain.0 <= 0.0 || scene.y_axis.domain.1 <= 0.0))
+            && (!(scene.y_axis.domain.0 > 0.0) || !(scene.y_axis.domain.1 > 0.0)))
     {
         log_safe = false;
     }
@@ -151,20 +186,34 @@ pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
         if l.kind == VizLayerKind::Bar && !(ylo <= 0.0 && yhi >= 0.0) {
             bar_zero = false;
         }
-        if l.alpha >= 0.8 {
+        if !l.alpha.is_finite() {
+            finite_ok = false;
+        } else if l.alpha.clamp(0.0, 1.0) >= 0.8 {
             solid_alpha = true;
         }
         let n = l.x.len().min(l.y.len());
         total_pts += n;
         for i in 0..n {
             let (xv, yv) = (l.x[i], l.y[i]);
-            if (scene.x_axis.scale == VizScale::Log && xv <= 0.0)
-                || (scene.y_axis.scale == VizScale::Log && yv <= 0.0)
+            let err = l.y_err.get(i).copied().unwrap_or(0.0);
+            if !xv.is_finite() || !yv.is_finite() || !err.is_finite() || err < 0.0 {
+                finite_ok = false;
+                log_safe = false;
+                oob_pts += 1;
+                continue;
+            }
+            if (scene.x_axis.scale == VizScale::Log && !(xv > 0.0))
+                || (scene.y_axis.scale == VizScale::Log
+                    && (!(yv > 0.0) || (err > 0.0 && !(yv - err > 0.0))))
             {
                 log_safe = false;
             }
             let (nx, ny) = (norm(xv, &scene.x_axis), norm(yv, &scene.y_axis));
-            if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+            if !nx.is_finite()
+                || !ny.is_finite()
+                || !(0.0..=1.0).contains(&nx)
+                || !(0.0..=1.0).contains(&ny)
+            {
                 oob_pts += 1;
             } else {
                 let gx = ((nx * 63.0) as usize).min(63);
@@ -183,13 +232,13 @@ pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
     let overplot_flag = occ_max > 0.25 && solid_alpha;
     let (w, h) = (scene.width as f64, scene.height as f64);
     let boxes = [
-        (60.0, 6.0, w - 20.0, 30.0),
-        (60.0, h - 28.0, w - 20.0, h - 6.0),
-        (4.0, 40.0, 26.0, h - 50.0),
+        (60.0, 6.0, (w - 20.0).max(60.0), 30.0),
+        (60.0, (h - 28.0).max(30.0), (w - 20.0).max(60.0), (h - 6.0).max(31.0)),
+        (4.0, 40.0, 26.0, (h - 50.0).max(40.0)),
         (
-            w - 110.0,
+            (w - 110.0).max(26.0),
             40.0,
-            w - 16.0,
+            (w - 16.0).max(27.0),
             40.0 + (scene.layers.len() as f64) * 16.0,
         ),
     ];
@@ -203,8 +252,15 @@ pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
     }
 
     let digest_in = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        scene.data_sha256, scene.code_sha256, unit_ok, log_safe, bar_zero, cmap_mono, total_pts
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        scene.data_sha256,
+        scene.code_sha256,
+        unit_ok,
+        log_safe,
+        bar_zero,
+        cmap_mono,
+        finite_ok,
+        total_pts
     );
     let sha = crate::sha256_hex(digest_in.as_bytes());
     PrePixelManifest {
@@ -212,6 +268,7 @@ pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
         log_safe,
         bar_zero,
         cmap_mono,
+        finite_ok,
         oob_pts,
         occ_max,
         overplot_flag,
@@ -222,7 +279,21 @@ pub fn verify_scene(scene: &VizScene) -> PrePixelManifest {
 }
 
 pub fn render_svg(scene: &VizScene) -> Result<String, String> {
+    if scene.width < 120 || scene.height < 80 {
+        return Err("canvas too small (min 120x80)".to_string());
+    }
+    for l in &scene.layers {
+        if l.x.len() != l.y.len() {
+            return Err(format!("layer `{}` x/y length mismatch", l.name));
+        }
+        if !is_valid_hex_color(&l.color_hex) {
+            return Err(format!("invalid hex color `{}`", l.color_hex));
+        }
+    }
     let m = verify_scene(scene);
+    if !m.finite_ok {
+        return Err("non-finite value in scene".to_string());
+    }
     if !m.unit_ok {
         return Err("unit mismatch".to_string());
     }
@@ -302,10 +373,10 @@ pub fn render_svg(scene: &VizScene) -> Result<String, String> {
         esc(&scene.y_axis.unit)
     );
 
-    let y0 = pb - norm(0.0, &scene.y_axis) * ph;
     for l in &scene.layers {
-        let n = l.x.len().min(l.y.len());
+        let n = l.x.len();
         let col = esc(&l.color_hex);
+        let alpha = l.alpha.clamp(0.0, 1.0);
         if l.kind == VizLayerKind::Line || l.kind == VizLayerKind::Ribbon {
             let mut pts = String::new();
             for i in 0..n {
@@ -317,10 +388,15 @@ pub fn render_svg(scene: &VizScene) -> Result<String, String> {
                 s,
                 "<polyline fill=\"none\" stroke=\"{}\" stroke-opacity=\"{:.2}\" points=\"{}\"/>",
                 col,
-                l.alpha,
+                alpha,
                 pts.trim()
             );
         }
+        let bar_y0 = if l.kind == VizLayerKind::Bar {
+            pb - norm(0.0, &scene.y_axis) * ph
+        } else {
+            0.0
+        };
         for i in 0..n {
             let px = pl + norm(l.x[i], &scene.x_axis) * pw;
             let py = pb - norm(l.y[i], &scene.y_axis) * ph;
@@ -335,8 +411,8 @@ pub fn render_svg(scene: &VizScene) -> Result<String, String> {
                 );
             }
             if l.kind == VizLayerKind::Bar {
-                let top = py.min(y0);
-                let bh = (py - y0).abs();
+                let top = py.min(bar_y0);
+                let bh = (py - bar_y0).abs();
                 let _ = writeln!(
                     s,
                     "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"8\" height=\"{:.1}\" fill=\"{}\" fill-opacity=\"{:.2}\"/>",
@@ -344,13 +420,13 @@ pub fn render_svg(scene: &VizScene) -> Result<String, String> {
                     top,
                     bh,
                     col,
-                    l.alpha
+                    alpha
                 );
             } else if l.kind != VizLayerKind::Line {
                 let _ = writeln!(
                     s,
                     "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"{}\" fill-opacity=\"{:.2}\"/>",
-                    px, py, col, l.alpha
+                    px, py, col, alpha
                 );
             }
         }
@@ -417,7 +493,7 @@ mod tests {
         ln.kind = VizLayerKind::Line;
         s.layers.push(ln);
         let m = verify_scene(&s);
-        assert!(m.unit_ok && m.log_safe && m.bar_zero && m.cmap_mono);
+        assert!(m.unit_ok && m.log_safe && m.bar_zero && m.cmap_mono && m.finite_ok);
         let svg = render_svg(&s).unwrap();
         assert!(
             svg.contains("<polyline")
@@ -454,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_log_zero() {
+    fn rejects_log_zero_nan_and_bad_color() {
         let s = base_scene(
             VizLayerKind::Scatter,
             VizScale::Log,
@@ -464,5 +540,25 @@ mod tests {
         );
         assert!(!verify_scene(&s).log_safe);
         assert!(render_svg(&s).is_err());
+
+        let s_nan = base_scene(
+            VizLayerKind::Scatter,
+            VizScale::Log,
+            (1.0, 10.0),
+            vec![f64::NAN, 2.0, 5.0],
+            "viridis",
+        );
+        assert!(!verify_scene(&s_nan).finite_ok);
+        assert!(render_svg(&s_nan).is_err());
+
+        let mut s_col = base_scene(
+            VizLayerKind::Scatter,
+            VizScale::Linear,
+            (0.0, 10.0),
+            vec![1.0, 2.0, 3.0],
+            "viridis",
+        );
+        s_col.layers[0].color_hex = "url(#evil)".to_string();
+        assert!(render_svg(&s_col).is_err());
     }
 }

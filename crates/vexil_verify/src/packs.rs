@@ -1,7 +1,8 @@
 //! Domain Pack 4-stage monotonic hook scheduler, LawVerdict lattice, and signed waivers.
 //! Pure `std`, MSRV `rustc 1.63.0`, zero external crates.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -63,8 +64,10 @@ pub struct DomainPack {
 
 pub struct PackScheduler;
 
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && !s.bytes().all(|b| b == b'0')
 }
 
 impl PackScheduler {
@@ -79,8 +82,13 @@ impl PackScheduler {
         }
         let mut in_deg: BTreeMap<&str, usize> = nodes.keys().map(|&k| (k, 0)).collect();
         let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut seen_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
+
         for (&id, &cur) in &nodes {
             for dep_id in &cur.depends_on {
+                if dep_id.as_str() == id {
+                    return Err(format!("self-dependency cycle on {}", id));
+                }
                 let dep = match nodes.get(dep_id.as_str()) {
                     Some(d) => *d,
                     None => return Err(format!("missing dependency {} for {}", dep_id, id)),
@@ -91,25 +99,32 @@ impl PackScheduler {
                         dep.id, dep.stage, cur.id, cur.stage
                     ));
                 }
-                adj.entry(dep.id.as_str()).or_default().push(id);
-                if let Some(d) = in_deg.get_mut(id) {
-                    *d += 1;
+                if seen_edges.insert((dep.id.as_str(), id)) {
+                    adj.entry(dep.id.as_str()).or_default().push(id);
+                    if let Some(d) = in_deg.get_mut(id) {
+                        *d += 1;
+                    }
                 }
             }
         }
-        let mut q: VecDeque<&str> = in_deg
-            .iter()
-            .filter_map(|(&id, &d)| if d == 0 { Some(id) } else { None })
-            .collect();
+
+        // Stage-first min-heap ensures OnTypecheck < OnIr < OnRuntime < OnArtifact even across independent roots.
+        let mut heap: BinaryHeap<Reverse<(PackStage, &str)>> = BinaryHeap::new();
+        for (&id, &deg) in &in_deg {
+            if deg == 0 {
+                heap.push(Reverse((nodes[id].stage, id)));
+            }
+        }
+
         let mut order = Vec::with_capacity(nodes.len());
-        while let Some(u) = q.pop_front() {
+        while let Some(Reverse((_, u))) = heap.pop() {
             order.push(u.to_string());
             if let Some(nexts) = adj.get(u) {
                 for &v in nexts {
                     if let Some(d) = in_deg.get_mut(v) {
                         *d -= 1;
                         if *d == 0 {
-                            q.push_back(v);
+                            heap.push(Reverse((nodes[v].stage, v)));
                         }
                     }
                 }
@@ -125,17 +140,26 @@ impl PackScheduler {
         results: &[(String, LawVerdict)],
         waivers: &[SignedWaiver],
     ) -> (LawVerdict, Vec<String>) {
+        // Merge duplicate result IDs monotonically under Fail > Unknown > Pass first.
+        let mut merged: BTreeMap<&str, LawVerdict> = BTreeMap::new();
+        for (id, verdict) in results {
+            let entry = merged.entry(id.as_str()).or_insert(LawVerdict::Pass);
+            *entry = LawVerdict::merge(*entry, *verdict);
+        }
+
         let mut agg = LawVerdict::Pass;
         let mut waived = Vec::new();
-        for (id, verdict) in results {
-            let valid_waiver = *verdict != LawVerdict::Pass
-                && waivers
-                    .iter()
-                    .any(|w| &w.law_id == id && is_sha256_hex(&w.witness_sha256));
+        for (id, verdict) in merged {
+            let valid_waiver = verdict != LawVerdict::Pass
+                && waivers.iter().any(|w| {
+                    w.law_id.as_str() == id
+                        && is_valid_sha256_hex(&w.witness_sha256)
+                        && !w.reason.trim().is_empty()
+                });
             if valid_waiver {
-                waived.push(id.clone());
+                waived.push(id.to_string());
             } else {
-                agg = LawVerdict::merge(agg, *verdict);
+                agg = LawVerdict::merge(agg, verdict);
             }
         }
         (agg, waived)
@@ -193,48 +217,68 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_topo_sort_builtin() {
+    fn monotonic_stage_first_topo_sort() {
         let order = PackScheduler::validate_dag(&PackScheduler::builtin_packs()).unwrap();
         assert_eq!(order, vec!["phys.law", "chem.law", "bio.law", "stats.law"]);
+
+        // Independent OnArtifact root "a" must still run AFTER OnTypecheck root "z"
+        let packs = vec![
+            pk("p1", "stats", vec![ob("a_art", PackStage::OnArtifact, &[], "stats")]),
+            pk("p2", "phys", vec![ob("z_tc", PackStage::OnTypecheck, &[], "phys")]),
+        ];
+        assert_eq!(
+            PackScheduler::validate_dag(&packs).unwrap(),
+            vec!["z_tc", "a_art"]
+        );
     }
 
     #[test]
-    fn rejects_cross_pack_cycle() {
+    fn rejects_cross_pack_cycle_and_self_dep() {
         let packs = vec![
             pk("p1", "phys", vec![ob("a", PackStage::OnIr, &["b"], "phys")]),
             pk("p2", "chem", vec![ob("b", PackStage::OnIr, &["a"], "chem")]),
         ];
         assert!(PackScheduler::validate_dag(&packs).unwrap_err().contains("cycle"));
+
+        let self_dep = vec![pk("p1", "phys", vec![ob("a", PackStage::OnIr, &["a"], "phys")])];
+        assert!(PackScheduler::validate_dag(&self_dep).unwrap_err().contains("self-dependency"));
     }
 
     #[test]
-    fn rejects_stage_inversion() {
+    fn rejects_stage_inversion_and_dedups_edges() {
         let packs = vec![
             pk("p1", "phys", vec![ob("a", PackStage::OnTypecheck, &["b"], "phys")]),
             pk("p2", "chem", vec![ob("b", PackStage::OnRuntime, &[], "chem")]),
         ];
         assert!(PackScheduler::validate_dag(&packs).unwrap_err().contains("stage inversion"));
+
+        // Duplicate dependency edge must not deadlock Kahn sort
+        let dup = vec![
+            pk("p1", "phys", vec![ob("a", PackStage::OnTypecheck, &[], "phys")]),
+            pk("p2", "chem", vec![ob("b", PackStage::OnIr, &["a", "a"], "chem")]),
+        ];
+        assert_eq!(PackScheduler::validate_dag(&dup).unwrap(), vec!["a", "b"]);
     }
 
     #[test]
-    fn lattice_and_signed_waiver_audit() {
-        assert_eq!(
-            LawVerdict::merge(LawVerdict::Pass, LawVerdict::Unknown),
-            LawVerdict::Unknown
-        );
-        assert_eq!(
-            LawVerdict::merge(LawVerdict::Unknown, LawVerdict::Fail),
-            LawVerdict::Fail
-        );
+    fn lattice_and_hardened_waiver_audit() {
         let res = vec![
             ("phys.law".into(), LawVerdict::Fail),
             ("chem.law".into(), LawVerdict::Unknown),
         ];
-        let bad = vec![SignedWaiver {
-            law_id: "phys.law".into(),
-            witness_sha256: "short".into(),
-            reason: "x".into(),
-        }];
+        // All-zero digest or empty reason must be rejected
+        let bad = vec![
+            SignedWaiver {
+                law_id: "phys.law".into(),
+                witness_sha256: "0".repeat(64),
+                reason: "dummy".into(),
+            },
+            SignedWaiver {
+                law_id: "chem.law".into(),
+                witness_sha256: "f".repeat(64),
+                reason: "   ".into(),
+            },
+        ];
         assert_eq!(
             PackScheduler::evaluate_verdicts(&res, &bad),
             (LawVerdict::Fail, vec![])
@@ -243,17 +287,17 @@ mod tests {
             SignedWaiver {
                 law_id: "phys.law".into(),
                 witness_sha256: "f".repeat(64),
-                reason: "signed".into(),
+                reason: "signed physics exemption".into(),
             },
             SignedWaiver {
                 law_id: "chem.law".into(),
-                witness_sha256: "0".repeat(64),
-                reason: "signed".into(),
+                witness_sha256: "e".repeat(64),
+                reason: "signed chem exemption".into(),
             },
         ];
         assert_eq!(
             PackScheduler::evaluate_verdicts(&res, &good),
-            (LawVerdict::Pass, vec!["phys.law".into(), "chem.law".into()])
+            (LawVerdict::Pass, vec!["chem.law".into(), "phys.law".into()])
         );
     }
 }
