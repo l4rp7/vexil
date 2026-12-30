@@ -80,7 +80,8 @@ fn bounds(vals: &[f64]) -> (f64, f64) {
         }
     }
     if (hi - lo).abs() < 1e-12 {
-        (lo - 0.5, hi + 0.5)
+        let pad = 0.5_f64.max(lo.abs() * 1e-6);
+        (lo - pad, hi + pad)
     } else {
         (lo, hi)
     }

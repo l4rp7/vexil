@@ -89,7 +89,13 @@ fn mean_var(xs: &[f64]) -> Result<(f64, f64), String> {
     }
     let n = xs.len() as f64;
     let m = xs.iter().sum::<f64>() / n;
+    if !m.is_finite() {
+        return Err("mean overflow".into());
+    }
     let v = xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0);
+    if !v.is_finite() {
+        return Err("variance overflow".into());
+    }
     Ok((m, v))
 }
 
@@ -103,7 +109,15 @@ pub fn exec_stat_ttest(a: &[f64], b: &[f64]) -> Result<(f64, f64), String> {
         return Err("zero or non-finite variance".into());
     }
     let denom = sa * sa / (na - 1.0) + sb * sb / (nb - 1.0);
-    Ok(((ma - mb) / se2.sqrt(), se2 * se2 / denom))
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err("underflow in Welch-Satterthwaite denominator".into());
+    }
+    let t = (ma - mb) / se2.sqrt();
+    let df = se2 * se2 / denom;
+    if !t.is_finite() || !df.is_finite() {
+        return Err("non-finite Welch t-test output".into());
+    }
+    Ok((t, df))
 }
 
 pub fn exec_sig_fft_power(signal: &[f64]) -> Result<Vec<f64>, String> {
@@ -134,12 +148,19 @@ pub fn exec_bio_gc_content(seq: &str) -> Result<(f64, usize), String> {
         return Err("empty sequence".into());
     }
     let mut gc = 0usize;
+    let mut has_t = false;
+    let mut has_u = false;
     for b in seq.bytes() {
         match b.to_ascii_uppercase() {
             b'G' | b'C' => gc += 1,
-            b'A' | b'T' | b'U' => {}
+            b'A' => {}
+            b'T' => has_t = true,
+            b'U' => has_u = true,
             _ => return Err(format!("invalid base: {}", b as char)),
         }
+    }
+    if has_t && has_u {
+        return Err("mixed DNA (T) and RNA (U) bases".into());
     }
     Ok((gc as f64 / seq.len() as f64, seq.len()))
 }
@@ -191,7 +212,8 @@ fn parse_count(bs: &[u8], i: &mut usize) -> Result<f64, String> {
     Ok(c as f64)
 }
 
-fn parse_group(bs: &[u8], i: &mut usize, stop_paren: bool) -> Result<f64, String> {
+fn parse_group(bs: &[u8], i: &mut usize, stop_paren: bool, depth: usize) -> Result<f64, String> {
+    if depth > 32 { return Err("parenthesis nesting exceeds limit (32)".into()); }
     let mut sum = 0.0;
     while *i < bs.len() {
         let b = bs[*i];
@@ -203,7 +225,7 @@ fn parse_group(bs: &[u8], i: &mut usize, stop_paren: bool) -> Result<f64, String
             return Ok(sum * parse_count(bs, i)?);
         } else if b == b'(' {
             *i += 1;
-            sum += parse_group(bs, i, true)?;
+            sum += parse_group(bs, i, true, depth + 1)?;
         } else if b.is_ascii_uppercase() {
             let start = *i;
             *i += 1;
@@ -228,7 +250,7 @@ pub fn exec_chem_molar_mass(formula: &str) -> Result<f64, String> {
         return Err("empty formula".into());
     }
     let mut i = 0;
-    parse_group(formula.as_bytes(), &mut i, false)
+    parse_group(formula.as_bytes(), &mut i, false, 0)
 }
 
 pub fn exec_phys_ideal_gas(n_mol: f64, temp_k: f64, vol_m3: f64) -> Result<f64, String> {
@@ -241,7 +263,9 @@ pub fn exec_phys_ideal_gas(n_mol: f64, temp_k: f64, vol_m3: f64) -> Result<f64, 
     {
         return Err("require finite n>=0, T>0, V>0".into());
     }
-    Ok(n_mol * 8.314462618 * temp_k / vol_m3)
+    let p = n_mol * 8.314462618 * temp_k / vol_m3;
+    if !p.is_finite() { return Err("ideal gas pressure overflow".into()); }
+    Ok(p)
 }
 
 pub fn exec_mat_bragg_d(lambda_nm: f64, theta_deg: f64, order: u32) -> Result<f64, String> {
@@ -254,7 +278,9 @@ pub fn exec_mat_bragg_d(lambda_nm: f64, theta_deg: f64, order: u32) -> Result<f6
     {
         return Err("require order>=1, lambda>0, 0<theta<90".into());
     }
-    Ok(order as f64 * lambda_nm / (2.0 * theta_deg.to_radians().sin()))
+    let d = order as f64 * lambda_nm / (2.0 * theta_deg.to_radians().sin());
+    if !d.is_finite() { return Err("Bragg d-spacing overflow".into()); }
+    Ok(d)
 }
 
 #[cfg(test)]

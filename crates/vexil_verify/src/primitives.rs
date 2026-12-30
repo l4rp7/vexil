@@ -226,6 +226,9 @@ fn esc_json(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
+            '\u{08}' => o.push_str("\\b"),
+            '\u{0c}' => o.push_str("\\f"),
+            c if (c as u32) < 0x20 => { o.push_str(&format!("\\u{:04x}", c as u32)); }
             c => o.push(c),
         }
     }
@@ -276,13 +279,16 @@ impl VxlDesc {
         )
     }
 
-    pub fn frame_encode(&self) -> Vec<u8> {
+    pub fn frame_encode(&self) -> Result<Vec<u8>, String> {
         let payload = self.to_canonical_json().into_bytes();
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err("frame exceeds 16 MB cap".into());
+        }
         let len = (payload.len() as u32).to_be_bytes();
         let mut out = Vec::with_capacity(4 + payload.len());
         out.extend_from_slice(&len);
         out.extend_from_slice(&payload);
-        out
+        Ok(out)
     }
 
     pub fn frame_decode_len(header: &[u8]) -> Result<usize, String> {
@@ -367,7 +373,7 @@ mod tests {
             data_sha256: "abc".into(),
             lease_id: "l1".into(),
         };
-        let buf = d.frame_encode();
+        let buf = d.frame_encode().unwrap();
         assert_eq!(VxlDesc::frame_decode_len(&buf[..4]).unwrap(), buf.len() - 4);
         assert!(VxlDesc::frame_decode_len(&[0x01, 0x00, 0x00, 0x01]).is_err());
     }

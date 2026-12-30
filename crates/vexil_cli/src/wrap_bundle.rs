@@ -154,25 +154,33 @@ pub fn generate_bundle(out_dir: &Path, cfg: &BundleConfig) -> Result<BundleSumma
 }
 
 pub fn verify_bundle_dir(bundle_dir: &Path) -> Result<String, String> {
+    if bundle_dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("path traversal ('..') not allowed in bundle_dir".into());
+    }
     let path = bundle_dir.join("vexil-bundle.v1.json");
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("read {} failed: {}", path.display(), e))?;
-    if raw.trim().is_empty() {
-        return Err("vexil-bundle.v1.json is empty".into());
-    }
-    let key = "\"bundle_sha256\":\"";
-    let start = match raw.find(key) {
-        Some(i) => i + key.len(),
-        None => return Err("missing bundle_sha256 field".into()),
-    };
-    let rest = &raw[start..];
-    let end = match rest.find('"') {
+    let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
+    let key = ",\"bundle_sha256\":\"";
+    let idx = match trimmed.rfind(key) {
         Some(i) => i,
-        None => return Err("unterminated bundle_sha256 field".into()),
+        None => return Err("missing trailing bundle_sha256 field".into()),
     };
-    let sha = &rest[..end];
-    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid 64-hex bundle_sha256".into());
+    let rest = &trimmed[idx + key.len()..];
+    let sha = match rest.strip_suffix("\"}") {
+        Some(s) => s,
+        None => return Err("malformed trailing bundle_sha256".into()),
+    };
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid lowercase 64-hex bundle_sha256".into());
+    }
+    if !trimmed.starts_with('{') {
+        return Err("malformed bundle JSON (missing leading '{')".into());
+    }
+    let body = &trimmed[1..idx];
+    let actual = sha256_hex(body.as_bytes());
+    if actual != sha {
+        return Err(format!("bundle_sha256 mismatch: expected {}, got {}", actual, sha));
     }
     Ok(sha.to_string())
 }

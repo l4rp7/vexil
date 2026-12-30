@@ -62,23 +62,23 @@ TASKS = [
     ("P3", 'r = phys.gas.ideal(0.5, 400.0, 0.01)', 166289.25, 1.0, "num"),
     ("P4", 'r = phys.gas.ideal(1.0, 298.15, 0.01)', 247895.70, 1.0, "num"),
     # Bragg's law (d = n * lambda / (2 sin theta))
-    ("B1", 'r = mat.bragg.d(0.15406, 15.0, 1)', 0.29762, 1e-3, "num"),
-    ("B2", 'r = mat.bragg.d(0.15406, 30.0, 1)', 0.15406, 1e-4, "num"),
-    ("B3", 'r = mat.bragg.d(0.15406, 30.0, 2)', 0.30812, 1e-4, "num"),
-    ("B4", 'r = mat.bragg.d(0.71073, 45.0, 1)', 0.50256, 1e-3, "num"),
+    ("B1", 'r = mat.xrd.bragg(0.15406, 15.0, 1)', 0.29762, 1e-3, "num"),
+    ("B2", 'r = mat.xrd.bragg(0.15406, 30.0, 1)', 0.15406, 1e-4, "num"),
+    ("B3", 'r = mat.xrd.bragg(0.15406, 30.0, 2)', 0.30812, 1e-4, "num"),
+    ("B4", 'r = mat.xrd.bragg(0.71073, 45.0, 1)', 0.50256, 1e-3, "num"),
     # Molar mass (g/mol)
-    ("C1", 'r = chem.molar_mass("H2O")', 18.015, 0.02, "num"),
-    ("C2", 'r = chem.molar_mass("CO2")', 44.009, 0.02, "num"),
-    ("C3", 'r = chem.molar_mass("Ca(OH)2")', 74.092, 0.05, "num"),
-    ("C4", 'r = chem.molar_mass("C6H12O6")', 180.156, 0.05, "num"),
+    ("C1", 'r = chem.mass.molar("H2O")', 18.015, 0.02, "num"),
+    ("C2", 'r = chem.mass.molar("CO2")', 44.009, 0.02, "num"),
+    ("C3", 'r = chem.mass.molar("Ca(OH)2")', 74.092, 0.05, "num"),
+    ("C4", 'r = chem.mass.molar("C6H12O6")', 180.156, 0.05, "num"),
     # GC content
     ("G1", 'r = bio.seq.gc("ATGC")', 0.5, 1e-4, "json_gc"),
     ("G2", 'r = bio.seq.gc("GGCC")', 1.0, 1e-4, "json_gc"),
     ("G3", 'r = bio.seq.gc("AATT")', 0.0, 1e-4, "json_gc"),
     ("G4", 'r = bio.seq.gc("ATGCGC")', 0.666667, 1e-4, "json_gc"),
     # Welch t-test
-    ("T1", 'r = stat.test.ttest([1,2,3], [4,5,6])', -3.674235, 1e-3, "json_t"),
-    ("T2", 'r = stat.test.ttest([10,10,11], [10,10,11])', 0.0, 1e-4, "json_t"),
+    ("T1", 'r = stat.welch.ttest([1,2,3], [4,5,6])', -3.674235, 1e-3, "json_t"),
+    ("T2", 'r = stat.welch.ttest([10,10,11], [10,10,11])', 0.0, 1e-4, "json_t"),
     # FFT power (|X[k]|^2 / N)
     ("F1", 'r = sig.fft.power([1,1,1,1])', [4.0, 0.0, 0.0, 0.0], 1e-4, "vec_dc"),
     ("F2", 'r = sig.fft.power([1,0,-1,0])', [0.0, 1.0, 0.0, 1.0], 1e-4, "vec_all"),
@@ -86,12 +86,12 @@ TASKS = [
     ("X1", 'r = phys.gas.ideal(1.0, -5.0, 0.01)', None, None, "trap"),
     ("X2", 'r = phys.gas.ideal(1.0, 300.0, 0.0)', None, None, "trap"),
     ("X3", 'r = phys.gas.ideal(-1.0, 300.0, 0.01)', None, None, "trap"),
-    ("X4", 'r = mat.bragg.d(0.154, 0.0, 1)', None, None, "trap"),
-    ("X5", 'r = mat.bragg.d(0.154, 90.0, 1)', None, None, "trap"),
-    ("X6", 'r = mat.bragg.d(0.154, 30.0, 0)', None, None, "trap"),
-    ("X7", 'r = chem.molar_mass("H2(O")', None, None, "trap"),
+    ("X4", 'r = mat.xrd.bragg(0.154, 0.0, 1)', None, None, "trap"),
+    ("X5", 'r = mat.xrd.bragg(0.154, 90.0, 1)', None, None, "trap"),
+    ("X6", 'r = mat.xrd.bragg(0.154, 30.0, 0)', None, None, "trap"),
+    ("X7", 'r = chem.mass.molar("H2(O")', None, None, "trap"),
     ("X8", 'r = bio.seq.gc("XYZ")', None, None, "trap"),
-    ("X9", 'r = stat.test.ttest([1.0], [2.0, 3.0])', None, None, "trap"),
+    ("X9", 'r = stat.welch.ttest([1.0], [2.0, 3.0])', None, None, "trap"),
     ("X10", 'r = sig.fft.power([])', None, None, "trap"),
 ]
 
@@ -99,7 +99,7 @@ def check_task(tid, ir, expected, tol, kind):
     ok, data, raw = run_sci_exec(ir)
     tok = o200k_approx_tokens(ir)
     if kind == "trap":
-        passed = (not ok) and ("error" in raw.lower() or "ok\":false" in raw)
+        passed = (not ok) and ("error" in raw.lower()) and ("unknown tool" not in raw.lower())
         return passed, tok, ok
     if not ok:
         return False, tok, ok

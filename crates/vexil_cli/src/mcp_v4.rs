@@ -22,10 +22,10 @@ const TOOLS: &[(&str, usize)] = &[
     ("viz.plot.scatter_ci", 2),
     ("viz.check.prepixel", 3),
     ("phys.gas.ideal", 3),
-    ("mat.bragg.d", 3),
-    ("chem.molar_mass", 1),
+    ("mat.xrd.bragg", 3),
+    ("chem.mass.molar", 1),
     ("bio.seq.gc", 1),
-    ("stat.test.ttest", 2),
+    ("stat.welch.ttest", 2),
     ("sig.fft.power", 1),
 ];
 
@@ -483,7 +483,7 @@ fn eval_node(
             let p = vexil_verify::sci_tools_ext::exec_phys_ideal_gas(n, t, v)?;
             Ok((RefValue::Scalar(p), "Pa"))
         }
-        "mat.bragg.d" => {
+        "mat.xrd.bragg" => {
             let lam = parse_finite_f64(&args[0], "lambda_nm")?;
             let theta = parse_finite_f64(&args[1], "theta_deg")?;
             let ord_f = parse_finite_f64(&args[2], "order")?;
@@ -493,7 +493,7 @@ fn eval_node(
             let d = vexil_verify::sci_tools_ext::exec_mat_bragg_d(lam, theta, ord_f as u32)?;
             Ok((RefValue::Scalar(d), "nm"))
         }
-        "chem.molar_mass" => {
+        "chem.mass.molar" => {
             let formula = args[0].trim().trim_matches('"').trim_matches('\'');
             let mass = vexil_verify::sci_tools_ext::exec_chem_molar_mass(formula)?;
             Ok((RefValue::Scalar(mass), "g/mol"))
@@ -503,7 +503,7 @@ fn eval_node(
             let (gc, len) = vexil_verify::sci_tools_ext::exec_bio_gc_content(seq)?;
             Ok((RefValue::Text(format!("{{\"gc\":{:.6},\"len\":{}}}", gc, len)), "ratio"))
         }
-        "stat.test.ttest" => {
+        "stat.welch.ttest" => {
             let a = parse_vec(&args[0], store)?;
             let b = parse_vec(&args[1], store)?;
             let (t, df) = vexil_verify::sci_tools_ext::exec_stat_ttest(&a, &b)?;

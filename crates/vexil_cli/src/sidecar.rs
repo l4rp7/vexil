@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, String> {
-    if payload.len() > MAX_FRAME_BYTES {
+    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
         return Err(format!("frame exceeds MAX_FRAME_BYTES ({})", payload.len()));
     }
     let len = payload.len() as u32;
@@ -29,10 +29,14 @@ pub fn decode_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, String> {
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(format!("invalid frame length: {}", len));
     }
-    let mut payload = vec![0u8; len];
+    let mut payload = Vec::new();
     reader
-        .read_exact(&mut payload)
+        .take(len as u64)
+        .read_to_end(&mut payload)
         .map_err(|e| format!("frame payload read failed: {}", e))?;
+    if payload.len() != len {
+        return Err(format!("truncated frame: expected {} bytes, got {}", len, payload.len()));
+    }
     Ok(payload)
 }
 
@@ -42,7 +46,11 @@ pub fn deterministic_env() -> Vec<(&'static str, &'static str)> {
         ("OPENBLAS_NUM_THREADS", "1"),
         ("MKL_NUM_THREADS", "1"),
         ("NUMEXPR_NUM_THREADS", "1"),
+        ("VECLIB_MAXIMUM_THREADS", "1"),
+        ("BLIS_NUM_THREADS", "1"),
         ("PYTHONHASHSEED", "0"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("TZ", "UTC"),
         ("LC_ALL", "C"),
     ]
 }
@@ -74,7 +82,7 @@ pub struct SidecarPool {
 }
 
 fn is_valid_lock_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && s.bytes().any(|b| b != b'0')
 }
 
 fn run_spec(spec: &SidecarSpec, input: &str) -> Result<String, String> {
@@ -109,6 +117,9 @@ impl SidecarPool {
     }
 
     pub fn register(&mut self, spec: SidecarSpec) -> Result<(), String> {
+        if spec.canary_expected_substr.is_empty() {
+            return Err("canary_expected_substr must be non-empty".into());
+        }
         if !is_valid_lock_sha256(&spec.lock_sha256) {
             return Err("lock_sha256 must be 64 non-zero hex chars".into());
         }
