@@ -1,4 +1,4 @@
-# Vexil (`.vxl`) — v2.0.0
+# Vexil (`.vxl`) — v2.1.0
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25121139.svg)](https://doi.org/10.5281/zenodo.25121139) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/)
 
@@ -138,3 +138,15 @@ python3 benchmarks/run_benchmarks.py --require-tiktoken
 - **C11 & WASM Runtime Upgrades**: CoW O(1)-amortized C11 lists, `VXL_INLINE` + guarded loop unroll pragmas, C11 `argc`/`argv` & `vxl_fn_*` collision guards, and 16-class WASM free-list recycling.
 - **AI-Native Tooling v2**: `vexil doc --json`, `vexil repair [--apply]` (multi-hunk atomic patching), LSP `quickfix.all`, and generic/enum/impl hover signatures.
 - **Author**: Shlok Bendkule (`ORCID 0009-0004-8376-4387`, GitHub `l4rp7`). Zero external Rust dependencies.
+
+## What's New in v2.1.0 & VexilReel
+
+- **Pure Float Math Builtins (`[G01]`)**: `sin`, `cos`, `sqrt`, `floor`, `ceil`, `fabs`, `fmin`, `fmax`, and `pow` across Typeck, REPL, C11 (`<math.h>` + `-lm`), and **zero-import Browser WASM** (MVP `f64.*` opcodes + pure-WASM 13th-order Horner `sin`/`cos`).
+- **Zero-Copy Linear-Memory RGBA Framebuffer & Binary I/O (`[G02]`)**: `fb_alloc`, `fb_set_px`, `fb_get_px`, `fb_write_ppm`, and `fs_write_bytes` — matching HTML5 Canvas `ImageData` `[R,G,B,A]` byte order (`0xAABBGGRR`) in both Native C11 and Browser WASM (with `fb < 128 || idx < 0` trap guards).
+- **Mockable Effects & Typeck Hardening (`[G03]`)**: `clock_mock_set(ms)` (`@[clock]`) and `fs_mock_register(path, data)` (`@[fs]`) for deterministic offline testing, plus `VXL-T024` recursion depth guard.
+- **Polymorphic WebAssembly 1.0 Stack Validator (`[G04]`)**: Full operand-stack type-checking, control-frame height/polymorphism (`br`, `br_if`, `else`, `end`, `select`, `return`, `unreachable`), and OOM-safe LEB128 bounds validation.
+- **VexilReel Flagship Showcase (`examples/vexilreel/`)**:
+  - `vexilreel_wasm.vxl` -> **2,698-byte (2.63 KB) zero-import Browser WASM** driving an offline HTML5 `<canvas>` player (`examples/vexilreel/vexilreel_player.html`) at **245.9 FPS** (`320×180`, Node 18 V8).
+  - `vexilreel_native.vxl` -> **Native C11 `-O3`** rendering 30 binary PPM P6 frames in **93 ms (322.6 FPS)** + 1.0s 22.05 kHz PCM WAV in **2 ms**, ASan+UBSan clean, bit-identical Frame-0 center pixel (`4294868385`).
+  - `reel_kernel.vxl` -> **8/8 pure-`int` safety contracts statically proven** (`vexil.proof_cert.v1`, `cert_hash: 22aa7e364e726f02`). Float shader/WAV loops are runtime-checked.
+  - See `docs/LAUNCH_PLAYBOOK.md` for Show HN, X, and MCP distribution steps.

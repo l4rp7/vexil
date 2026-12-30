@@ -1452,4 +1452,49 @@ console.log([
         let r2 = repl.eval_line("float_to_int(fmin(5.0, 2.0) + fmax(1.0, 4.0) + pow(2.0, 3.0))");
         assert!(r2.text.contains("14"), "REPL math2 unexpected: {:?}", r2);
     }
+
+    #[test]
+    fn w11_vexilreel_multiframe_wasm_and_kernel_verify() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap();
+        let kernel_src = std::fs::read_to_string(root.join("examples/vexilreel/reel_kernel.vxl")).unwrap();
+        let (ktoks, kle) = vexil_lexer::tokenize(&kernel_src);
+        assert!(kle.is_empty());
+        let (km, kpe) = vexil_parser::parse(&ktoks);
+        assert!(kpe.is_empty());
+        assert!(vexil_typeck::check_module(&km).diagnostics.is_empty());
+        let (reports, cert_json) = vexil_verify::verify_with_cert_json(&km);
+        assert!(!reports.is_empty());
+        assert!(vexil_verify::verify_cert_integrity(&cert_json), "cert integrity failed");
+        assert!(!cert_json.contains("\"status\":\"unknown\"") && !cert_json.contains("\"status\":\"violated\""), "unproven contract in kernel: {}", cert_json);
+
+        let wasm_src = std::fs::read_to_string(root.join("examples/vexilreel/vexilreel_wasm.vxl")).unwrap();
+        let (wtoks, wle) = vexil_lexer::tokenize(&wasm_src);
+        assert!(wle.is_empty());
+        let (wm, wpe) = vexil_parser::parse(&wtoks);
+        assert!(wpe.is_empty());
+        assert!(vexil_typeck::check_module(&wm).diagnostics.is_empty());
+        let bytes = vexil_codegen_wasm::emit_wasm_with_target(&wm, vexil_codegen_wasm::WasmTarget::Standalone)
+            .expect("vexilreel wasm emit failed");
+        assert!(bytes.len() < 4096, "vexilreel wasm > 4KB: {}", bytes.len());
+        let wp = "/tmp/w11_vexilreel_test.wasm";
+        std::fs::write(wp, &bytes).unwrap();
+        let js = r#"
+const fs = require('fs');
+const mod = new WebAssembly.Module(fs.readFileSync('/tmp/w11_vexilreel_test.wasm'));
+if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+const ex = new WebAssembly.Instance(mod, {}).exports;
+const fb = ex.init_canvas(64n, 36n);
+if (Number(fb) < 128) process.exit(2);
+const c0 = ex.render_frame(fb, 64n, 36n, 0n, 0n);
+const c15 = ex.render_frame(fb, 64n, 36n, 15n, 1n);
+const c29 = ex.render_frame(fb, 64n, 36n, 29n, 2n);
+if (ex.render_frame(fb, 0n, 36n, 0n, 0n) !== 0n) process.exit(3);
+console.log([c0, c15, c29].map(String).join(','));
+"#;
+        let out = std::process::Command::new("node").args(&["-e", js]).output().unwrap();
+        assert!(out.status.success(), "node vexilreel test failed: {}", String::from_utf8_lossy(&out.stderr));
+        let parts: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().trim().split(',').collect();
+        assert_eq!(parts.len(), 3);
+    }
 }

@@ -1,9 +1,9 @@
 ---
 name: vexil-lang
-description: Write, verify, bundle, format, serve, and compile Vexil v2.0.0 (.vxl) programs using the 13-crate zero-dependency compiler, pure-Vexil std/ library, 100% Pass@1 causal JSON oracle, RFC 8259 MCP server (vexil mcp), @[io]/@[async]/@[net]/@[fs]/@[clock] effects, native C11 & WASM/WASI backends, dual-theme spatial UI IR, REPL, and vexild LSP 3.17.
+description: Write, verify, bundle, format, serve, and compile Vexil v2.1.0 (.vxl) programs using the 13-crate zero-dependency compiler, pure-Vexil std/ library, 100% Pass@1 causal JSON oracle, RFC 8259 MCP server (vexil mcp), @[io]/@[async]/@[net]/@[fs]/@[clock] effects, native C11 & WASM/WASI backends, dual-theme spatial UI IR, REPL, and vexild LSP 3.17.
 ---
 
-# Vexil v2.0.0 (.vxl) Agent Skill
+# Vexil v2.1.0 (.vxl) Agent Skill
 
 Vexil is a tokenizer-aligned, effect-verified systems, WebAssembly/WASI, and spatial-UI language (`0.00%` LL(1)+Pratt ambiguity, 1-token BPE keywords).
 
@@ -32,3 +32,15 @@ Pure by default. Declare effects before `->` (or trailing after `-> T`). Missing
 - `std/math.vxl`, `std/algo.vxl`, `std/result.vxl`, `std/str.vxl`, `std/collections.vxl`, `std/json.vxl`, `std/http.vxl`.
 - **Native C11 & WASM/WASI**: `--target c` emits portable C11; `--target wasm` emits zero-import `.wasm` (`i64`, `f64`, `bool`, `str`, structs, `List[T]`, `Option[T]`, `Result[T, E]`, `break`/`continue`, `for in`, `if`-expr, `match`, `__vexil_alloc` + `memory.grow`); `--target wasi` emits WASI Preview 1 (`fd_write`, `proc_exit`, `_start`) with byte-for-byte native C11 parity.
 - **CLI, Manifest, MCP & LSP**: `vexil new <name>` creates `vexil.toml` (`edition = "v1.0"`). Forward app CLI args via `vexil run app.vxl [--target wasi] -- arg1 arg2`. `vexil ui --diff-json` includes spatial & WCAG contrast diagnostics (`VXL-UI-CONTRAST*`). `vexil mcp` serves 8 RFC 8259 tools; `vexild` / `vexil lsp` serves LSP 3.17.
+
+## What's New in v2.1.0 & VexilReel
+
+- **Pure Float Math Builtins (`[G01]`)**: `sin`, `cos`, `sqrt`, `floor`, `ceil`, `fabs`, `fmin`, `fmax`, and `pow` across Typeck, REPL, C11 (`<math.h>` + `-lm`), and **zero-import Browser WASM** (MVP `f64.*` opcodes + pure-WASM 13th-order Horner `sin`/`cos`).
+- **Zero-Copy Linear-Memory RGBA Framebuffer & Binary I/O (`[G02]`)**: `fb_alloc`, `fb_set_px`, `fb_get_px`, `fb_write_ppm`, and `fs_write_bytes` — matching HTML5 Canvas `ImageData` `[R,G,B,A]` byte order (`0xAABBGGRR`) in both Native C11 and Browser WASM (with `fb < 128 || idx < 0` trap guards).
+- **Mockable Effects & Typeck Hardening (`[G03]`)**: `clock_mock_set(ms)` (`@[clock]`) and `fs_mock_register(path, data)` (`@[fs]`) for deterministic offline testing, plus `VXL-T024` recursion depth guard.
+- **Polymorphic WebAssembly 1.0 Stack Validator (`[G04]`)**: Full operand-stack type-checking, control-frame height/polymorphism (`br`, `br_if`, `else`, `end`, `select`, `return`, `unreachable`), and OOM-safe LEB128 bounds validation.
+- **VexilReel Flagship Showcase (`examples/vexilreel/`)**:
+  - `vexilreel_wasm.vxl` -> **2,698-byte (2.63 KB) zero-import Browser WASM** driving an offline HTML5 `<canvas>` player (`examples/vexilreel/vexilreel_player.html`) at **245.9 FPS** (`320×180`, Node 18 V8).
+  - `vexilreel_native.vxl` -> **Native C11 `-O3`** rendering 30 binary PPM P6 frames in **93 ms (322.6 FPS)** + 1.0s 22.05 kHz PCM WAV in **2 ms**, ASan+UBSan clean, bit-identical Frame-0 center pixel (`4294868385`).
+  - `reel_kernel.vxl` -> **8/8 pure-`int` safety contracts statically proven** (`vexil.proof_cert.v1`, `cert_hash: 22aa7e364e726f02`). Float shader/WAV loops are runtime-checked.
+  - See `docs/LAUNCH_PLAYBOOK.md` for Show HN, X, and MCP distribution steps.

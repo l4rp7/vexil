@@ -1,6 +1,6 @@
-# Vexil Language Specification — v2.0.0
+# Vexil Language Specification — v2.1.0
 
-**Status**: v2.0.0 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
+**Status**: v2.1.0 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
 **Author**: Shlok Bendkule (`l4rp7`, ORCID `0009-0004-8376-4387`)  
 **File Extension**: `.vxl`  
 **Manifest**: `vexil.toml`  
@@ -111,3 +111,15 @@ Pure string & parsing builtins include `str_len`, `str_concat`, `str_eq`, `str_c
 
 7 zero-dependency modules in `std/`:
 - `std/math.vxl`, `std/algo.vxl`, `std/result.vxl`, `std/str.vxl`, `std/collections.vxl`, `std/json.vxl`, `std/http.vxl`.
+
+## What's New in v2.1.0 & VexilReel
+
+- **Pure Float Math Builtins (`[G01]`)**: `sin`, `cos`, `sqrt`, `floor`, `ceil`, `fabs`, `fmin`, `fmax`, and `pow` across Typeck, REPL, C11 (`<math.h>` + `-lm`), and **zero-import Browser WASM** (MVP `f64.*` opcodes + pure-WASM 13th-order Horner `sin`/`cos`).
+- **Zero-Copy Linear-Memory RGBA Framebuffer & Binary I/O (`[G02]`)**: `fb_alloc`, `fb_set_px`, `fb_get_px`, `fb_write_ppm`, and `fs_write_bytes` — matching HTML5 Canvas `ImageData` `[R,G,B,A]` byte order (`0xAABBGGRR`) in both Native C11 and Browser WASM (with `fb < 128 || idx < 0` trap guards).
+- **Mockable Effects & Typeck Hardening (`[G03]`)**: `clock_mock_set(ms)` (`@[clock]`) and `fs_mock_register(path, data)` (`@[fs]`) for deterministic offline testing, plus `VXL-T024` recursion depth guard.
+- **Polymorphic WebAssembly 1.0 Stack Validator (`[G04]`)**: Full operand-stack type-checking, control-frame height/polymorphism (`br`, `br_if`, `else`, `end`, `select`, `return`, `unreachable`), and OOM-safe LEB128 bounds validation.
+- **VexilReel Flagship Showcase (`examples/vexilreel/`)**:
+  - `vexilreel_wasm.vxl` -> **2,698-byte (2.63 KB) zero-import Browser WASM** driving an offline HTML5 `<canvas>` player (`examples/vexilreel/vexilreel_player.html`) at **245.9 FPS** (`320×180`, Node 18 V8).
+  - `vexilreel_native.vxl` -> **Native C11 `-O3`** rendering 30 binary PPM P6 frames in **93 ms (322.6 FPS)** + 1.0s 22.05 kHz PCM WAV in **2 ms**, ASan+UBSan clean, bit-identical Frame-0 center pixel (`4294868385`).
+  - `reel_kernel.vxl` -> **8/8 pure-`int` safety contracts statically proven** (`vexil.proof_cert.v1`, `cert_hash: 22aa7e364e726f02`). Float shader/WAV loops are runtime-checked.
+  - See `docs/LAUNCH_PLAYBOOK.md` for Show HN, X, and MCP distribution steps.

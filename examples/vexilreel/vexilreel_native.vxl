@@ -26,6 +26,7 @@ fn push_u32_le(mut out: List[int], v: int) -> List[int] {
 }
 
 fn render_plasma_frame(fb: int, w: int, h: int, frame: int) -> int {
+    if w <= 0 || h <= 0 { return 0; }
     let t: float = int_to_float(frame) * 0.06;
     let wf: float = int_to_float(w);
     let hf: float = int_to_float(h);

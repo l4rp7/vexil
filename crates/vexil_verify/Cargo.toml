@@ -1,6 +1,6 @@
 [package]
 name = "vexil_verify"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Tier-1 Static Interval Prover & Tier-3 Shrinking Property Fuzzer for Vexil contracts"
@@ -13,4 +13,4 @@ keywords = ["vexil", "verification", "contracts", "fuzzer", "compiler"]
 categories = ["compilers", "development-tools::testing"]
 
 [dependencies]
-vexil_ast = { version = "2.0.0", path = "../vexil_ast" }
+vexil_ast = { version = "2.1.0", path = "../vexil_ast" }
