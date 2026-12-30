@@ -79,7 +79,17 @@ pub fn generate_bundle(out_dir: &Path, cfg: &BundleConfig) -> Result<BundleSumma
     tools.extend(ext_catalog().iter().cloned());
     if let Some(ref dom) = cfg.domain_filter {
         let d = dom.trim();
+        let mut valid_domains: Vec<&'static str> = tools.iter().map(|t| t.domain).collect();
+        valid_domains.sort();
+        valid_domains.dedup();
         tools.retain(|t| t.domain.eq_ignore_ascii_case(d));
+        if tools.is_empty() {
+            return Err(format!(
+                "unknown domain `{}`; valid domains: {}",
+                d,
+                valid_domains.join(", ")
+            ));
+        }
     }
     tools.sort_by(|a, b| a.id.cmp(b.id));
 

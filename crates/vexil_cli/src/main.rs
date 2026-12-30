@@ -31,6 +31,12 @@ USAGE:
   vexil run     [file.vxl] [--target native|wasi] [--native] [--opt-policy deterministic|learned] [-- <args...>]
   vexil test    [file.vxl] [--native] [--opt-policy deterministic|learned]
   vexil verify  [file.vxl]
+  vexil sci-find <query> [--k <n>]          (Search 59/59 executable scientific catalog)
+  vexil sci-exec <ir> [--dry-run]           (Execute scientific IR with SHA-256 receipt)
+  vexil wrap     [--bundle <dir>] [--domain <d>] [--name <n>] [--apptainer]
+  vexil wrap-verify <bundle_dir>            (Verify SHA-256 integrity of a wrapped bundle)
+  vexil kernel-check <witness.json> [--source <file.vxl>]
+  vexil paper-export <witness.json> [--source <file.vxl>] [--lean] [--out <dir>]
   vexil mcp                                 (Start zero-dep MCP stdio server)
   vexil lsp                                 (Start zero-dep LSP 3.17 stdio daemon)
   vexil ui      <file.vxl> [--out <dir>] [--svg-out <dir>] [--diff-json]
@@ -69,7 +75,7 @@ fn find_positional_file(args: &[String]) -> Option<String> {
             skip_next = false;
             continue;
         }
-        if matches!(arg.as_str(), "--target" | "--opt-policy" | "-o" | "--out" | "--svg-out" | "--lock" | "--format") {
+        if matches!(arg.as_str(), "--target" | "--opt-policy" | "-o" | "--out" | "--svg-out" | "--lock" | "--format" | "--source") {
             skip_next = true;
             continue;
         }

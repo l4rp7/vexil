@@ -1024,21 +1024,62 @@ pub fn kernel_check_witness_with_source(
     source_bytes: Option<&[u8]>,
 ) -> Result<KernelReport, String> {
     let trimmed = json.trim();
-    let key = ",\"witness_sha256\":\"";
-    let idx = trimmed.rfind(key).ok_or_else(|| "missing witness_sha256 field".to_string())?;
-    let rest = &trimmed[idx + key.len()..];
-    let end_quote = rest.find('"').ok_or_else(|| "malformed witness_sha256".to_string())?;
-    if &rest[end_quote..] != "\"}" {
-        return Err("trailing characters after witness_sha256".into());
-    }
-    let claimed_hash = &rest[..end_quote];
+    let (comma_idx, claimed_hash) = {
+        let key_lit = "\"witness_sha256\"";
+        let key_idx = trimmed.rfind(key_lit).ok_or_else(|| "missing witness_sha256 field".to_string())?;
+        let before_key = trimmed[..key_idx].trim_end();
+        if !before_key.ends_with(',') {
+            return Err("missing comma before witness_sha256 field".into());
+        }
+        let comma_idx = before_key.len() - 1;
+        let after_key = trimmed[key_idx + key_lit.len()..].trim_start();
+        let after_colon = after_key.strip_prefix(':').ok_or_else(|| "malformed witness_sha256".to_string())?.trim_start();
+        let after_open = after_colon.strip_prefix('"').ok_or_else(|| "malformed witness_sha256".to_string())?;
+        let end_quote = after_open.find('"').ok_or_else(|| "malformed witness_sha256".to_string())?;
+        let tail = after_open[end_quote + 1..].trim_start();
+        if tail != "}" {
+            return Err("trailing characters after witness_sha256".into());
+        }
+        (comma_idx, &after_open[..end_quote])
+    };
     if claimed_hash.len() != 64 || !claimed_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("malformed witness_sha256 hex digest".into());
     }
-    let payload = format!("{}}}", &trimmed[..idx]);
-    let actual_hash = sha256_hex(payload.as_bytes());
+    let raw_payload = format!("{}}}", trimmed[..comma_idx].trim_end());
+    let actual_hash = sha256_hex(raw_payload.as_bytes());
     if claimed_hash != actual_hash {
-        return Err(format!("witness_sha256 mismatch: expected {}, got {}", actual_hash, claimed_hash));
+        let compact_payload = {
+            let mut out = String::with_capacity(raw_payload.len());
+            let mut in_str = false;
+            let mut esc_next = false;
+            for ch in raw_payload.chars() {
+                if esc_next {
+                    out.push(ch);
+                    esc_next = false;
+                    continue;
+                }
+                if in_str {
+                    out.push(ch);
+                    if ch == '\\' {
+                        esc_next = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                } else {
+                    if ch == '"' {
+                        in_str = true;
+                        out.push(ch);
+                    } else if !ch.is_ascii_whitespace() {
+                        out.push(ch);
+                    }
+                }
+            }
+            out
+        };
+        let compact_hash = sha256_hex(compact_payload.as_bytes());
+        if claimed_hash != compact_hash {
+            return Err(format!("witness_sha256 mismatch: expected {}, got {}", actual_hash, claimed_hash));
+        }
     }
 
     let mut parser = JParser { b: trimmed.as_bytes(), i: 0 };

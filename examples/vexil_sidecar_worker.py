@@ -138,7 +138,7 @@ def _estimate_smiles_desc(smiles):
     est_h = max(0, sum(_TYPICAL_VALENCE.get(
         (t[0].upper() + t[1:]) if not t.startswith("[") else "", 0
     ) for t in tokens) - 2 * est_bonds - bond_orders)
-    mw += est_h * _ATOMIC_MASS["H"] * 0.5
+    mw += est_h * _ATOMIC_MASS["H"]
     return {
         "ok": True,
         "value": {"heavy_atoms": heavy, "mw": round(mw, 4), "hbd": hbd, "hba": hba},

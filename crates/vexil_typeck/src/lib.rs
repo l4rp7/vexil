@@ -4969,6 +4969,46 @@ pub fn check_with_speculative_patches(src: &str) -> (Module, CheckResult, Vec<St
     let orig_count = res.diagnostics.len();
     let mut emitted_effect_patches: HashSet<(usize, usize, String)> = HashSet::new();
     for d in &mut res.diagnostics {
+        // 1z. Common foreign type-name auto-fix (VXL-T001: f64/i32/etc. -> float/int/...)
+        if d.code == "VXL-T001" && d.message.contains("unknown type `") {
+            if let Some(bad) = d.message.split('`').nth(1) {
+                let alias = match bad {
+                    "f64" | "f32" | "double" | "float64" | "float32" => Some("float"),
+                    "i64" | "i32" | "i16" | "i8" | "isize" | "int64" | "int32" => Some("int"),
+                    "u64" | "u32" | "u16" | "u8" | "usize" | "uint64" | "uint32" => Some("uint"),
+                    "String" | "string" | "&str" => Some("str"),
+                    "boolean" => Some("bool"),
+                    _ => None,
+                };
+                if let Some(cand) = alias {
+                    if safe_slice(src, d.span.start, d.span.end) == Some(bad) {
+                        if try_speculative_patch(src, d.span.start, d.span.end, cand, orig_count) {
+                            d.patches.push(VerifiedPatch {
+                                description: format!("replace `{}` with Vexil type `{}`", bad, cand),
+                                start: d.span.start,
+                                end: d.span.end,
+                                replacement: cand.to_string(),
+                                verified_resolves_error: true,
+                            });
+                        }
+                    } else if let Some(slice) = safe_slice(src, d.span.start, d.span.end.min(src.len())) {
+                        if let Some(rel) = slice.find(bad) {
+                            let ps = d.span.start + rel;
+                            let pe = ps + bad.len();
+                            if try_speculative_patch(src, ps, pe, cand, orig_count) {
+                                d.patches.push(VerifiedPatch {
+                                    description: format!("replace `{}` with Vexil type `{}`", bad, cand),
+                                    start: ps,
+                                    end: pe,
+                                    replacement: cand.to_string(),
+                                    verified_resolves_error: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 1a. Variable typo speculation (VXL-N001)
         if d.code == "VXL-N001" {
             if let Some(bad) = safe_slice(src, d.span.start, d.span.end.min(src.len())) {

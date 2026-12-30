@@ -265,12 +265,27 @@ fn lev(a: &str, b: &str) -> usize {
     dp[b.len()]
 }
 
-fn suggest_tool(name: &str) -> &'static str {
+fn suggest_tool(name: &str) -> Option<&'static str> {
+    let prefix = name.split('.').next().unwrap_or("");
+    if !prefix.is_empty() {
+        let best_same = TOOLS
+            .iter()
+            .filter(|(id, _)| id.split('.').next() == Some(prefix))
+            .map(|(id, _)| (lev(name, id), *id))
+            .min_by_key(|(d, _)| *d);
+        if let Some((d, id)) = best_same {
+            if d <= 8 {
+                return Some(id);
+            }
+            return None;
+        }
+    }
     TOOLS
         .iter()
-        .min_by_key(|(id, _)| lev(name, id))
-        .map(|(id, _)| *id)
-        .unwrap_or("stat.desc.summary")
+        .map(|(id, _)| (lev(name, id), *id))
+        .filter(|(d, _)| *d <= 4)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, id)| id)
 }
 
 fn err_json(msg: &str, patch: &str) -> String {
@@ -1039,10 +1054,11 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
         let arity = match TOOLS.iter().find(|(id, _)| *id == tool) {
             Some((_, n)) => *n,
             None => {
-                return err_json(
-                    &format!("unknown tool `{}`", tool),
-                    &format!("{} = {}({})", lhs, suggest_tool(&tool), args.join(", ")),
-                );
+                let patch = match suggest_tool(&tool) {
+                    Some(sug) => format!("{} = {}({})", lhs, sug, args.join(", ")),
+                    None => format!("no close catalog match for `{}`; run `vexil sci-find {}` to search available tools", tool, tool.replace('.', " ")),
+                };
+                return err_json(&format!("unknown tool `{}`", tool), &patch);
             }
         };
         if args.len() != arity {
