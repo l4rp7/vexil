@@ -2,6 +2,7 @@
 //! - Tier 1: Sub-millisecond Static Interval Abstract Interpreter (proves div-by-zero & bounds).
 //! - Tier 3: Property-Based Shrinking Fuzzer (emits minimal counterexample JSON for LLM self-repair).
 
+pub mod kernel;
 use std::collections::HashMap;
 use vexil_ast::*;
 
@@ -2019,5 +2020,38 @@ mod tests {
         // Verify exact i128 active-power balance conservation: P1 + P2 + P3 == 0
         assert!(check_conservation_i128(&[1, 1, 1], &[700_000, 0, -700_000]));
         assert!(!check_conservation_i128(&[1, 1, 1], &[700_000, 1, -700_000]));
+    }
+
+    #[test]
+    fn v31_kernel_checks_conservation_lyapunov_interval_and_rejects_forgery() {
+        let body = r#"{"schema":"vexil.proof_witness.v1","title":"Harmonic Oscillator Kernel Test","module_sha256":"0000000000000000000000000000000000000000000000000000000000000000","axioms":["ieee754_round_nearest_even","taylor_remainder_bound"],"steps":[{"id":"S1","rule":"ExactLinearConservation","name":"power_balance","coeffs":["1","1","1"],"qty":["700000","0","-700000"]},{"id":"S2","rule":"LyapunovContractionWitness","n":2,"A":[[0.0,1.0],[-4.0,-2.0]],"P":[[1.5,0.125],[0.125,0.3125]],"L":[[1.224744871391589,0.0],[0.10206207261596575,0.5496210815946977]],"Q":[[1.0,0.0],[0.0,1.0]],"C":2.0,"eps_P":1e-12,"eps_L":1e-12,"claimed_r_e":0.15,"claimed_r_box":0.036},{"id":"S3","rule":"IntervalEnclosureWitness","dag":[{"op":"var","lo":0.0,"hi":0.5},{"op":"sin","a":0}],"claimed_lo":-0.01,"claimed_hi":0.5}]}"#;
+        let sealed = kernel::seal_witness_json(body).expect("seal");
+        let rep = kernel::kernel_check_witness(&sealed, None).expect("kernel must accept valid witness");
+        assert_eq!(rep.steps.len(), 3);
+        assert_eq!(rep.kernel_version, "vexil-kernel-1.0");
+
+        // Forgery 1: tamper single digit in claimed_r_e (breaks hash)
+        let tampered = sealed.replace(r#""claimed_r_e":0.15"#, r#""claimed_r_e":0.99"#);
+        assert!(kernel::kernel_check_witness(&tampered, None).is_err());
+
+        // Forgery 2: re-seal inflated claimed_r_e = 0.99 (valid hash, MUST fail kernel inequality!)
+        let forged_body = body.replace(r#""claimed_r_e":0.15"#, r#""claimed_r_e":0.99"#);
+        let forged_sealed = kernel::seal_witness_json(&forged_body).unwrap();
+        let err = kernel::kernel_check_witness(&forged_sealed, None).unwrap_err();
+        assert!(err.contains("exceeds kernel-certified bound"), "unexpected err: {}", err);
+
+        // Forgery 3: re-seal unbalanced conservation sum != 0
+        let bad_cons = body.replace(r#""-700000""#, r#""-699999""#);
+        let bad_cons_sealed = kernel::seal_witness_json(&bad_cons).unwrap();
+        assert!(kernel::kernel_check_witness(&bad_cons_sealed, None).is_err());
+
+        // Forgery 4: omit required ieee754 axiom
+        let no_ax = body.replace(r#""ieee754_round_nearest_even","#, "");
+        let no_ax_sealed = kernel::seal_witness_json(&no_ax).unwrap();
+        assert!(kernel::kernel_check_witness(&no_ax_sealed, None).is_err());
+
+        // Lean 4 export check
+        let lean = kernel::render_lean4_crosscheck(&rep);
+        assert!(lean.contains("theorem power_balance") && lean.contains(":= by decide"));
     }
 }

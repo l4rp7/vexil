@@ -528,6 +528,77 @@ fn main() {
                 if failed { process::exit(1); }
             }
         }
+        "kernel-check" => {
+            let witness_path = match find_positional_file(&args) {
+                Some(p) => p,
+                None => { eprintln!("error: usage: vexil kernel-check <witness.json> [--source <file.vxl>]"); process::exit(1); }
+            };
+            let wtext = match fs::read_to_string(&witness_path) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("error reading {}: {}", witness_path, e); process::exit(1); }
+            };
+            let parsed_mod = if let Some(sp) = flag_value(&args, "--source") {
+                let src = load_vxl_source(&sp);
+                let (toks, _) = vexil_lexer::tokenize(&src);
+                let (m, _) = vexil_parser::parse(&toks);
+                Some(m)
+            } else {
+                None
+            };
+            match vexil_verify::kernel::kernel_check_witness(&wtext, parsed_mod.as_ref()) {
+                Ok(rep) => {
+                    let axs: Vec<String> = rep.axioms.iter().map(|a| format!("\"{}\"", a)).collect();
+                    println!(
+                        "{{\"kernel\":\"{}\",\"valid\":true,\"rules_checked\":{},\"axioms\":[{}],\"witness_sha256\":\"{}\"}}",
+                        rep.kernel_version, rep.steps.len(), axs.join(","), rep.witness_sha256
+                    );
+                }
+                Err(e) => {
+                    eprintln!("{{\"kernel\":\"vexil-kernel-1.0\",\"valid\":false,\"error\":\"{}\"}}", e.replace('\"', "'"));
+                    process::exit(1);
+                }
+            }
+        }
+        "paper-export" => {
+            let vxl_path = match find_positional_file(&args) {
+                Some(p) => p,
+                None => { eprintln!("error: usage: vexil paper-export <file.vxl> --witness <witness.json> -o <out.md> [--lean <out.lean>]"); process::exit(1); }
+            };
+            let witness_path = match flag_value(&args, "--witness") {
+                Some(p) => p.to_string(),
+                None => { eprintln!("error: --witness <witness.json> is required"); process::exit(1); }
+            };
+            let out_md = flag_value(&args, "-o").unwrap_or("proof_appendix.md").to_string();
+            let wtext = match fs::read_to_string(&witness_path) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("error reading {}: {}", witness_path, e); process::exit(1); }
+            };
+            let src = load_vxl_source(&vxl_path);
+            let (toks, _) = vexil_lexer::tokenize(&src);
+            let (raw_mod, _) = vexil_parser::parse(&toks);
+            let rep = match vexil_verify::kernel::kernel_check_witness(&wtext, Some(&raw_mod)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("REFUSING paper-export: kernel check failed: {}", e);
+                    process::exit(1);
+                }
+            };
+            let md = vexil_verify::kernel::render_paper_markdown(&rep, &raw_mod, &vxl_path, &witness_path);
+            if let Err(e) = fs::write(&out_md, md) {
+                eprintln!("failed to write {}: {}", out_md, e);
+                process::exit(1);
+            }
+            if let Some(lean_path) = flag_value(&args, "--lean") {
+                let lean = vexil_verify::kernel::render_lean4_crosscheck(&rep);
+                if let Err(e) = fs::write(lean_path, lean) {
+                    eprintln!("failed to write {}: {}", lean_path, e);
+                    process::exit(1);
+                }
+                println!("Exported verified paper appendix ({}) + Lean 4 cross-check ({})", out_md, lean_path);
+            } else {
+                println!("Exported verified paper appendix ({})", out_md);
+            }
+        }
         "cert-verify" => {
             let cert_path = match find_positional_file(&args) {
                 Some(p) => p,
