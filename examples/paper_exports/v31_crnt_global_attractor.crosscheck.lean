@@ -1,5 +1,5 @@
 -- Auto-generated Lean 4 cross-check from Vexil-Science vexil-kernel-1.0
--- Witness SHA-256: f5129e62fd9ae447bb16b0bcd964d30b6d41d27d32f4b5d4fc7bda8a45c94770
+-- Witness SHA-256: 291b463fca79bba443cc291d6b09bf4a98d0b7faea9a2a249a10fbd354d494c6
 
 namespace VexilScienceProof
 
