@@ -10,7 +10,7 @@
 use crate::{ast_canonical_hash, next_down_f64, next_up_f64, sha256_hex};
 use vexil_ast::Module;
 
-pub const KERNEL_VERSION: &str = "vexil-kernel-1.1";
+pub const KERNEL_VERSION: &str = "vexil-kernel-1.2";
 
 #[derive(Debug, Clone)]
 pub struct CheckedStep {
@@ -460,6 +460,169 @@ fn iv_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     (c1.min(c2).min(c3).min(c4), u1.max(u2).max(u3).max(u4))
 }
 
+// --- Provably outward-rounded transcendental enclosures (ZERO libm calls) ---
+// Exact IEEE-754 outward brackets for ln(2) and pi/2:
+//   LN2_LO = 0.69314718055994528622676398299518041312694549560546875 < ln(2) < next_up(LN2_LO)
+//   HALF_PI_LO = 1.5707963267948965579989817342720925807952880859375 < pi/2 < next_up(HALF_PI_LO)
+
+fn ln2_iv() -> (f64, f64) {
+    let lo = f64::from_bits(0x3fe6_2e42_fefa_39ef);
+    (lo, next_up_f64(lo))
+}
+
+fn half_pi_iv() -> (f64, f64) {
+    let lo = f64::from_bits(0x3ff9_21fb_5444_2d18);
+    (lo, next_up_f64(lo))
+}
+
+fn iv_neg(a: (f64, f64)) -> (f64, f64) { (-a.1, -a.0) }
+
+fn iv_inv(a: (f64, f64)) -> Result<(f64, f64), String> {
+    if a.0 <= 0.0 && a.1 >= 0.0 {
+        return Err("IntervalEnclosureWitness: division by interval containing zero".into());
+    }
+    Ok((div_dn(1.0, a.1), div_up(1.0, a.0)))
+}
+
+fn scale_pow2_iv(mut v: (f64, f64), mut k: i32) -> Result<(f64, f64), String> {
+    while k > 512 {
+        let s = f64::from_bits(((1023 + 512) as u64) << 52);
+        v = (mul_dn(v.0, s), mul_up(v.1, s));
+        k -= 512;
+    }
+    while k < -512 {
+        let s = f64::from_bits(((1023 - 512) as u64) << 52);
+        v = (mul_dn(v.0, s).max(0.0), mul_up(v.1, s));
+        k += 512;
+    }
+    let s = f64::from_bits(((1023 + k) as u64) << 52);
+    // Exact power-of-2 multiply for normal outputs; outward-rounded step guards subnormal underflow
+    let lo = if v.0 == 0.0 { 0.0 } else { mul_dn(v.0, s).max(0.0) };
+    let hi = mul_up(v.1, s);
+    if !lo.is_finite() || !hi.is_finite() {
+        return Err("IntervalEnclosureWitness: non-finite exp scaling result".into());
+    }
+    Ok((lo, hi))
+}
+
+/// Provably outward-rounded exp(x) for scalar x using range-reduced degree-17 Taylor polynomial
+/// + certified Lagrange remainder (zero libm calls).
+fn exp_pt_iv(x: f64) -> Result<(f64, f64), String> {
+    if !x.is_finite() || x > 700.0 {
+        return Err("IntervalEnclosureWitness: exp upper bound exceeds 700.0 overflow guard".into());
+    }
+    if x < -745.0 {
+        // 0 < exp(x) < exp(-745) < 2^-1074 = f64::from_bits(1)
+        return Ok((0.0, f64::from_bits(1)));
+    }
+    let ln2 = ln2_iv();
+    let k = (x / ln2.0).round() as i32;
+    let kf = k as f64;
+    let r = iv_sub((x, x), iv_mul((kf, kf), ln2));
+    // Horner evaluation of sum_{m=0}^{17} r^m / m!
+    let mut acc = (1.0_f64, 1.0_f64);
+    for m in (1..=17).rev() {
+        let inv_m = (div_dn(1.0, m as f64), div_up(1.0, m as f64));
+        acc = iv_add((1.0, 1.0), iv_mul(iv_mul(acc, r), inv_m));
+    }
+    // Certified Lagrange remainder: |R_18(r)| <= e^{|r|} * |r|^18 / 18! <= 2.0 * r_max^18 / 18!
+    let r_max = r.0.abs().max(r.1.abs());
+    let mut r_pow = 1.0_f64;
+    for _ in 0..18 { r_pow = mul_up(r_pow, r_max); }
+    let rem = mul_up(2.0, div_up(r_pow, 6_402_373_705_728_000.0));
+    let poly = (sub_dn(acc.0, rem).max(0.0), add_up(acc.1, rem));
+    scale_pow2_iv(poly, k)
+}
+
+pub fn exp_iv(a: (f64, f64)) -> Result<(f64, f64), String> {
+    if a.1 > 700.0 || !a.0.is_finite() || !a.1.is_finite() {
+        return Err("IntervalEnclosureWitness: exp upper bound exceeds 700.0 overflow guard".into());
+    }
+    let lo = exp_pt_iv(a.0)?.0;
+    let hi = exp_pt_iv(a.1)?.1;
+    Ok((lo, hi))
+}
+
+fn sin_small_iv(r: (f64, f64)) -> (f64, f64) {
+    // sum_{k=0}^{8} (-1)^k r^(2k+1) / (2k+1)! via outward Horner in r^2
+    let r2 = iv_mul(r, r);
+    // 1 - r^2/(2*3) * (1 - r^2/(4*5) * ... * (1 - r^2/(16*17)))
+    let mut acc = (1.0_f64, 1.0_f64);
+    for k in (1..=8).rev() {
+        let d = ((2 * k) * (2 * k + 1)) as f64;
+        let inv_d = (div_dn(1.0, d), div_up(1.0, d));
+        acc = iv_sub((1.0, 1.0), iv_mul(iv_mul(acc, r2), inv_d));
+    }
+    let poly = iv_mul(r, acc);
+    // Certified Lagrange remainder: |R_19(r)| <= |r|^19 / 19!
+    let r_max = r.0.abs().max(r.1.abs());
+    let mut rp = 1.0_f64;
+    for _ in 0..19 { rp = mul_up(rp, r_max); }
+    let rem = div_up(rp, 121_645_100_408_832_000.0);
+    (sub_dn(poly.0, rem).max(-1.0), add_up(poly.1, rem).min(1.0))
+}
+
+fn cos_small_iv(r: (f64, f64)) -> (f64, f64) {
+    // sum_{k=0}^{8} (-1)^k r^(2k) / (2k)! via outward Horner in r^2
+    let r2 = iv_mul(r, r);
+    let mut acc = (1.0_f64, 1.0_f64);
+    for k in (1..=8).rev() {
+        let d = ((2 * k - 1) * (2 * k)) as f64;
+        let inv_d = (div_dn(1.0, d), div_up(1.0, d));
+        acc = iv_sub((1.0, 1.0), iv_mul(iv_mul(acc, r2), inv_d));
+    }
+    // Certified Lagrange remainder: |R_18(r)| <= |r|^18 / 18!
+    let r_max = r.0.abs().max(r.1.abs());
+    let mut rp = 1.0_f64;
+    for _ in 0..18 { rp = mul_up(rp, r_max); }
+    let rem = div_up(rp, 6_402_373_705_728_000.0);
+    (sub_dn(acc.0, rem).max(-1.0), add_up(acc.1, rem).min(1.0))
+}
+
+fn trig_pt_iv(x: f64, is_cos: bool) -> (f64, f64) {
+    let hp = half_pi_iv();
+    let q = (x / hp.0).round() as i64;
+    let qf = q as f64;
+    let r = iv_sub((x, x), iv_mul((qf, qf), hp));
+    let quad = q.rem_euclid(4);
+    let res = if !is_cos {
+        match quad {
+            0 => sin_small_iv(r),
+            1 => cos_small_iv(r),
+            2 => iv_neg(sin_small_iv(r)),
+            _ => iv_neg(cos_small_iv(r)),
+        }
+    } else {
+        match quad {
+            0 => cos_small_iv(r),
+            1 => iv_neg(sin_small_iv(r)),
+            2 => iv_neg(cos_small_iv(r)),
+            _ => sin_small_iv(r),
+        }
+    };
+    (res.0.max(-1.0), res.1.min(1.0))
+}
+
+pub fn sin_iv(a: (f64, f64)) -> (f64, f64) {
+    if !a.0.is_finite() || !a.1.is_finite() || a.0.abs().max(a.1.abs()) > 1.0e6 || sub_up(a.1, a.0) >= std::f64::consts::TAU {
+        return (-1.0, 1.0);
+    }
+    let mid = 0.5 * (a.0 + a.1);
+    let half = sub_up(mid, a.0).max(sub_up(a.1, mid));
+    let fm = trig_pt_iv(mid, false);
+    (sub_dn(fm.0, half).max(-1.0), add_up(fm.1, half).min(1.0))
+}
+
+pub fn cos_iv(a: (f64, f64)) -> (f64, f64) {
+    if !a.0.is_finite() || !a.1.is_finite() || a.0.abs().max(a.1.abs()) > 1.0e6 || sub_up(a.1, a.0) >= std::f64::consts::TAU {
+        return (-1.0, 1.0);
+    }
+    let mid = 0.5 * (a.0 + a.1);
+    let half = sub_up(mid, a.0).max(sub_up(a.1, mid));
+    let fm = trig_pt_iv(mid, true);
+    (sub_dn(fm.0, half).max(-1.0), add_up(fm.1, half).min(1.0))
+}
+
 fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64, f64), String> {
     if nodes.is_empty() { return Err("Interval DAG: empty dag".into()); }
     let mut vals: Vec<(f64, f64)> = Vec::with_capacity(nodes.len());
@@ -499,11 +662,7 @@ fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64
             }
             "inv" => {
                 let a = j_idx(j_get(o, "a")?)?;
-                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
-                if al <= 0.0 && ah >= 0.0 {
-                    return Err("IntervalEnclosureWitness: division by interval containing zero".into());
-                }
-                (div_dn(1.0, ah), div_up(1.0, al))
+                iv_inv(*vals.get(a).ok_or("bad dag ref a")?)?
             }
             "sqrt" => {
                 let a = j_idx(j_get(o, "a")?)?;
@@ -513,38 +672,120 @@ fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64
                 }
                 (sqrt_dn(al), sqrt_up(ah))
             }
-            "sin" | "cos" => {
+            "sin" => {
                 let a = j_idx(j_get(o, "a")?)?;
-                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
-                if al.abs().max(ah.abs()) > 1.0e6 || sub_up(ah, al) >= std::f64::consts::TAU {
-                    (-1.0, 1.0)
-                } else {
-                    let mid = 0.5 * (al + ah);
-                    let half = sub_up(mid, al).max(sub_up(ah, mid));
-                    let rad = add_up(half, 8.0 * f64::EPSILON);
-                    let fm = if op == "sin" { mid.sin() } else { mid.cos() };
-                    (sub_dn(fm, rad).max(-1.0), add_up(fm, rad).min(1.0))
-                }
+                sin_iv(*vals.get(a).ok_or("bad dag ref a")?)
+            }
+            "cos" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                cos_iv(*vals.get(a).ok_or("bad dag ref a")?)
             }
             "exp" => {
                 let a = j_idx(j_get(o, "a")?)?;
-                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
-                if ah > 700.0 {
-                    return Err("IntervalEnclosureWitness: exp upper bound exceeds 700.0 overflow guard".into());
-                }
-                let mut lo = al.exp();
-                let mut hi = ah.exp();
-                for _ in 0..4 { lo = next_down_f64(lo).max(0.0); hi = next_up_f64(hi); }
-                if !lo.is_finite() || !hi.is_finite() {
-                    return Err("IntervalEnclosureWitness: non-finite exp result".into());
-                }
-                (lo, hi)
+                exp_iv(*vals.get(a).ok_or("bad dag ref a")?)?
             }
             _ => return Err(format!("unsupported interval op `{}`", op)),
         };
         vals.push(iv);
     }
     Ok(*vals.last().unwrap())
+}
+
+/// Forward-mode interval Automatic Differentiation over an SSA DAG bound to `args[0..n]`.
+/// Returns `(primal_interval, grad_intervals[0..n])` with provable outward rounding.
+fn eval_interval_dag_ad(nodes: &[JVal], args: &[(f64, f64)], n: usize) -> Result<((f64, f64), Vec<(f64, f64)>), String> {
+    if nodes.is_empty() { return Err("Krawczyk AD DAG: empty dag".into()); }
+    let mut vals: Vec<(f64, f64)> = Vec::with_capacity(nodes.len());
+    let mut grads: Vec<Vec<(f64, f64)>> = Vec::with_capacity(nodes.len());
+    for nd in nodes {
+        let o = j_obj(nd)?;
+        let op = j_str(j_get(o, "op")?)?;
+        let mut g = vec![(0.0_f64, 0.0_f64); n];
+        let iv = match op {
+            "const" => {
+                let v = j_num(j_get(o, "v")?)?;
+                (v, v)
+            }
+            "var" => {
+                return Err("Krawczyk DAG: free `var` forbidden; bind box/midpoint via `arg`".into());
+            }
+            "arg" => {
+                let idx = j_idx(j_get(o, "i")?)?;
+                let av = *args.get(idx).ok_or("Krawczyk AD DAG: arg index out of bounds")?;
+                g[idx] = (1.0, 1.0);
+                av
+            }
+            "add" | "sub" | "mul" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let b = j_idx(j_get(o, "b")?)?;
+                let av = *vals.get(a).ok_or("bad dag ref a")?;
+                let bv = *vals.get(b).ok_or("bad dag ref b")?;
+                let ga = &grads[a];
+                let gb = &grads[b];
+                match op {
+                    "add" => {
+                        for k in 0..n { g[k] = iv_add(ga[k], gb[k]); }
+                        iv_add(av, bv)
+                    }
+                    "sub" => {
+                        for k in 0..n { g[k] = iv_sub(ga[k], gb[k]); }
+                        iv_sub(av, bv)
+                    }
+                    "mul" => {
+                        for k in 0..n {
+                            g[k] = iv_add(iv_mul(bv, ga[k]), iv_mul(av, gb[k]));
+                        }
+                        iv_mul(av, bv)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "inv" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let av = *vals.get(a).ok_or("bad dag ref a")?;
+                let inv_a = iv_inv(av)?;
+                let neg_inv_sq = iv_neg(iv_mul(inv_a, inv_a));
+                for k in 0..n { g[k] = iv_mul(neg_inv_sq, grads[a][k]); }
+                inv_a
+            }
+            "sqrt" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let (al, ah) = *vals.get(a).ok_or("bad dag ref a")?;
+                if al <= 0.0 {
+                    return Err("Krawczyk AD DAG: sqrt derivative requires strictly positive interval".into());
+                }
+                let sv = (sqrt_dn(al), sqrt_up(ah));
+                let deriv = iv_inv(iv_mul((2.0, 2.0), sv))?;
+                for k in 0..n { g[k] = iv_mul(deriv, grads[a][k]); }
+                sv
+            }
+            "sin" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let av = *vals.get(a).ok_or("bad dag ref a")?;
+                let dv = cos_iv(av);
+                for k in 0..n { g[k] = iv_mul(dv, grads[a][k]); }
+                sin_iv(av)
+            }
+            "cos" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let av = *vals.get(a).ok_or("bad dag ref a")?;
+                let dv = iv_neg(sin_iv(av));
+                for k in 0..n { g[k] = iv_mul(dv, grads[a][k]); }
+                cos_iv(av)
+            }
+            "exp" => {
+                let a = j_idx(j_get(o, "a")?)?;
+                let av = *vals.get(a).ok_or("bad dag ref a")?;
+                let ev = exp_iv(av)?;
+                for k in 0..n { g[k] = iv_mul(ev, grads[a][k]); }
+                ev
+            }
+            _ => return Err(format!("unsupported interval AD op `{}`", op)),
+        };
+        vals.push(iv);
+        grads.push(g);
+    }
+    Ok((*vals.last().unwrap(), grads.pop().unwrap()))
 }
 
 fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> Result<CheckedStep, String> {
@@ -673,8 +914,7 @@ fn check_krawczyk_root(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> R
     let m_arr = j_arr(j_get(obj, "m")?)?;
     let y_mat = j_mat(j_get(obj, "Y")?, n)?;
     let fm_dags = j_arr(j_get(obj, "f_m_dags")?)?;
-    let jx_rows = j_arr(j_get(obj, "J_X_dags")?)?;
-    if x_arr.len() != n || m_arr.len() != n || fm_dags.len() != n || jx_rows.len() != n {
+    if x_arr.len() != n || m_arr.len() != n || fm_dags.len() != n {
         return Err("KrawczykRootWitness: mismatched dimension lengths".into());
     }
     let mut x_box = Vec::with_capacity(n);
@@ -693,18 +933,44 @@ fn check_krawczyk_root(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> R
     }
     let m_args: Vec<(f64, f64)> = m_vec.iter().map(|&v| (v, v)).collect();
     let mut fm_iv = Vec::with_capacity(n);
-    for d in fm_dags {
-        fm_iv.push(eval_interval_dag(j_arr(d)?, Some(&m_args))?);
-    }
+    let mut ad_jm = Vec::with_capacity(n);
     let mut jx_iv = Vec::with_capacity(n);
-    for r in jx_rows {
-        let cols = j_arr(r)?;
-        if cols.len() != n { return Err("KrawczykRootWitness: J_X_dags col count mismatch".into()); }
-        let mut row = Vec::with_capacity(n);
-        for c in cols {
-            row.push(eval_interval_dag(j_arr(c)?, Some(&x_box))?);
+    for d in fm_dags {
+        let nodes = j_arr(d)?;
+        let (f_m, grad_m) = eval_interval_dag_ad(nodes, &m_args, n)?;
+        let (_, grad_x) = eval_interval_dag_ad(nodes, &x_box, n)?;
+        fm_iv.push(f_m);
+        ad_jm.push(grad_m);
+        jx_iv.push(grad_x);
+    }
+    // If optional user-supplied J_X_dags is provided, cross-check it against kernel-derived
+    // symbolic AD Jacobian at midpoint m and on box X (rejecting any tampered/bogus Jacobian!).
+    // The Krawczyk contraction itself ALWAYS uses the kernel-derived `jx_iv` from AD.
+    if let Ok(jx_val) = j_get(obj, "J_X_dags") {
+        let jx_rows = j_arr(jx_val)?;
+        if jx_rows.len() != n {
+            return Err("KrawczykRootWitness: J_X_dags row count mismatch".into());
         }
-        jx_iv.push(row);
+        for (i, r) in jx_rows.iter().enumerate() {
+            let cols = j_arr(r)?;
+            if cols.len() != n { return Err("KrawczykRootWitness: J_X_dags col count mismatch".into()); }
+            for (j, c) in cols.iter().enumerate() {
+                let user_ij = eval_interval_dag(j_arr(c)?, Some(&x_box))?;
+                let ad_m_ij = ad_jm[i][j];
+                let ad_x_ij = jx_iv[i][j];
+                // Must overlap kernel AD on X AND enclose the midpoint symbolic derivative (within 4 ULP)
+                let tol = 4.0 * f64::EPSILON * ad_m_ij.0.abs().max(ad_m_ij.1.abs()).max(1.0);
+                if user_ij.1 < ad_x_ij.0 || user_ij.0 > ad_x_ij.1
+                    || user_ij.0 > add_up(ad_m_ij.0, tol)
+                    || user_ij.1 < sub_dn(ad_m_ij.1, tol)
+                {
+                    return Err(format!(
+                        "KrawczykRootWitness: supplied J_X_dags[{}][{}] = [{:.6e}, {:.6e}] contradicts kernel symbolic AD derivative df_{}/dx_{} (midpoint [{:.6e}, {:.6e}], box [{:.6e}, {:.6e}])",
+                        i, j, user_ij.0, user_ij.1, i, j, ad_m_ij.0, ad_m_ij.1, ad_x_ij.0, ad_x_ij.1
+                    ));
+                }
+            }
+        }
     }
     // K(X)_i = m_i - sum_j Y[i][j] * f(m)_j + sum_j (delta_ij - sum_k Y[i][k] * J(X)[k][j]) * (X_j - m_j)
     let mut max_ratio = 0.0_f64;
@@ -748,6 +1014,15 @@ fn check_krawczyk_root(obj: &[(String, JVal)], id: &str, axioms: &[String]) -> R
 
 /// Top-level zero-trust witness checker (`vexil.proof_witness.v1`).
 pub fn kernel_check_witness(json: &str, module: Option<&Module>) -> Result<KernelReport, String> {
+    kernel_check_witness_with_source(json, module, None)
+}
+
+/// Zero-trust witness checker with cryptographic binding to raw `.vxl` source bytes (`source_sha256`).
+pub fn kernel_check_witness_with_source(
+    json: &str,
+    module: Option<&Module>,
+    source_bytes: Option<&[u8]>,
+) -> Result<KernelReport, String> {
     let trimmed = json.trim();
     let key = ",\"witness_sha256\":\"";
     let idx = trimmed.rfind(key).ok_or_else(|| "missing witness_sha256 field".to_string())?;
@@ -784,6 +1059,18 @@ pub fn kernel_check_witness(json: &str, module: Option<&Module>) -> Result<Kerne
             return Err(format!("module_sha256 mismatch: witness has {}, source AST has {}", mod_sha, actual_mod));
         }
     }
+    let claimed_source_sha = match j_get(obj, "source_sha256") {
+        Ok(v) => Some(j_str(v)?.to_string()),
+        Err(_) => None,
+    };
+    if let Some(src_bytes) = source_bytes {
+        let actual_src = sha256_hex(src_bytes);
+        if let Some(ref c_src) = claimed_source_sha {
+            if c_src != &actual_src {
+                return Err(format!("source_sha256 mismatch: witness has {}, source file has {}", c_src, actual_src));
+            }
+        }
+    }
     let axioms: Vec<String> = j_arr(j_get(obj, "axioms")?)?
         .iter()
         .map(|v| j_str(v).map(|s| s.to_string()))
@@ -802,7 +1089,12 @@ pub fn kernel_check_witness(json: &str, module: Option<&Module>) -> Result<Kerne
             "LyapunovContractionWitness" => check_lyapunov_contraction(so, sid, &axioms)?,
             "IntervalEnclosureWitness" => check_interval_enclosure(so, sid, &axioms)?,
             "ExactIntegerSylvesterPSD" => check_exact_sylvester_psd(so, sid)?,
-            "KrawczykRootWitness" => check_krawczyk_root(so, sid, &axioms)?,
+            "KrawczykRootWitness" => {
+                if source_bytes.is_some() && claimed_source_sha.is_none() {
+                    return Err("KrawczykRootWitness requires `source_sha256` when verified with `--source`".into());
+                }
+                check_krawczyk_root(so, sid, &axioms)?
+            }
             other => return Err(format!("unknown proof rule `{}`", other)),
         };
         checked.push(step_res);

@@ -217,7 +217,7 @@ fn compile_c_to_bin(c_code: &str, out_bin: &str, march_native: bool) -> Result<(
     fs::write(&c_path, c_code).map_err(|e| format!("failed to write C file: {}", e))?;
     let cc = find_c_compiler();
     let mut cmd = Command::new(cc);
-    cmd.args(&["-std=gnu11", "-O3"]);
+    cmd.args(&["-std=gnu11", "-O3", "-ffp-contract=off", "-fno-fast-math"]);
     if march_native {
         cmd.arg("-march=native");
     }
@@ -238,7 +238,7 @@ fn compile_c_to_cdylib(c_code: &str, out_so: &str) -> Result<(), String> {
     fs::write(&c_path, c_code).map_err(|e| format!("failed to write C file: {}", e))?;
     let cc = find_c_compiler();
     let mut cmd = Command::new(cc);
-    cmd.args(&["-std=gnu11", "-O3", "-ffp-contract=off", "-shared", "-fPIC", "-pthread", &c_path, "-o", out_so, "-lm"]);
+    cmd.args(&["-std=gnu11", "-O3", "-ffp-contract=off", "-fno-fast-math", "-shared", "-fPIC", "-pthread", &c_path, "-o", out_so, "-lm"]);
     let status = cmd
         .status()
         .map_err(|e| format!("failed to invoke {}: {}", cc, e))?;
@@ -537,15 +537,19 @@ fn main() {
                 Ok(t) => t,
                 Err(e) => { eprintln!("error reading {}: {}", witness_path, e); process::exit(1); }
             };
-            let parsed_mod = if let Some(sp) = flag_value(&args, "--source") {
+            let (parsed_mod, raw_src) = if let Some(sp) = flag_value(&args, "--source") {
                 let src = load_vxl_source(&sp);
                 let (toks, _) = vexil_lexer::tokenize(&src);
                 let (m, _) = vexil_parser::parse(&toks);
-                Some(m)
+                (Some(m), Some(src))
             } else {
-                None
+                (None, None)
             };
-            match vexil_verify::kernel::kernel_check_witness(&wtext, parsed_mod.as_ref()) {
+            match vexil_verify::kernel::kernel_check_witness_with_source(
+                &wtext,
+                parsed_mod.as_ref(),
+                raw_src.as_deref().map(|s| s.as_bytes()),
+            ) {
                 Ok(rep) => {
                     let axs: Vec<String> = rep.axioms.iter().map(|a| format!("\"{}\"", a)).collect();
                     println!(
@@ -554,7 +558,11 @@ fn main() {
                     );
                 }
                 Err(e) => {
-                    eprintln!("{{\"kernel\":\"vexil-kernel-1.0\",\"valid\":false,\"error\":\"{}\"}}", e.replace('\"', "'"));
+                    eprintln!(
+                        "{{\"kernel\":\"{}\",\"valid\":false,\"error\":\"{}\"}}",
+                        vexil_verify::kernel::KERNEL_VERSION,
+                        e.replace('\"', "'")
+                    );
                     process::exit(1);
                 }
             }
@@ -576,7 +584,7 @@ fn main() {
             let src = load_vxl_source(&vxl_path);
             let (toks, _) = vexil_lexer::tokenize(&src);
             let (raw_mod, _) = vexil_parser::parse(&toks);
-            let rep = match vexil_verify::kernel::kernel_check_witness(&wtext, Some(&raw_mod)) {
+            let rep = match vexil_verify::kernel::kernel_check_witness_with_source(&wtext, Some(&raw_mod), Some(src.as_bytes())) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("REFUSING paper-export: kernel check failed: {}", e);

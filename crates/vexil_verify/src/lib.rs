@@ -2028,7 +2028,8 @@ mod tests {
         let sealed = kernel::seal_witness_json(body).expect("seal");
         let rep = kernel::kernel_check_witness(&sealed, None).expect("kernel must accept valid witness");
         assert_eq!(rep.steps.len(), 3);
-        assert_eq!(rep.kernel_version, "vexil-kernel-1.1");
+        assert_eq!(rep.kernel_version, kernel::KERNEL_VERSION);
+        assert_eq!(kernel::KERNEL_VERSION, "vexil-kernel-1.2");
 
         // Forgery 1: tamper single digit in claimed_r_e (breaks hash)
         let tampered = sealed.replace(r#""claimed_r_e":0.15"#, r#""claimed_r_e":0.99"#);
@@ -2059,5 +2060,66 @@ mod tests {
         // Lean 4 export check
         let lean = kernel::render_lean4_crosscheck(&rep);
         assert!(lean.contains("theorem power_balance") && lean.contains(":= by decide"));
+    }
+
+    #[test]
+    fn v321_krawczyk_ad_verification_and_tamper_rejection() {
+        // f(x) = x^2 - 2 on X = m + [-r, r], m = sqrt(2), r = 1e-6, Y = 1/(2m)
+        let vxl_src = b"module sqrt2_root\nfn f(x: f64) -> f64 { return x * x - 2.0; }\n";
+        let src_hash = sha256_hex(vxl_src);
+        let m = 1.4142135623730951_f64;
+        let y_inv = 1.0 / (2.0 * m);
+
+        // 1. Valid witness with kernel-derived AD (no J_X_dags supplied) + valid source_sha256
+        let body_no_j = format!(
+            r#"{{"schema":"vexil.proof_witness.v1","title":"Krawczyk AD Test","module_sha256":"0000000000000000000000000000000000000000000000000000000000000000","source_sha256":"{}","axioms":["ieee754_round_nearest_even","taylor_remainder_bound"],"steps":[{{"id":"K1","rule":"KrawczykRootWitness","n":1,"m":[{:.17}],"X":[[1.414212,1.414215]],"Y":[[{:.17}]],"f_m_dags":[[{{"op":"arg","i":0}},{{"op":"mul","a":0,"b":0}},{{"op":"const","v":2.0}},{{"op":"sub","a":1,"b":2}}]]}}]}}"#,
+            src_hash, m, y_inv
+        );
+        let sealed_no_j = kernel::seal_witness_json(&body_no_j).unwrap();
+        let rep = kernel::kernel_check_witness_with_source(&sealed_no_j, None, Some(vxl_src))
+            .expect("valid AD Krawczyk witness with matching source_sha256 must pass");
+        assert_eq!(rep.steps.len(), 1);
+        assert!(rep.steps[0].summary.contains("strictly subset int(X)"));
+
+        // 2. Valid witness with matching user-supplied J_X_dags = [[2*x]]
+        let body_good_j = format!(
+            r#"{{"schema":"vexil.proof_witness.v1","title":"Krawczyk AD Match Test","module_sha256":"0000000000000000000000000000000000000000000000000000000000000000","source_sha256":"{}","axioms":["ieee754_round_nearest_even","taylor_remainder_bound"],"steps":[{{"id":"K1","rule":"KrawczykRootWitness","n":1,"m":[{:.17}],"X":[[1.414212,1.414215]],"Y":[[{:.17}]],"f_m_dags":[[{{"op":"arg","i":0}},{{"op":"mul","a":0,"b":0}},{{"op":"const","v":2.0}},{{"op":"sub","a":1,"b":2}}]],"J_X_dags":[[[{{"op":"const","v":2.0}},{{"op":"arg","i":0}},{{"op":"mul","a":0,"b":1}}]]]}}]}}"#,
+            src_hash, m, y_inv
+        );
+        let sealed_good_j = kernel::seal_witness_json(&body_good_j).unwrap();
+        kernel::kernel_check_witness_with_source(&sealed_good_j, None, Some(vxl_src))
+            .expect("matching J_X_dags must pass");
+
+        // 3. NEGATIVE: tampered J_X_dags = [[const 10.0]] (bogus Jacobian that disagrees with df/dx = 2x)
+        let body_tampered_j = format!(
+            r#"{{"schema":"vexil.proof_witness.v1","title":"Krawczyk Tampered J","module_sha256":"0000000000000000000000000000000000000000000000000000000000000000","source_sha256":"{}","axioms":["ieee754_round_nearest_even","taylor_remainder_bound"],"steps":[{{"id":"K1","rule":"KrawczykRootWitness","n":1,"m":[{:.17}],"X":[[1.414212,1.414215]],"Y":[[{:.17}]],"f_m_dags":[[{{"op":"arg","i":0}},{{"op":"mul","a":0,"b":0}},{{"op":"const","v":2.0}},{{"op":"sub","a":1,"b":2}}]],"J_X_dags":[[[{{"op":"const","v":10.0}}]]]}}]}}"#,
+            src_hash, m, y_inv
+        );
+        let sealed_tampered_j = kernel::seal_witness_json(&body_tampered_j).unwrap();
+        let err_j = kernel::kernel_check_witness_with_source(&sealed_tampered_j, None, Some(vxl_src)).unwrap_err();
+        assert!(err_j.contains("J_X_dags") && err_j.contains("contradicts"), "unexpected J tamper err: {}", err_j);
+
+        // 4. NEGATIVE: mismatched .vxl source bytes
+        let other_src = b"module sqrt2_root\nfn f(x: f64) -> f64 { return x * x - 3.0; }\n";
+        let err_src = kernel::kernel_check_witness_with_source(&sealed_no_j, None, Some(other_src)).unwrap_err();
+        assert!(err_src.contains("source_sha256 mismatch"), "unexpected src mismatch err: {}", err_src);
+
+        // 5. NEGATIVE: Krawczyk witness missing source_sha256 when --source is provided
+        let body_no_hash = format!(
+            r#"{{"schema":"vexil.proof_witness.v1","title":"Krawczyk No Source Hash","module_sha256":"0000000000000000000000000000000000000000000000000000000000000000","axioms":["ieee754_round_nearest_even","taylor_remainder_bound"],"steps":[{{"id":"K1","rule":"KrawczykRootWitness","n":1,"m":[{:.17}],"X":[[1.414212,1.414215]],"Y":[[{:.17}]],"f_m_dags":[[{{"op":"arg","i":0}},{{"op":"mul","a":0,"b":0}},{{"op":"const","v":2.0}},{{"op":"sub","a":1,"b":2}}]]}}]}}"#,
+            m, y_inv
+        );
+        let sealed_no_hash = kernel::seal_witness_json(&body_no_hash).unwrap();
+        let err_missing = kernel::kernel_check_witness_with_source(&sealed_no_hash, None, Some(vxl_src)).unwrap_err();
+        assert!(err_missing.contains("requires `source_sha256`"), "unexpected missing hash err: {}", err_missing);
+    }
+
+    #[test]
+    fn v321_zero_libm_transcendental_intervals_soundness() {
+        // Verify sin, cos, exp intervals over subnormals, zero, pi/2, negative, and large arguments
+        let body = r#"{"schema":"vexil.proof_witness.v1","title":"Zero-libm Transcendental Bounds","module_sha256":"0000000000000000000000000000000000000000000000000000000000000000","axioms":["ieee754_round_nearest_even","taylor_remainder_bound"],"steps":[{"id":"T1","rule":"IntervalEnclosureWitness","dag":[{"op":"var","lo":0.0,"hi":1e-310},{"op":"sin","a":0}],"claimed_lo":-1e-15,"claimed_hi":1e-15},{"id":"T2","rule":"IntervalEnclosureWitness","dag":[{"op":"var","lo":1.5707963267948966,"hi":1.5707963267948966},{"op":"cos","a":0}],"claimed_lo":-1e-12,"claimed_hi":1e-12},{"id":"T3","rule":"IntervalEnclosureWitness","dag":[{"op":"var","lo":1000000.0,"hi":1000000.1},{"op":"sin","a":0}],"claimed_lo":-1.0,"claimed_hi":1.0},{"id":"T4","rule":"IntervalEnclosureWitness","dag":[{"op":"var","lo":-1.0,"hi":1.0},{"op":"exp","a":0}],"claimed_lo":0.36,"claimed_hi":2.72},{"id":"T5","rule":"IntervalEnclosureWitness","dag":[{"op":"var","lo":-800.0,"hi":-750.0},{"op":"exp","a":0}],"claimed_lo":0.0,"claimed_hi":1e-300}]}"#;
+        let sealed = kernel::seal_witness_json(body).unwrap();
+        let rep = kernel::kernel_check_witness(&sealed, None).expect("zero-libm transcendental bounds must pass");
+        assert_eq!(rep.steps.len(), 5);
     }
 }
