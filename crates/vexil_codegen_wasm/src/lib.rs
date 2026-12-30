@@ -574,6 +574,8 @@ struct HelperNeeds {
     need_write_fd: bool,
     need_print_int: bool,
     need_assert_fail: bool,
+    need_sin: bool,
+    need_fb_alloc: bool,
 }
 
 impl HelperNeeds {
@@ -639,6 +641,10 @@ impl HelperNeeds {
         {
             self.needs_memory = true;
         }
+        if self.need_fb_alloc {
+            self.need_alloc = true;
+            self.needs_memory = true;
+        }
         if self.uses_strings || self.uses_structs || self.uses_heap {
             self.needs_memory = true;
             self.need_alloc = true;
@@ -672,6 +678,8 @@ struct HelperIndices {
     str_to_int: Option<u32>,
     int_to_str: Option<u32>,
     float_to_str: Option<u32>,
+    sin: Option<u32>,
+    fb_alloc: Option<u32>,
     list_new: Option<u32>,
     alloc_buf: Option<u32>,
     free_buf: Option<u32>,
@@ -731,9 +739,9 @@ impl ScopeTypes {
 
 fn builtin_ret_ty(callee: &str) -> Option<WasmVal> {
     match callee {
-        "str_len" | "len" | "float_to_int" | "now_ms" | "arg_count" => Some(WasmVal::I64),
+        "str_len" | "len" | "float_to_int" | "now_ms" | "arg_count" | "fb_alloc" | "fb_get_px" => Some(WasmVal::I64),
         "arg_get" | "env_get" => Some(WasmVal::Option(Box::new(WasmVal::Str))),
-        "int_to_float" => Some(WasmVal::F64),
+        "int_to_float" | "sqrt" | "fabs" | "ceil" | "floor" | "fmin" | "fmax" | "sin" | "cos" => Some(WasmVal::F64),
         "str_concat" | "str_slice" | "str_trim" | "int_to_str" | "float_to_str" => {
             Some(WasmVal::Str)
         }
@@ -749,7 +757,7 @@ fn builtin_ret_ty(callee: &str) -> Option<WasmVal> {
             Box::new(WasmVal::I64),
             Box::new(WasmVal::Str),
         )),
-        "println" | "print" | "eprintln" | "eprint" | "assert" | "exit" => Some(WasmVal::Void),
+        "println" | "print" | "eprintln" | "eprint" | "assert" | "exit" | "fb_set_px" => Some(WasmVal::Void),
         _ => None,
     }
 }
@@ -1220,9 +1228,19 @@ fn expr_supported(
                         && infer_expr_val(&args[0], scopes, fn_ret_tys, tables) == Some(WasmVal::Str)
                         && expr_supported(&args[0], scopes, allowed_fns, fn_ret_tys, tables, ret_val, allow_io)
                 }
-                "int_to_str" | "int_to_float" | "float_to_int" | "float_to_str" | "assert" => {
-                    args.len() == 1
-                }
+                "int_to_str"
+                | "int_to_float"
+                | "float_to_int"
+                | "float_to_str"
+                | "assert"
+                | "sqrt"
+                | "fabs"
+                | "ceil"
+                | "floor"
+                | "sin"
+                | "cos" => args.len() == 1,
+                "fmin" | "fmax" | "fb_alloc" | "fb_get_px" => args.len() == 2,
+                "fb_set_px" => args.len() == 3,
                 "Some" | "Ok" | "Err" => args.len() == 1,
                 "None" => args.is_empty(),
                 "is_some" | "is_none" => {
@@ -1931,6 +1949,16 @@ fn scan_expr_needs(
                     needs.uses_strings = true;
                     needs.need_float_to_str = true;
                 }
+                "sin" | "cos" => {
+                    needs.need_sin = true;
+                }
+                "fb_alloc" => {
+                    needs.uses_heap = true;
+                    needs.need_fb_alloc = true;
+                }
+                "fb_set_px" | "fb_get_px" => {
+                    needs.needs_memory = true;
+                }
                 "now_ms" => {
                     needs.uses_wasi_clock = true;
                 }
@@ -2551,6 +2579,18 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
         next_fn_idx += 1;
         helper_plan.push(("float_to_str", ty));
     }
+    if needs.need_sin {
+        let ty = types.intern(vec![0x7c], vec![0x7c]);
+        helpers.sin = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("sin", ty));
+    }
+    if needs.need_fb_alloc {
+        let ty = types.intern(vec![0x7e, 0x7e], vec![0x7e]);
+        helpers.fb_alloc = Some(next_fn_idx);
+        next_fn_idx += 1;
+        helper_plan.push(("fb_alloc", ty));
+    }
     if needs.need_list_new {
         let ty = types.intern(vec![0x7f], vec![0x7f]);
         helpers.list_new = Some(next_fn_idx);
@@ -2664,6 +2704,8 @@ pub fn emit_wasm_with_target(m: &Module, requested: WasmTarget) -> Result<Vec<u8
             "str_to_int" => build_helper_str_to_int(helpers.alloc.unwrap(), &pool),
             "int_to_str" => build_helper_int_to_str(helpers.alloc.unwrap()),
             "float_to_str" => build_helper_float_to_str(helpers.alloc.unwrap(), &pool),
+            "sin" => build_helper_sin(),
+            "fb_alloc" => build_helper_fb_alloc(helpers.alloc.unwrap()),
             "list_new" => build_helper_list_new(helpers.alloc.unwrap()),
             "alloc_buf" => build_helper_alloc_buf(helpers.alloc.unwrap()),
             "free_buf" => build_helper_free_buf(),
@@ -4044,6 +4086,145 @@ fn build_helper_float_to_str(alloc_idx: u32, pool: &StringPool) -> Vec<u8> {
 
 /// Unified `__vxl_write_fd(fd: i32, s: i64, with_nl: i32) -> ()` via WASI `fd_write`
 /// with short-write retry loop and errno check ([F09]).
+
+/// Zero-import pure-WASM `sin(f64) -> f64` using `f64.nearest` range reduction
+/// onto `[-pi/2, pi/2]` and an 11th-order Horner polynomial (max error < 6e-8).
+fn build_helper_sin() -> Vec<u8> {
+    // param 0: x (f64)
+    // locals: 1 = r (f64), 2 = x2 (f64)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(2, &mut b);
+    b.push(0x7c); // 2 f64 locals
+
+    const TAU: f64 = 6.283185307179586476925286766559_f64;
+    const INV_TAU: f64 = 0.15915494309189533576888376337251_f64;
+    const PI: f64 = 3.1415926535897932384626433832795_f64;
+    const HALF_PI: f64 = 1.5707963267948966192313216916398_f64;
+
+    // r = x - f64.nearest(x * INV_TAU) * TAU
+    emit_local_get(0, &mut b);
+    emit_local_get(0, &mut b);
+    emit_f64_const(INV_TAU, &mut b);
+    b.push(0xa2); // f64.mul
+    b.push(0x9e); // f64.nearest
+    emit_f64_const(TAU, &mut b);
+    b.push(0xa2); // f64.mul
+    b.push(0xa1); // f64.sub
+    emit_local_set(1, &mut b);
+
+    // if r > HALF_PI { r = PI - r }
+    emit_local_get(1, &mut b);
+    emit_f64_const(HALF_PI, &mut b);
+    b.push(0x64); // f64.gt
+    b.push(0x04); // if
+    b.push(0x40); // void
+    emit_f64_const(PI, &mut b);
+    emit_local_get(1, &mut b);
+    b.push(0xa1); // f64.sub
+    emit_local_set(1, &mut b);
+    b.push(0x05); // else
+    // if r < -HALF_PI { r = -PI - r }
+    emit_local_get(1, &mut b);
+    emit_f64_const(-HALF_PI, &mut b);
+    b.push(0x63); // f64.lt
+    b.push(0x04); // if
+    b.push(0x40); // void
+    emit_f64_const(-PI, &mut b);
+    emit_local_get(1, &mut b);
+    b.push(0xa1); // f64.sub
+    emit_local_set(1, &mut b);
+    b.push(0x0b); // end inner if
+    b.push(0x0b); // end outer if
+
+    // x2 = r * r
+    emit_local_get(1, &mut b);
+    emit_local_get(1, &mut b);
+    b.push(0xa2); // f64.mul
+    emit_local_set(2, &mut b);
+
+    // Horner: r * (1 + x2 * (-1/6 + x2 * (1/120 + x2 * (-1/5040 + x2 * (1/362880 + x2 * (-1/39916800))))))
+    emit_local_get(1, &mut b);
+    emit_f64_const(1.0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_f64_const(-1.0 / 6.0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_f64_const(1.0 / 120.0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_f64_const(-1.0 / 5040.0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_f64_const(1.0 / 362880.0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_f64_const(-1.0 / 39916800.0, &mut b);
+    emit_local_get(2, &mut b);
+    emit_f64_const(1.0 / 6227020800.0, &mut b);
+    b.push(0xa2); // f64.mul
+    b.push(0xa0); // f64.add
+    b.push(0xa2); // f64.mul
+    b.push(0xa0); // f64.add
+    b.push(0xa2); // f64.mul
+    b.push(0xa0); // f64.add
+    b.push(0xa2); // f64.mul
+    b.push(0xa0); // f64.add
+    b.push(0xa2); // f64.mul
+    b.push(0xa0); // f64.add
+    b.push(0xa2); // f64.mul
+    b.push(0xa0); // f64.add
+    b.push(0xa2); // f64.mul (r * poly)
+    b.push(0x0b); // end
+    b
+}
+
+/// Zero-copy linear-memory RGBA framebuffer allocator: `fb_alloc(w: i64, h: i64) -> i64`
+/// Returns the raw linear-memory byte pointer (zero-extended to i64) so JS can construct
+/// `new Uint8ClampedArray(wasm.memory.buffer, Number(ptr), w * h * 4)` directly.
+fn build_helper_fb_alloc(alloc_idx: u32) -> Vec<u8> {
+    // param 0: w (i64), param 1: h (i64)
+    // locals: 2 = bytes (i32)
+    let mut b = Vec::new();
+    encode_u32_leb(1, &mut b);
+    encode_u32_leb(1, &mut b);
+    b.push(0x7f); // 1 i32 local
+
+    // guard: if w <= 0 || h <= 0 || w > 8192 || h > 8192 { return 0; }
+    emit_local_get(0, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x55); // i64.le_s
+    emit_local_get(1, &mut b);
+    emit_i64_const(0, &mut b);
+    b.push(0x55); // i64.le_s
+    b.push(0x72); // i32.or
+    emit_local_get(0, &mut b);
+    emit_i64_const(8192, &mut b);
+    b.push(0x54); // i64.gt_s
+    b.push(0x72); // i32.or
+    emit_local_get(1, &mut b);
+    emit_i64_const(8192, &mut b);
+    b.push(0x54); // i64.gt_s
+    b.push(0x72); // i32.or
+    b.push(0x04); // if
+    b.push(0x40); // void
+    emit_i64_const(0, &mut b);
+    b.push(0x0f); // return
+    b.push(0x0b); // end
+
+    // bytes = ((w as i32) * (h as i32)) << 2
+    emit_local_get(0, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    emit_local_get(1, &mut b);
+    b.push(0xa7); // i32.wrap_i64
+    b.push(0x6c); // i32.mul
+    emit_i32_const(2, &mut b);
+    b.push(0x74); // i32.shl
+    emit_local_set(2, &mut b);
+
+    emit_local_get(2, &mut b);
+    emit_call(alloc_idx, &mut b);
+    b.push(0xad); // i64.extend_i32_u
+    b.push(0x0b); // end
+    b
+}
+
 fn build_helper_write_fd(fd_write_idx: u32) -> Vec<u8> {
     // params: 0=fd(i32), 1=s(i64), 2=with_nl(i32)
     // locals: 3=ptr(i32), 4=rem(i32), 5=nw(i32)
@@ -7211,6 +7392,72 @@ impl FuncEmitter {
                         helpers.float_to_str.ok_or("missing float_to_str helper")?,
                         &mut self.ops,
                     );
+                }
+                "sqrt" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0x9f); // f64.sqrt
+                }
+                "fabs" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0x99); // f64.abs
+                }
+                "ceil" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0x9b); // f64.ceil
+                }
+                "floor" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0x9c); // f64.floor
+                }
+                "fmin" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa4); // f64.min
+                }
+                "fmax" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa5); // f64.max
+                }
+                "sin" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(helpers.sin.ok_or("missing sin helper")?, &mut self.ops);
+                }
+                "cos" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_f64_const(std::f64::consts::FRAC_PI_2, &mut self.ops);
+                    self.ops.push(0xa0); // f64.add
+                    emit_call(helpers.sin.ok_or("missing sin helper")?, &mut self.ops);
+                }
+                "fb_alloc" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    emit_call(helpers.fb_alloc.ok_or("missing fb_alloc helper")?, &mut self.ops);
+                }
+                "fb_set_px" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa7); // i32.wrap_i64 (fb base ptr)
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa7); // i32.wrap_i64 (pixel idx)
+                    emit_i32_const(2, &mut self.ops);
+                    self.ops.push(0x74); // i32.shl (* 4 bytes)
+                    self.ops.push(0x6a); // i32.add
+                    self.emit_expr(&args[2], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa7); // i32.wrap_i64 (packed 0xAABBGGRR)
+                    self.ops.push(0x36); // i32.store
+                    emit_memarg(2, 0, &mut self.ops);
+                }
+                "fb_get_px" => {
+                    self.emit_expr(&args[0], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa7); // i32.wrap_i64
+                    self.emit_expr(&args[1], fn_indices, fn_ret_tys, tables, helpers, pool)?;
+                    self.ops.push(0xa7); // i32.wrap_i64
+                    emit_i32_const(2, &mut self.ops);
+                    self.ops.push(0x74); // i32.shl
+                    self.ops.push(0x6a); // i32.add
+                    self.ops.push(0x28); // i32.load
+                    emit_memarg(2, 0, &mut self.ops);
+                    self.ops.push(0xad); // i64.extend_i32_u
                 }
                 "now_ms" => {
                     let clk = helpers.clock_time_get.ok_or("missing clock_time_get import")?;

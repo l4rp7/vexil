@@ -944,6 +944,48 @@ fn eval_expr_rt(
                 return Err(EvalErr::Unsupported);
             }
 
+            if matches!(callee.as_str(), "sin" | "cos" | "sqrt" | "floor" | "ceil" | "fabs") && args.len() == 1 {
+                if let ReplVal::Float(x) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    let y = match callee.as_str() {
+                        "sin" => x.sin(),
+                        "cos" => x.cos(),
+                        "sqrt" => x.sqrt(),
+                        "floor" => x.floor(),
+                        "ceil" => x.ceil(),
+                        "fabs" => x.abs(),
+                        _ => unreachable!(),
+                    };
+                    return Ok(ReplVal::Float(y));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if matches!(callee.as_str(), "fmin" | "fmax" | "pow") && args.len() == 2 {
+                if let (ReplVal::Float(a), ReplVal::Float(b)) = (
+                    eval_expr_rt(m, &args[0], env, fuel, printed)?,
+                    eval_expr_rt(m, &args[1], env, fuel, printed)?,
+                ) {
+                    let y = match callee.as_str() {
+                        "fmin" => a.min(b),
+                        "fmax" => a.max(b),
+                        "pow" => a.powf(b),
+                        _ => unreachable!(),
+                    };
+                    return Ok(ReplVal::Float(y));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "int_to_float" && args.len() == 1 {
+                if let ReplVal::Int(n) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return Ok(ReplVal::Float(n as f64));
+                }
+                return Err(EvalErr::Unsupported);
+            }
+            if callee == "float_to_int" && args.len() == 1 {
+                if let ReplVal::Float(x) = eval_expr_rt(m, &args[0], env, fuel, printed)? {
+                    return Ok(ReplVal::Int(x as i64));
+                }
+                return Err(EvalErr::Unsupported);
+            }
             if callee == "now_ms" && args.is_empty() {
                 let ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

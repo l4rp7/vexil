@@ -1352,4 +1352,103 @@ fn main() @[io, clock, fs] -> int {
         assert!(raw_ppm.starts_with(b"P6\n2 2\n255\n"));
         assert_eq!(raw_ppm.len(), 23);
     }
+
+    #[test]
+    fn w5_v21_wasm_math_fb_and_repl_parity() {
+        let code = r#"
+fn render_demo(w: int, h: int, angle: float) -> int {
+    let fb: int = fb_alloc(w, h);
+    let s: float = sin(angle);
+    let c: float = cos(angle);
+    let r: int = float_to_int(floor(fabs(s) * 255.0 + 0.5));
+    let g: int = float_to_int(ceil(fmin(fmax(c, 0.0), 1.0) * 100.0));
+    let b: int = float_to_int(sqrt(625.0));
+    let rgba: int = 4278190080 + b * 65536 + g * 256 + r;
+    fb_set_px(fb, 0, rgba);
+    fb_set_px(fb, 1, 4294901760);
+    return fb;
+}
+fn read_px(fb: int, idx: int) -> int {
+    return fb_get_px(fb, idx);
+}
+fn test_sin(x: float) -> float {
+    return sin(x);
+}
+fn test_cos(x: float) -> float {
+    return cos(x);
+}
+"#;
+        let (toks, lex_e) = vexil_lexer::tokenize(code);
+        assert!(lex_e.is_empty(), "lex errs: {:?}", lex_e);
+        let (mut m, parse_e) = vexil_parser::parse(&toks);
+        assert!(parse_e.is_empty(), "parse errs: {:?}", parse_e);
+        let res = vexil_typeck::check_module(&m);
+        assert!(res.diagnostics.is_empty(), "typeck errs: {:?}", res.diagnostics);
+        let _decs = vexil_ir::optimize_module(&mut m, vexil_ir::OptPolicyMode::Deterministic);
+        let wasm_res = vexil_codegen_wasm::emit_wasm_with_target(
+            &m,
+            vexil_codegen_wasm::WasmTarget::Standalone,
+        )
+        .expect("standalone WASM codegen failed");
+        assert!(wasm_res.len() < 4096, "standalone WASM too big: {}", wasm_res.len());
+
+        let wasm_path = "/tmp/w5_v21_test.wasm";
+        std::fs::write(wasm_path, &wasm_res).unwrap();
+        let js = r#"
+const fs = require('fs');
+const bytes = fs.readFileSync('/tmp/w5_v21_test.wasm');
+const mod = new WebAssembly.Module(bytes);
+const imports = WebAssembly.Module.imports(mod);
+if (imports.length !== 0) {
+  console.error('Expected 0 imports, got', imports);
+  process.exit(1);
+}
+const inst = new WebAssembly.Instance(mod, {});
+const ex = inst.exports;
+const fb = ex.render_demo(4n, 4n, 1.5707963267948966);
+const p0 = ex.read_px(fb, 0n);
+const p1 = ex.read_px(fb, 1n);
+const mem = new Uint8ClampedArray(ex.memory.buffer, Number(fb), 8);
+const s1 = ex.test_sin(1.5707963267948966);
+const s2 = ex.test_sin(-10.0);
+const c1 = ex.test_cos(0.0);
+const c2 = ex.test_cos(3.141592653589793);
+const err = Math.max(
+  Math.abs(s1 - 1.0),
+  Math.abs(s2 - Math.sin(-10.0)),
+  Math.abs(c1 - 1.0),
+  Math.abs(c2 - (-1.0))
+);
+if (err > 1e-6) {
+  console.error('Trig error too high:', err, {s1, s2, c1, c2});
+  process.exit(2);
+}
+console.log([
+  Number(p0),
+  Number(p1),
+  mem[0], mem[1], mem[2], mem[3],
+  mem[4], mem[5], mem[6], mem[7]
+].join(','));
+"#;
+        let out = std::process::Command::new("node")
+            .args(&["-e", js])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "node standalone WASM failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // angle = pi/2 -> sin=1.0 -> r=255, cos~0 -> g=0, sqrt(625)=25 -> b=25, a=255
+        // pixel 1 = 0xFFFF0000 -> R=0, G=0, B=255, A=255
+        assert_eq!(line, "4279828735,4294901760,255,0,25,255,0,0,255,255");
+
+        // REPL math parity check
+        let mut repl = vexil_repl::ReplSession::new();
+        let r1 = repl.eval_line("float_to_int(sqrt(81.0) + floor(2.9) + ceil(1.1) + fabs(-3.0))");
+        assert!(r1.text.contains("16"), "REPL math unexpected: {:?}", r1);
+        let r2 = repl.eval_line("float_to_int(fmin(5.0, 2.0) + fmax(1.0, 4.0) + pow(2.0, 3.0))");
+        assert!(r2.text.contains("14"), "REPL math2 unexpected: {:?}", r2);
+    }
 }
