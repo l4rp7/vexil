@@ -30,9 +30,9 @@ def _is_strict_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def _validate_num_list(xs, min_len):
-    if not isinstance(xs, list) or len(xs) < min_len:
-        raise ValueError(f"expected list with length >= {min_len}")
+def _validate_num_list(xs, min_len, max_len=4096):
+    if not isinstance(xs, list) or len(xs) < min_len or len(xs) > max_len:
+        raise ValueError(f"expected list with length in {min_len}..={max_len}")
     out = []
     for item in xs:
         if not _is_finite_num(item):
@@ -145,8 +145,8 @@ def _tool_rdkit_desc(args):
     if not isinstance(args, list) or len(args) != 1 or not isinstance(args[0], str):
         raise ValueError("chem.rdkit.desc expects [smiles_str]")
     smiles = args[0].strip()
-    if not smiles:
-        raise ValueError("SMILES string must not be empty")
+    if not smiles or len(smiles) > 1024:
+        raise ValueError("SMILES string must be non-empty and <= 1024 chars")
     try:
         from rdkit import Chem  # type: ignore
         from rdkit.Chem import Descriptors  # type: ignore
@@ -181,7 +181,10 @@ def _emit(obj):
 
 
 def main():
-    raw = sys.stdin.read()
+    raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        _emit({"ok": False, "error": "stdin payload exceeds 4 MiB limit"})
+        return 1
     if not raw.strip():
         _emit({"ok": False, "error": "empty stdin"})
         return 1
@@ -200,11 +203,12 @@ def main():
     fn = _DISPATCH.get(tool)
     if fn is None:
         _emit({"ok": False, "error": f"unknown tool: {tool}"})
-        return 0
+        return 1
     try:
         _emit(fn(req.get("args")))
     except ValueError as exc:
         _emit({"ok": False, "error": str(exc)})
+        return 1
     return 0
 
 

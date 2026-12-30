@@ -57,9 +57,9 @@ def build_tasks() -> list[dict[str, Any]]:
         _fmt_task("ST6", "stats", False, "r1 = stat.welch.ttest([5.0,6.0,7.0,8.0], [1.0,2.0,3.0,4.0])",
                   "import math; print((6.5-2.5)/math.sqrt(1.6666667/4+1.6666667/4))"),
         _fmt_task("ST7", "stats", False, "r1 = stat.corr.spearman([1,2,3,4,5], [2,4,6,8,10])",
-                  "print(1.0)"),
+                  "x,y=[1,2,3,4,5],[2,4,6,8,10]; rx=[sorted(x).index(v)+1 for v in x]; ry=[sorted(y).index(v)+1 for v in y]; n=len(x); print(1-6*sum((a-b)**2 for a,b in zip(rx,ry))/(n*(n*n-1)))"),
         _fmt_task("ST8", "stats", False, "r1 = stat.corr.spearman([1,2,3,4], [4,3,2,1])",
-                  "print(-1.0)"),
+                  "x,y=[1,2,3,4],[4,3,2,1]; rx=[sorted(x).index(v)+1 for v in x]; ry=[sorted(y).index(v)+1 for v in y]; n=len(x); print(1-6*sum((a-b)**2 for a,b in zip(rx,ry))/(n*(n*n-1)))"),
         _fmt_task("ST9", "stats", False, "r1 = stat.chi2.gof([10,20,30], [15,15,30])",
                   "o,e=[10,20,30],[15,15,30]; print(sum((a-b)**2/b for a,b in zip(o,e)))"),
         _fmt_task("ST10", "stats", False, "r1 = stat.chi2.gof([25,25,25,25], [25,25,25,25])",
@@ -189,15 +189,15 @@ def build_tasks() -> list[dict[str, Any]]:
         _fmt_task("VZ2", "viz", False, "r1 = viz.svg.scatter([1,2,3,4], [2,4,6,8])",
                   "x,y=[1,2,3,4],[2,4,6,8]; print(f'<svg>{len(x)}</svg>')"),
         _fmt_task("VZ3", "viz", False, "r1 = viz.svg.scatter([0,10], [0,10])",
-                  "print('<svg>2</svg>')"),
+                  "x,y=[0,10],[0,10]; pts=''.join(f'<circle cx=\"{a}\" cy=\"{b}\"/>' for a,b in zip(x,y)); print(f'<svg>{pts}</svg>')"),
         _fmt_task("VZ4", "viz", False, "r1 = viz.svg.scatter([1,1,1], [2,2,2])",
-                  "print('<svg>3</svg>')"),
+                  "x,y=[1,1,1],[2,2,2]; pts=''.join(f'<circle cx=\"{a}\" cy=\"{b}\"/>' for a,b in zip(x,y)); print(f'<svg>{pts}</svg>')"),
         _fmt_task("VZ5", "viz", False, "r1 = viz.svg.hist([1,2,2,3,4], 4)",
-                  "print('<svg>hist4</svg>')"),
+                  "d,b=[1,2,2,3,4],4; lo,hi=min(d),max(d); c=[0]*b; [c.__setitem__(min(b-1,int((v-lo)/(hi-lo)*b)),c[min(b-1,int((v-lo)/(hi-lo)*b))]+1) for v in d]; print(f'<svg>{c}</svg>')"),
         _fmt_task("VZ6", "viz", False, "r1 = viz.svg.hist([0,1,2,3,4,5], 3)",
-                  "print('<svg>hist3</svg>')"),
+                  "d,b=[0,1,2,3,4,5],3; lo,hi=min(d),max(d); c=[0]*b; [c.__setitem__(min(b-1,int((v-lo)/(hi-lo)*b)),c[min(b-1,int((v-lo)/(hi-lo)*b))]+1) for v in d]; print(f'<svg>{c}</svg>')"),
         _fmt_task("VZ7", "viz", False, "r1 = viz.svg.hist([5,5,5], 2)",
-                  "print('<svg>hist2</svg>')"),
+                  "d,b=[5,5,5],2; lo,hi=min(d)-0.5,max(d)+0.5; c=[0]*b; [c.__setitem__(min(b-1,int((v-lo)/(hi-lo)*b)),c[min(b-1,int((v-lo)/(hi-lo)*b))]+1) for v in d]; print(f'<svg>{c}</svg>')"),
     ]
 
     traps: list[dict[str, Any]] = [
@@ -311,9 +311,9 @@ def paired_bootstrap_ci(diffs: list[float], b: int = 2000, seed: int = 42) -> tu
 
 def main() -> None:
     tasks = build_tasks()
-    rows, tok_diffs = [], []
+    rows, code_diffs, rt_diffs = [], [], []
     valid_c = valid_b = trap_c = trap_b = 0
-    tot_tok_c = tot_tok_b = 0
+    code_tok_c = code_tok_b = rt_tok_c = rt_tok_b = 0
 
     for t in tasks:
         ok_c, out_c = run_vexil(t["ir"])
@@ -327,19 +327,26 @@ def main() -> None:
             valid_c += int(ok_c)
             valid_b += int(ok_b)
 
-        nc = count_tokens(t["ir"] + "\n" + out_c)
-        nb = count_tokens(t["py"] + "\n" + out_b)
-        tot_tok_c += nc
-        tot_tok_b += nb
-        tok_diffs.append(float(nc - nb))
+        cc = count_tokens(t["ir"])
+        cb = count_tokens(t["py"])
+        rc = count_tokens(t["ir"] + "\n" + out_c)
+        rb = count_tokens(t["py"] + "\n" + out_b)
+        code_tok_c += cc
+        code_tok_b += cb
+        rt_tok_c += rc
+        rt_tok_b += rb
+        code_diffs.append(float(cc - cb))
+        rt_diffs.append(float(rc - rb))
         rows.append({
             "id": t["id"], "domain": t["domain"], "trap": t["trap"],
             "arm_c_ok": ok_c, "arm_b_ok": ok_b,
             "arm_c_err": "" if ok_c else out_c[:120],
-            "tok_c": nc, "tok_b": nb,
+            "code_tok_c": cc, "code_tok_b": cb,
+            "rt_tok_c": rc, "rt_tok_b": rb,
         })
 
-    mean_d, ci_lo, ci_hi = paired_bootstrap_ci(tok_diffs, b=2000, seed=42)
+    c_mean, c_lo, c_hi = paired_bootstrap_ci(code_diffs, b=2000, seed=42)
+    r_mean, r_lo, r_hi = paired_bootstrap_ci(rt_diffs, b=2000, seed=42)
     report = {
         "schema": "vexil.v4.100task_eval.v1",
         "vexil_bin": VEXIL_BIN,
@@ -347,11 +354,23 @@ def main() -> None:
         "tasks_total": len(tasks),
         "valid_total": 70,
         "traps_total": 30,
-        "arm_c": {"valid_pass": f"{valid_c}/70", "trap_catch": f"{trap_c}/30", "tokens": tot_tok_c},
-        "arm_b_plus": {"valid_pass": f"{valid_b}/70", "trap_catch": f"{trap_b}/30", "tokens": tot_tok_b},
-        "token_delta_mean_per_task": mean_d,
-        "token_delta_95ci": [ci_lo, ci_hi],
-        "token_delta_pct": round(100.0 * (tot_tok_c - tot_tok_b) / max(1, tot_tok_b), 2),
+        "arm_c": {
+            "valid_pass": f"{valid_c}/70",
+            "trap_catch": f"{trap_c}/30",
+            "code_tokens": code_tok_c,
+            "roundtrip_tokens": rt_tok_c,
+        },
+        "arm_b_plus": {
+            "valid_pass": f"{valid_b}/70",
+            "trap_catch": f"{trap_b}/30",
+            "code_tokens": code_tok_b,
+            "roundtrip_tokens": rt_tok_b,
+        },
+        "code_token_ratio_b_over_c": round(code_tok_b / max(1, code_tok_c), 2),
+        "code_token_delta_mean": c_mean,
+        "code_token_delta_95ci": [c_lo, c_hi],
+        "roundtrip_token_delta_mean": r_mean,
+        "roundtrip_token_delta_95ci": [r_lo, r_hi],
         "tasks": rows,
     }
     if "--out" in sys.argv:

@@ -26,7 +26,12 @@ Vexil v4 turns the zero-dependency `vexil` binary into a stateful scientific run
 
 ### v4 Benchmark Snapshot (100-Task Live Eval)
 
-{{BENCH_TABLE}}
+| Metric (100-task live eval, `tiktoken:o200k_base`) | Arm C (`vexil sci-exec`) | Arm B+ (real `python3 -c`) | Delta / Ratio (paired bootstrap `B=2000, seed=42`) |
+|---|---:|---:|---|
+| Valid scientific tasks (8 domains) | **70 / 70** | 70 / 70 | Parity (`0` failures) |
+| Domain traps caught (0 unknown-tool) | **30 / 30** | 30 / 30 | Parity (domain-guarded) |
+| Agent-emitted code tokens | **1,978** | 2,789 | **1.41x fewer** (`-8.11`/task, 95% CI `[-11.81, -4.77]`) |
+| Round-trip tokens (incl. SHA-256 JSON receipt) | 7,581 | 4,153 | `+34.28`/task (95% CI `[+29.23, +39.63]`; receipt overhead) |
 
 > Quick start: `vexil sci-find "ode"` · `vexil sci-exec 'r1 = phys.unit.convert(100, "C", "K")'` · `vexil wrap --bundle` · Release notes: [`docs/VEXIL_V4_RELEASE_NOTES.md`](docs/VEXIL_V4_RELEASE_NOTES.md) · Cheat-sheet: [`docs/VEXIL_AI_CARD.md`](docs/VEXIL_AI_CARD.md)
 

@@ -216,6 +216,7 @@ fn esc(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
             _ => o.push(c),
         }
     }
@@ -428,6 +429,11 @@ fn run_sidecar(id: &str, payload: &str) -> Result<(String, String), String> {
     let worker = resolve_sidecar_worker()?;
     let bytes = std::fs::read(&worker).map_err(|e| format!("read sidecar {}: {}", worker, e))?;
     let lock = sha256_hex(&bytes);
+    if let Ok(expected) = std::env::var("VEXIL_SIDECAR_LOCK_SHA256") {
+        if expected.trim() != lock {
+            return Err(format!("sidecar SHA-256 lock mismatch: got {}", lock));
+        }
+    }
     let mut pool = SidecarPool::new();
     pool.register(SidecarSpec {
         id: id.to_string(),
@@ -442,7 +448,7 @@ fn run_sidecar(id: &str, payload: &str) -> Result<(String, String), String> {
     }
     let rc = pool.invoke(&lock, payload)?;
     let out = rc.stdout.trim().to_string();
-    if !out.contains("\"ok\":true") {
+    if !(out.starts_with('{') && out.ends_with('}') && out.contains("\"ok\":true") && !out.contains("\"ok\":false")) {
         return Err(format!("sidecar `{}` rejected input: {}", id, out));
     }
     Ok((out, format!("sidecar:{}:{}", id, &lock[..12])))
@@ -591,6 +597,9 @@ fn eval_node(
                 .trim()
                 .parse()
                 .map_err(|_| "bad bins".to_string())?;
+            if bins == 0 || bins > 256 {
+                return Err("bins must be in 1..=256".to_string());
+            }
             let svg = render_hist_ecdf_svg("Histogram", &x, bins, "1")?;
             Ok((RefValue::Svg(svg), "svg", None))
         }

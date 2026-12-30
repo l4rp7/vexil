@@ -52,7 +52,7 @@ pub fn exec_sig_snr_db(sig: &[f64], noise: &[f64]) -> Result<f64, String> {
     if !p_sig.is_finite() || !p_noise.is_finite() || p_sig <= 0.0 || p_noise <= 0.0 {
         return Err("signal and noise power must be finite and > 0".into());
     }
-    check_finite_out(10.0 * (p_sig / p_noise).log10(), "snr_db")
+    check_finite_out(10.0 * (p_sig.log10() - p_noise.log10()), "snr_db")
 }
 
 pub fn exec_sig_fir(x: &[f64], h: &[f64]) -> Result<Vec<f64>, String> {
@@ -117,7 +117,7 @@ pub fn exec_clim_co2_forcing(c_ppm: f64, c0_ppm: f64) -> Result<f64, String> {
     if !c_ppm.is_finite() || !c0_ppm.is_finite() || c_ppm <= 0.0 || c0_ppm <= 0.0 {
         return Err("require finite c_ppm > 0 and c0_ppm > 0".into());
     }
-    check_finite_out(5.35 * (c_ppm / c0_ppm).ln(), "co2_forcing")
+    check_finite_out(5.35 * (c_ppm.ln() - c0_ppm.ln()), "co2_forcing")
 }
 
 pub fn exec_mat_young(stress_pa: f64, strain: f64) -> Result<f64, String> {

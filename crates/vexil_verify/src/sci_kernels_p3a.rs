@@ -78,7 +78,7 @@ pub fn exec_phys_coulomb(q1_c: f64, q2_c: f64, r_m: f64) -> Result<f64, String> 
     if !q1_c.is_finite() || !q2_c.is_finite() || !r_m.is_finite() || r_m <= 0.0 {
         return Err("require finite q1, q2 and r>0".into());
     }
-    fin(K_E * q1_c * q2_c / (r_m * r_m))
+    fin((K_E * (q1_c / r_m)) * (q2_c / r_m))
 }
 
 pub fn exec_phys_carnot(t_hot_k: f64, t_cold_k: f64) -> Result<f64, String> {
@@ -136,6 +136,7 @@ pub fn exec_chem_nernst(e0_v: f64, n_elec: f64, q_rxn: f64) -> Result<f64, Strin
         || !n_elec.is_finite()
         || !q_rxn.is_finite()
         || n_elec < 1.0
+        || n_elec > 1000.0
         || n_elec.fract() != 0.0
         || q_rxn <= 0.0
     {
@@ -174,7 +175,11 @@ pub fn exec_bio_mm_kinetics(s_conc: f64, vmax: f64, km: f64) -> Result<f64, Stri
     {
         return Err("require finite S>=0, Vmax>0, Km>0".into());
     }
-    fin(vmax * s_conc / (km + s_conc))
+    if s_conc > km {
+        fin(vmax / (1.0 + km / s_conc))
+    } else {
+        fin(vmax * s_conc / (km + s_conc))
+    }
 }
 
 #[cfg(test)]
