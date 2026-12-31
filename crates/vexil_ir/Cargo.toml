@@ -1,6 +1,6 @@
 [package]
 name = "vexil_ir"
-version = "4.4.0"
+version = "4.4.1"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "SSA intermediate representation and deterministic optimization passes for Vexil (.vxl)"
@@ -13,4 +13,4 @@ keywords = ["vexil", "ssa", "ir", "compiler", "optimization"]
 categories = ["compilers"]
 
 [dependencies]
-vexil_ast = { version = "4.4.0", path = "../vexil_ast" }
+vexil_ast = { version = "4.4.1", path = "../vexil_ast" }

@@ -1145,6 +1145,7 @@ fn eval_node(
                 witness_filename: wname,
                 source_filename: None,
                 lean_filename: None,
+                output_filename: None,
             };
             let (doc, _rep) = crate::preprint::generate_preprint_from_files(wp, None, None, &opts)?;
             Ok((RefValue::Text(doc), "text", None))

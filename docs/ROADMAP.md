@@ -1,6 +1,6 @@
 # Vexil Roadmap & Feature-Freeze Governance (`v4.4+`)
 
-## Current Baseline (`v4.4.0`)
+## Current Baseline (`v4.4.1`)
 - **Core Compiler & Runtime**: 13 zero-external-crate Rust workspace crates (`MSRV 1.63.0`, `RUSTFLAGS="-D warnings"` clean, `237/237` tests PASS).
 - **Scientific Catalog**: 51 native `[R]`-tier Rust kernels + 12 `[S]`-tier Python sidecars = **63 unique executable tools** (`--receipt-mode full|compact`).
 - **Verification**: Tier 1 interval/sign div-by-zero checks, Tier 3 boundary fuzzing, and frozen `vexil-kernel-1.2` narrow witness checker.

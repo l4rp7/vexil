@@ -1,6 +1,6 @@
 [package]
 name = "vexil_repl"
-version = "4.4.0"
+version = "4.4.1"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Interactive REPL and structured diagnostics runner for Vexil (.vxl)"
@@ -21,8 +21,8 @@ name = "vexil-repl"
 path = "src/main.rs"
 
 [dependencies]
-vexil_lexer = { version = "4.4.0", path = "../vexil_lexer" }
-vexil_ast = { version = "4.4.0", path = "../vexil_ast" }
-vexil_parser = { version = "4.4.0", path = "../vexil_parser" }
-vexil_typeck = { version = "4.4.0", path = "../vexil_typeck" }
-vexil_verify = { version = "4.4.0", path = "../vexil_verify" }
+vexil_lexer = { version = "4.4.1", path = "../vexil_lexer" }
+vexil_ast = { version = "4.4.1", path = "../vexil_ast" }
+vexil_parser = { version = "4.4.1", path = "../vexil_parser" }
+vexil_typeck = { version = "4.4.1", path = "../vexil_typeck" }
+vexil_verify = { version = "4.4.1", path = "../vexil_verify" }

@@ -29,7 +29,7 @@ USAGE:
   vexil mcp     [--print-config | --full-tools] (Local MCP stdio server: 2-tool scientific default)
   vexil sci-find <query> [--k <n>]          (Search 64-tool scientific catalog)
   vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--format tex|md] [-o <out>]
-  vexil preprint --check <paper.tex|paper.md> (Verify VEXIL-VERIFIED block SHA-256 integrity)
+  vexil preprint --check <paper.tex|paper.md> [--witness <w.json> [--source <.vxl>] [--lean <.lean>]]
   vexil sci-exec <ir> [--dry-run] [--compact | --receipt-mode full|compact]
   vexil wrap     [--bundle <dir>] [--domain <d>] [--name <n>] [--apptainer]
   vexil wrap-verify <bundle_dir>            (Verify SHA-256 integrity of a wrapped bundle)
@@ -621,7 +621,10 @@ fn main() {
             if args.iter().any(|a| a == "--help" || a == "-h") {
                 println!("Usage:");
                 println!("  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--title <t>] [--author <a>] [--orcid <id>] [--format tex|md] [-o <out>]");
-                println!("  vexil preprint --check <paper.tex|paper.md>");
+                println!("  vexil preprint --check <paper.tex|paper.md> [--witness <witness.json> [--source <file.vxl>] [--lean <file.lean>]]");
+                println!("");
+                println!("Note: Standalone `--check` checks accidental edits against the inline SHA-256 marker.");
+                println!("      Pass `--witness` to re-verify against vexil-kernel-1.2 and catch forged hashes.");
                 process::exit(0);
             }
             if let Some(check_path) = flag_value(&args, "--check") {
@@ -629,14 +632,39 @@ fn main() {
                     Ok(t) => t,
                     Err(e) => { eprintln!("error reading {}: {}", check_path, e); process::exit(1); }
                 };
-                match preprint::verify_preprint_integrity(&text) {
-                    Ok(sha) => {
-                        println!("{{\"valid\":true,\"file\":\"{}\",\"verified_block_sha256\":\"{}\"}}", check_path, sha);
-                        process::exit(0);
+                if let Some(wp_str) = flag_value(&args, "--witness") {
+                    let source_path = flag_value(&args, "--source").map(Path::new);
+                    let lean_path = flag_value(&args, "--lean").map(Path::new);
+                    let out_base = Path::new(&check_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_string());
+                    match preprint::verify_preprint_against_witness(
+                        &text,
+                        Path::new(&wp_str),
+                        source_path,
+                        lean_path,
+                        out_base,
+                    ) {
+                        Ok(sha) => {
+                            println!("{{\"valid\":true,\"mode\":\"witness_verified\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\"}}", check_path, sha);
+                            process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("{{\"valid\":false,\"mode\":\"witness_verified\",\"file\":\"{}\",\"error\":\"{}\"}}", check_path, e.replace('"', "'"));
+                            process::exit(1);
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("{{\"valid\":false,\"file\":\"{}\",\"error\":\"{}\"}}", check_path, e.replace('"', "'"));
-                        process::exit(1);
+                } else {
+                    match preprint::verify_preprint_integrity(&text) {
+                        Ok((sha, _fmt)) => {
+                            println!("{{\"valid\":true,\"mode\":\"inline_drift_check\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\",\"note\":\"pass --witness for cryptographic re-verification against vexil-kernel-1.2\"}}", check_path, sha);
+                            process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("{{\"valid\":false,\"mode\":\"inline_drift_check\",\"file\":\"{}\",\"error\":\"{}\"}}", check_path, e.replace('"', "'"));
+                            process::exit(1);
+                        }
                     }
                 }
             }
@@ -649,6 +677,7 @@ fn main() {
             };
             let source_path = flag_value(&args, "--source");
             let lean_path = flag_value(&args, "--lean");
+            let out_flag = flag_value(&args, "-o").or_else(|| flag_value(&args, "--out"));
             let format = match flag_value(&args, "--format") {
                 Some("md") | Some("markdown") => preprint::PreprintFormat::Md,
                 _ => preprint::PreprintFormat::Tex,
@@ -662,6 +691,7 @@ fn main() {
                 witness_filename: wp.file_name().and_then(|n| n.to_str()).unwrap_or(&witness_path).to_string(),
                 source_filename: source_path.map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()),
                 lean_filename: lean_path.map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()),
+                output_filename: out_flag.map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()),
             };
             match preprint::generate_preprint_from_files(
                 wp,
@@ -670,7 +700,7 @@ fn main() {
                 &opts,
             ) {
                 Ok((doc, rep)) => {
-                    if let Some(out_path) = flag_value(&args, "-o").or_else(|| flag_value(&args, "--out")) {
+                    if let Some(out_path) = out_flag {
                         if let Err(e) = fs::write(&out_path, &doc) {
                             eprintln!("error writing {}: {}", out_path, e);
                             process::exit(1);

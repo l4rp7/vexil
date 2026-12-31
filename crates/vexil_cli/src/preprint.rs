@@ -1,10 +1,19 @@
-//! Deterministic, tamper-evident arXiv-ready preprint generator (`vexil preprint`).
+//! Deterministic, tamper-evident base-preprint scaffold generator (`vexil preprint`).
 //!
-//! Zero external crates. Runs `vexil-kernel-1.2` verification BEFORE emitting any
-//! preprint, splices every checked rule, bound, axiom, and SHA-256 hash mechanically
-//! from the verified `KernelReport`, and seals the verified block with a SHA-256
-//! integrity marker so authors can freely edit narrative prose and prove with
-//! `vexil preprint --check <paper.tex|paper.md>` that no verified number was altered.
+//! Zero external crates. Runs `vexil-kernel-1.2` verification BEFORE emitting a
+//! base preprint scaffold (LaTeX `.tex` or Markdown `.md`), splices every checked
+//! rule, bound, axiom, Lean 4 audit, and SHA-256 hash deterministically inside a
+//! sealed `VEXIL-VERIFIED` block, and surrounds it with clean human/AI-editable
+//! narrative sections so an author or AI model can turn the scaffold into a
+//! publication-ready paper without risking hallucinated or altered numbers.
+//!
+//! Verification modes:
+//! - `vexil preprint --check <paper.tex|paper.md>` (standalone): accidental-edit /
+//!   drift check against the inline SHA-256 marker (does NOT defend against someone
+//!   who edits both a number and the inline comment).
+//! - `vexil preprint --check <paper.tex|paper.md> --witness <witness.json> [--source <.vxl>] [--lean <.lean>]`:
+//!   cryptographically binds the `VEXIL-VERIFIED` block to a freshly re-verified
+//!   `vexil-kernel-1.2` run on the witness.
 
 use std::fs;
 use std::path::Path;
@@ -35,6 +44,7 @@ pub struct PreprintOptions {
     pub witness_filename: String,
     pub source_filename: Option<String>,
     pub lean_filename: Option<String>,
+    pub output_filename: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,12 +56,99 @@ pub struct LeanAudit {
     pub custom_axiom_count: usize,
 }
 
+/// Strip Lean 4 line comments (`-- ...`), nested block comments (`/- ... -/`),
+/// and string literals (`"..."` with backslash escapes) while preserving newlines
+/// so keyword counts never trigger false positives on header docstrings or comments.
+pub fn strip_lean_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+
+        if block_depth > 0 {
+            if b == b'/' && next == b'-' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'-' && next == b'/' {
+                block_depth -= 1;
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if next == b'\n' {
+                    out.push('\n');
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                out.push(' ');
+            } else if b == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'-' && next == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == b'-' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        // Preserve UTF-8 scalar values cleanly
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
+    let stripped = strip_lean_comments_and_strings(text);
     let mut theorem_count = 0usize;
     let mut sorry_count = 0usize;
     let mut custom_axiom_count = 0usize;
-    for raw in text.lines() {
-        let line = raw.split("--").next().unwrap_or("").trim();
+    for raw in stripped.lines() {
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
@@ -59,13 +156,19 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
             || line.starts_with("lemma ")
             || line.starts_with("private theorem ")
             || line.starts_with("private lemma ")
+            || line.starts_with("protected theorem ")
+            || line.starts_with("protected lemma ")
         {
             theorem_count += 1;
         }
-        if line.starts_with("axiom ") || line.contains(" axiom ") {
+        let tokens: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.first() == Some(&"axiom") {
             custom_axiom_count += 1;
         }
-        for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        for tok in tokens {
             if tok == "sorry" || tok == "admit" {
                 sorry_count += 1;
             }
@@ -100,8 +203,79 @@ fn latex_escape(s: &str) -> String {
     out
 }
 
+/// Escape text for LaTeX while converting paired Markdown inline backticks (`code`)
+/// into breakable `\texttt{...}` spans so identifiers never render as stray open quotes
+/// or cause `Overfull \hbox` overflows.
+fn latex_escape_with_backticks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let parts: Vec<&str> = s.split('`').collect();
+    if parts.len() == 1 || parts.len() % 2 == 0 {
+        return latex_escape_breakable(s);
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if idx % 2 == 1 {
+            out.push_str("\\texttt{");
+            out.push_str(&latex_escape_breakable(part));
+            out.push('}');
+        } else {
+            out.push_str(&latex_escape(part));
+        }
+    }
+    out
+}
+
+/// Escape LaTeX and insert `\allowbreak{}` after underscores, slashes, hyphens, and dots
+/// so long snake_case identifiers and rule names wrap gracefully inside `p{...}` table cells.
+fn latex_escape_breakable(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 24);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '&' => out.push_str("\\&"),
+            '%' => out.push_str("\\%"),
+            '$' => out.push_str("\\$"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_\\allowbreak{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            '.' => out.push_str(".\\allowbreak{}"),
+            '/' => out.push_str("/\\allowbreak{}"),
+            '-' => out.push_str("-\\allowbreak{}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Format a 64-character hex SHA-256 hash so pdflatex can break it cleanly every 8 chars
+/// with zero `Overfull \hbox` warnings and zero extra TeX packages.
+fn latex_wrap_hash(h: &str) -> String {
+    let mut out = String::with_capacity(h.len() + 128);
+    out.push_str("\\texttt{");
+    for (i, ch) in h.chars().enumerate() {
+        if i > 0 && i % 8 == 0 {
+            out.push_str("\\allowbreak{}");
+        }
+        out.push(ch);
+    }
+    out.push('}');
+    out
+}
+
 fn md_escape_cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
+}
+
+fn effective_output_filename(opts: &PreprintOptions) -> String {
+    match &opts.output_filename {
+        Some(f) if !f.trim().is_empty() => f.clone(),
+        _ => match opts.format {
+            PreprintFormat::Tex => "paper.tex".to_string(),
+            PreprintFormat::Md => "paper.md".to_string(),
+        },
+    }
 }
 
 pub fn generate_preprint_from_files(
@@ -131,10 +305,12 @@ pub fn generate_preprint_from_files(
     let lean_audit = if let Some(lp) = lean_path {
         let ltext = fs::read_to_string(lp)
             .map_err(|e| format!("failed to read Lean file `{}`: {}", lp.display(), e))?;
-        let fname = opts
-            .lean_filename
-            .clone()
-            .unwrap_or_else(|| lp.file_name().and_then(|n| n.to_str()).unwrap_or("proof.lean").to_string());
+        let fname = opts.lean_filename.clone().unwrap_or_else(|| {
+            lp.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("proof.lean")
+                .to_string()
+        });
         Some(audit_lean_source(&fname, &ltext))
     } else {
         None
@@ -155,13 +331,112 @@ pub fn render_preprint(
     }
 }
 
+fn build_verified_tex_block(
+    report: &KernelReport,
+    lean: Option<&LeanAudit>,
+    opts: &PreprintOptions,
+) -> String {
+    let out_name = effective_output_filename(opts);
+    let mut verified_block = String::new();
+    verified_block.push_str("\\section{Verified Certificates \\& Kernel Audit}\n");
+    verified_block.push_str(&format!(
+        "All {} numerical and algebraic checks below were independently verified by \\texttt{{{}}} \
+         (witness SHA-256: {}).\n\n",
+        report.steps.len(),
+        latex_escape(report.kernel_version),
+        latex_wrap_hash(&report.witness_sha256),
+    ));
+
+    verified_block.push_str("{\\footnotesize\n");
+    verified_block.push_str("\\setlength{\\tabcolsep}{4pt}\n");
+    verified_block.push_str("\\begin{longtable}{@{}p{0.21\\textwidth}p{0.26\\textwidth}p{0.49\\textwidth}@{}}\n");
+    verified_block.push_str("\\toprule\n");
+    verified_block.push_str("\\textbf{Step ID} & \\textbf{Rule} & \\textbf{Verified Certificate Summary} \\\\\n");
+    verified_block.push_str("\\midrule\n");
+    verified_block.push_str("\\endhead\n");
+    verified_block.push_str("\\bottomrule\n");
+    verified_block.push_str("\\caption{Machine-verified certificate table spliced deterministically from the witness by \\texttt{vexil preprint}.}\n");
+    verified_block.push_str("\\endfoot\n");
+    for st in &report.steps {
+        verified_block.push_str(&format!(
+            "\\raggedright\\texttt{{{}}} & \\raggedright\\texttt{{{}}} & \\raggedright\\arraybackslash {} \\\\\n",
+            latex_escape_breakable(&st.id),
+            latex_escape_breakable(&st.rule),
+            latex_escape_with_backticks(&st.summary),
+        ));
+    }
+    verified_block.push_str("\\end{longtable}\n");
+    verified_block.push_str("}\n\n");
+
+    verified_block.push_str("\\section{Trusted Computing Base (TCB) \\& Rigor Scope}\n");
+    verified_block.push_str("\\begin{itemize}\n");
+    verified_block.push_str(&format!(
+        "  \\item \\textbf{{Numerical / Interval Kernel}}: \\texttt{{{}}} (pure-Rust, zero external crates, outward-rounded IEEE-754 interval arithmetic without FMA). Not itself formally verified in Lean 4.\n",
+        latex_escape(report.kernel_version)
+    ));
+    if !report.module_sha256.is_empty() {
+        verified_block.push_str(&format!(
+            "  \\item \\textbf{{Source Module AST SHA-256}}: {}.\n",
+            latex_wrap_hash(&report.module_sha256)
+        ));
+    }
+    if report.axioms.is_empty() {
+        verified_block.push_str("  \\item \\textbf{External / Opaque Axioms}: 0 (all steps checked natively).\n");
+    } else {
+        let joined = report
+            .axioms
+            .iter()
+            .map(|a| format!("\\texttt{{{}}}", latex_escape_breakable(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        verified_block.push_str(&format!(
+            "  \\item \\textbf{{External / Opaque Axioms ({})}}: {}.\n",
+            report.axioms.len(),
+            joined
+        ));
+    }
+    if let Some(la) = lean {
+        verified_block.push_str(&format!(
+            "  \\item \\textbf{{Lean 4 Formal Stage}}: \\texttt{{{}}} ({} theorems/lemmas, {} \\texttt{{sorry}}/\\texttt{{admit}}, {} custom axioms; SHA-256 {}).\n",
+            latex_escape_breakable(&la.filename),
+            la.theorem_count,
+            la.sorry_count,
+            la.custom_axiom_count,
+            latex_wrap_hash(&la.sha256),
+        ));
+    } else {
+        verified_block.push_str("  \\item \\textbf{Lean 4 Formal Stage}: None attached to this preprint invocation.\n");
+    }
+    verified_block.push_str("\\end{itemize}\n\n");
+
+    let mut repro_kc = format!("vexil kernel-check {}", opts.witness_filename);
+    if let Some(sf) = &opts.source_filename {
+        repro_kc.push_str(&format!(" \\\n  --source {}", sf));
+    }
+    let mut repro_pp = format!("vexil preprint --check {} \\\n  --witness {}", out_name, opts.witness_filename);
+    if let Some(sf) = &opts.source_filename {
+        repro_pp.push_str(&format!(" \\\n  --source {}", sf));
+    }
+    if let Some(lf) = &opts.lean_filename {
+        repro_pp.push_str(&format!(" \\\n  --lean {}", lf));
+    }
+    verified_block.push_str("\\section{One-Command Independent Reproduction}\n");
+    verified_block.push_str("\\begin{verbatim}\n");
+    verified_block.push_str(&repro_kc);
+    verified_block.push('\n');
+    verified_block.push_str(&repro_pp);
+    verified_block.push('\n');
+    verified_block.push_str("\\end{verbatim}\n");
+    verified_block
+}
+
 fn render_tex(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOptions) -> String {
     let title = opts
         .title
         .as_deref()
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(if report.title.trim().is_empty() {
-            "Computer-Assisted Verification Preprint"
+            "Computer-Assisted Verification Base Preprint"
         } else {
             &report.title
         });
@@ -175,114 +450,51 @@ fn render_tex(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOp
         _ => latex_escape(&opts.author),
     };
 
-    let mut verified_block = String::new();
-    verified_block.push_str("\\section{Verified Certificates \\& Kernel Audit}\n");
-    verified_block.push_str(&format!(
-        "All numerical and algebraic checks below were independently verified by \\texttt{{{}}} \
-         ({} checked rules; witness SHA-256 \\texttt{{{}}}).\n\n",
-        latex_escape(report.kernel_version),
-        report.steps.len(),
-        latex_escape(&report.witness_sha256),
-    ));
-
-    verified_block.push_str("\\begin{table}[h]\n\\centering\n\\small\n");
-    verified_block.push_str("\\begin{tabular}{llp{7.8cm}}\n\\toprule\n");
-    verified_block.push_str("\\textbf{Step ID} & \\textbf{Rule} & \\textbf{Verified Certificate Summary} \\\\\n\\midrule\n");
-    for st in &report.steps {
-        verified_block.push_str(&format!(
-            "\\texttt{{{}}} & \\texttt{{{}}} & {} \\\\\n",
-            latex_escape(&st.id),
-            latex_escape(&st.rule),
-            latex_escape(&st.summary),
-        ));
-    }
-    verified_block.push_str("\\bottomrule\n\\end{tabular}\n");
-    verified_block.push_str("\\caption{Machine-verified certificate table spliced directly from the witness by \\texttt{vexil preprint}.}\n");
-    verified_block.push_str("\\end{table}\n\n");
-
-    verified_block.push_str("\\section{Trusted Computing Base (TCB) \\& Rigor Scope}\n");
-    verified_block.push_str("\\begin{itemize}\n");
-    verified_block.push_str(&format!(
-        "  \\item \\textbf{{Numerical / Interval Kernel}}: \\texttt{{{}}} (pure-Rust, zero external crates, outward-rounded IEEE-754 interval arithmetic without FMA). Not itself formally verified in Lean 4.\n",
-        latex_escape(report.kernel_version)
-    ));
-    if !report.module_sha256.is_empty() {
-        verified_block.push_str(&format!(
-            "  \\item \\textbf{{Source Module Binding}}: AST SHA-256 \\texttt{{{}}}.\n",
-            latex_escape(&report.module_sha256)
-        ));
-    }
-    if report.axioms.is_empty() {
-        verified_block.push_str("  \\item \\textbf{External / Opaque Axioms}: 0 (all steps checked natively).\n");
-    } else {
-        let joined = report
-            .axioms
-            .iter()
-            .map(|a| format!("\\texttt{{{}}}", latex_escape(a)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        verified_block.push_str(&format!(
-            "  \\item \\textbf{{External / Opaque Axioms ({})}}: {}.\n",
-            report.axioms.len(),
-            joined
-        ));
-    }
-    if let Some(la) = lean {
-        verified_block.push_str(&format!(
-            "  \\item \\textbf{{Lean 4 Formal Stage}}: \\texttt{{{}}} ({} theorems/lemmas, {} \\texttt{{sorry}}/\\texttt{{admit}}, {} custom axioms; SHA-256 \\texttt{{{}}}).\n",
-            latex_escape(&la.filename),
-            la.theorem_count,
-            la.sorry_count,
-            la.custom_axiom_count,
-            latex_escape(&la.sha256),
-        ));
-    } else {
-        verified_block.push_str("  \\item \\textbf{Lean 4 Formal Stage}: None attached to this preprint invocation.\n");
-    }
-    verified_block.push_str("\\end{itemize}\n\n");
-
-    let repro_cmd = match &opts.source_filename {
-        Some(sf) => format!(
-            "vexil kernel-check {} --source {}",
-            opts.witness_filename, sf
-        ),
-        None => format!("vexil kernel-check {}", opts.witness_filename),
-    };
-    verified_block.push_str("\\section{One-Command Independent Reproduction}\n");
-    verified_block.push_str("\\begin{verbatim}\n");
-    verified_block.push_str(&repro_cmd);
-    verified_block.push('\n');
-    verified_block.push_str("vexil preprint --check paper.tex\n");
-    verified_block.push_str("\\end{verbatim}\n");
-
+    let out_name = effective_output_filename(opts);
+    let verified_block = build_verified_tex_block(report, lean, opts);
     let block_hash = sha256_hex(verified_block.as_bytes());
 
     let mut out = String::new();
-    out.push_str("% Generated by `vexil preprint` (arXiv-ready LaTeX)\n");
-    out.push_str("% Edit prose freely outside the VEXIL-VERIFIED block, then run `vexil preprint --check <file>.tex`.\n");
+    out.push_str("% Verified BASE PREPRINT scaffold generated by `vexil preprint` (arXiv-ready LaTeX).\n");
+    out.push_str("% Intended workflow: an author or AI model expands the HUMAN/AI-EDITABLE sections\n");
+    out.push_str("% into a publication-ready manuscript while leaving the VEXIL-VERIFIED block untouched,\n");
+    out.push_str(&format!(
+        "% then verifies zero numerical drift via:\n%   vexil preprint --check {} --witness {}\n",
+        out_name, opts.witness_filename
+    ));
     out.push_str("\\documentclass[11pt]{article}\n");
-    out.push_str("\\usepackage[margin=1in]{geometry}\n");
-    out.push_str("\\usepackage{amsmath,amssymb,booktabs,hyperref}\n\n");
+    out.push_str("\\usepackage[margin=0.9in]{geometry}\n");
+    out.push_str("\\usepackage{amsmath,amssymb,array,booktabs,longtable,hyperref}\n\n");
     out.push_str(&format!("\\title{{{}}}\n", latex_escape(title)));
     out.push_str(&format!("\\author{{{}}}\n", author_line));
     out.push_str("\\date{\\today}\n\n");
     out.push_str("\\begin{document}\n\\maketitle\n\n");
 
-    out.push_str("% BEGIN HUMAN-EDITABLE: Abstract & Motivation\n");
+    out.push_str("% BEGIN AGENT-DRAFT-GUIDE (remove this comment block in final manuscript)\n");
+    out.push_str("% Instructions for AI co-authoring this base preprint into a publish-ready paper:\n");
+    out.push_str("%   1. Write crisp domain prose, theorems, derivations, figures, and bibliography OUTSIDE\n");
+    out.push_str("%      the VEXIL-VERIFIED block below.\n");
+    out.push_str("%   2. NEVER edit numbers, hashes, or axiom counts inside the VEXIL-VERIFIED block.\n");
+    out.push_str("%   3. Before publishing, run `vexil preprint --check <file>.tex --witness <witness.json>`.\n");
+    out.push_str("% END AGENT-DRAFT-GUIDE\n\n");
+
+    out.push_str("% BEGIN HUMAN-EDITABLE: Abstract, Problem Statement & Proof Narrative\n");
     out.push_str("\\begin{abstract}\n");
     out.push_str(&format!(
         "We present a computer-assisted verification of \\emph{{{}}}. \
          All {} certificate steps are independently checked by \\texttt{{{}}} \
-         (witness SHA-256 \\texttt{{{}}}). \
-         % TODO: Expand domain motivation and main theorem statement.\n",
+         (witness SHA-256 prefix \\texttt{{{}}}). \
+         % TODO: Replace with concise, publish-ready summary of the main theorem, method, and significance.\n",
         latex_escape(title),
         report.steps.len(),
         latex_escape(report.kernel_version),
         latex_escape(&report.witness_sha256[..16.min(report.witness_sha256.len())]),
     ));
     out.push_str("\\end{abstract}\n\n");
-    out.push_str("\\section{Problem Statement \\& Mathematical Model}\n");
-    out.push_str("% TODO: Describe the governing equations, parameter domain, and notation.\n\n");
+    out.push_str("\\section{Introduction \\& Mathematical Formulation}\n");
+    out.push_str("% TODO: State the governing equations, parameter regime, notation, and main theorem.\n\n");
+    out.push_str("\\section{Proof Strategy \\& Method}\n");
+    out.push_str("% TODO: Explain the analytical reduction, interval enclosure setup, and Lean 4 linkage.\n\n");
     out.push_str("% END HUMAN-EDITABLE\n\n");
 
     out.push_str(BEGIN_TEX);
@@ -294,29 +506,25 @@ fn render_tex(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOp
     out.push_str(&block_hash);
     out.push_str("\n\n");
 
-    out.push_str("% BEGIN HUMAN-EDITABLE: Limitations & Discussion\n");
+    out.push_str("% BEGIN HUMAN-EDITABLE: Discussion, Limitations & References\n");
     out.push_str("\\section{Limitations \\& Scope}\n");
     out.push_str(
-        "This preprint reports only the claims certified by the listed certificate steps and \
+        "This preprint claims only the statements certified by the listed certificate steps and \
          attached Lean 4 theorems (if any). It has not been externally peer-reviewed; \
          independent third-party reproduction via the commands above is explicitly invited.\n\n",
     );
+    out.push_str("% TODO: Add \\begin{thebibliography} or \\bibliography{...} citations.\n");
     out.push_str("% END HUMAN-EDITABLE\n\n");
     out.push_str("\\end{document}\n");
     out
 }
 
-fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOptions) -> String {
-    let title = opts
-        .title
-        .as_deref()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or(if report.title.trim().is_empty() {
-            "Computer-Assisted Verification Preprint"
-        } else {
-            &report.title
-        });
-
+fn build_verified_md_block(
+    report: &KernelReport,
+    lean: Option<&LeanAudit>,
+    opts: &PreprintOptions,
+) -> String {
+    let out_name = effective_output_filename(opts);
     let mut verified_block = String::new();
     verified_block.push_str("## Verified Certificates & Kernel Audit\n\n");
     verified_block.push_str(&format!(
@@ -326,7 +534,10 @@ fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOpt
     ));
     verified_block.push_str(&format!("- **Witness SHA-256**: `{}`\n", report.witness_sha256));
     if !report.module_sha256.is_empty() {
-        verified_block.push_str(&format!("- **Source Module AST SHA-256**: `{}`\n", report.module_sha256));
+        verified_block.push_str(&format!(
+            "- **Source Module AST SHA-256**: `{}`\n",
+            report.module_sha256
+        ));
     }
     if report.axioms.is_empty() {
         verified_block.push_str("- **External / Opaque Axioms**: `0` (all steps checked natively)\n");
@@ -362,8 +573,34 @@ fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOpt
         )),
         None => verified_block.push_str(&format!("vexil kernel-check {}\n", opts.witness_filename)),
     }
-    verified_block.push_str("vexil preprint --check paper.md\n```\n");
+    let mut repro_pp = format!(
+        "vexil preprint --check {} --witness {}",
+        out_name, opts.witness_filename
+    );
+    if let Some(sf) = &opts.source_filename {
+        repro_pp.push_str(&format!(" --source {}", sf));
+    }
+    if let Some(lf) = &opts.lean_filename {
+        repro_pp.push_str(&format!(" --lean {}", lf));
+    }
+    verified_block.push_str(&repro_pp);
+    verified_block.push_str("\n```\n");
+    verified_block
+}
 
+fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOptions) -> String {
+    let title = opts
+        .title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(if report.title.trim().is_empty() {
+            "Computer-Assisted Verification Base Preprint"
+        } else {
+            &report.title
+        });
+
+    let out_name = effective_output_filename(opts);
+    let verified_block = build_verified_md_block(report, lean, opts);
     let block_hash = sha256_hex(verified_block.as_bytes());
 
     let mut out = String::new();
@@ -376,16 +613,22 @@ fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOpt
             out.push_str(&format!("**Author**: {}\n\n", opts.author));
         }
     }
+    out.push_str("> **Base Preprint Scaffold** — Expand the narrative sections below (manually or with an AI model) while leaving the `VEXIL-VERIFIED` block untouched, then confirm integrity with:\n");
+    out.push_str(&format!(
+        "> `vexil preprint --check {} --witness {}`\n\n",
+        out_name, opts.witness_filename
+    ));
     out.push_str("## Abstract\n\n");
     out.push_str(&format!(
-        "Computer-assisted verification of **{}** ({} rules checked by `{}`). \
-         *(Edit this prose freely, then run `vexil preprint --check paper.md` to confirm all verified numbers remain intact.)*\n\n",
+        "Computer-assisted verification of **{}** ({} rules checked by `{}`). *(TODO: expand with main theorem, method, and significance.)*\n\n",
         title,
         report.steps.len(),
         report.kernel_version,
     ));
-    out.push_str("## Problem Statement & Mathematical Model\n\n");
-    out.push_str("*(TODO: Add governing equations, assumptions, and domain motivation.)*\n\n");
+    out.push_str("## Introduction & Mathematical Formulation\n\n");
+    out.push_str("*(TODO: Add governing equations, assumptions, notation, and domain motivation.)*\n\n");
+    out.push_str("## Proof Strategy & Method\n\n");
+    out.push_str("*(TODO: Explain the analytical reduction, interval bounds, and Lean 4 linkage.)*\n\n");
     out.push_str(BEGIN_MD);
     out.push('\n');
     out.push_str(&verified_block);
@@ -403,12 +646,14 @@ fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOpt
     out
 }
 
-/// Verify that the VEXIL-VERIFIED block inside a `.tex` or `.md` preprint has not been tampered with.
-pub fn verify_preprint_integrity(doc: &str) -> Result<String, String> {
+/// Standalone drift check: verifies that the `VEXIL-VERIFIED` block matches its inline
+/// SHA-256 marker. NOTE: This detects accidental edits only; use
+/// `verify_preprint_against_witness` for witness-bound cryptographic verification.
+pub fn verify_preprint_integrity(doc: &str) -> Result<(String, PreprintFormat), String> {
     if let Some((block, recorded)) = extract_sealed_block(doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "") {
         let actual = sha256_hex(block.as_bytes());
         if actual == recorded {
-            return Ok(actual);
+            return Ok((actual, PreprintFormat::Tex));
         }
         return Err(format!(
             "VEXIL-VERIFIED block tampered! expected SHA-256 {}, actual {}",
@@ -420,7 +665,7 @@ pub fn verify_preprint_integrity(doc: &str) -> Result<String, String> {
     {
         let actual = sha256_hex(block.as_bytes());
         if actual == recorded {
-            return Ok(actual);
+            return Ok((actual, PreprintFormat::Md));
         }
         return Err(format!(
             "VEXIL-VERIFIED block tampered! expected SHA-256 {}, actual {}",
@@ -430,6 +675,78 @@ pub fn verify_preprint_integrity(doc: &str) -> Result<String, String> {
     Err("no VEXIL-VERIFIED block and SHA-256 integrity marker found in document".to_string())
 }
 
+/// Witness-bound check: re-runs `vexil-kernel-1.2` on `<witness.json>` (plus optional
+/// `--source` / `--lean`), regenerates the exact expected `VEXIL-VERIFIED` block, and
+/// rejects if EITHER the block OR the inline SHA-256 marker disagrees with the kernel output.
+pub fn verify_preprint_against_witness(
+    doc: &str,
+    witness_path: &Path,
+    source_path: Option<&Path>,
+    lean_path: Option<&Path>,
+    output_filename: Option<String>,
+) -> Result<String, String> {
+    let (_inline_sha, fmt) = verify_preprint_integrity(doc)?;
+    let (actual_block, _) = match fmt {
+        PreprintFormat::Tex => extract_sealed_block(doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, ""),
+        PreprintFormat::Md => {
+            extract_sealed_block(doc, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD)
+        }
+    }
+    .ok_or_else(|| "no VEXIL-VERIFIED block found in document".to_string())?;
+
+    let wname = witness_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("witness.json")
+        .to_string();
+    let opts = PreprintOptions {
+        title: None,
+        author: String::new(),
+        orcid: None,
+        format: fmt,
+        witness_filename: wname,
+        source_filename: source_path.map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("source.vxl")
+                .to_string()
+        }),
+        lean_filename: lean_path.map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("proof.lean")
+                .to_string()
+        }),
+        output_filename,
+    };
+
+    let (regenerated_doc, _rep) =
+        generate_preprint_from_files(witness_path, source_path, lean_path, &opts)?;
+    let (expected_block, _) = match fmt {
+        PreprintFormat::Tex => {
+            extract_sealed_block(&regenerated_doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "")
+        }
+        PreprintFormat::Md => extract_sealed_block(
+            &regenerated_doc,
+            BEGIN_MD,
+            END_MD,
+            HASH_PREFIX_MD,
+            HASH_SUFFIX_MD,
+        ),
+    }
+    .ok_or_else(|| "internal error: regenerated block missing".to_string())?;
+
+    let expected_sha = sha256_hex(expected_block.as_bytes());
+    let actual_sha = sha256_hex(actual_block.as_bytes());
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "VEXIL-VERIFIED block does not match witness! expected SHA-256 {} from kernel re-check, found {}",
+            expected_sha, actual_sha
+        ));
+    }
+    Ok(expected_sha)
+}
+
 fn extract_sealed_block<'a>(
     doc: &'a str,
     begin: &str,
@@ -437,9 +754,15 @@ fn extract_sealed_block<'a>(
     hash_prefix: &str,
     hash_suffix: &str,
 ) -> Option<(&'a str, String)> {
-    let b_idx = doc.find(begin)?;
-    let after_begin = &doc[b_idx + begin.len()..];
-    let after_begin = after_begin.strip_prefix('\n').or_else(|| after_begin.strip_prefix("\r\n"))?;
+    let needle = format!("\n{}", begin);
+    let after_begin = if doc.starts_with(begin) {
+        let rest = &doc[begin.len()..];
+        rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n"))?
+    } else {
+        let b_idx = doc.find(&needle)?;
+        let rest = &doc[b_idx + needle.len()..];
+        rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n"))?
+    };
     let e_idx = after_begin.find(end)?;
     let block = &after_begin[..e_idx];
     let after_end = &after_begin[e_idx + end.len()..];
@@ -473,7 +796,7 @@ mod tests {
             steps: vec![CheckedStep {
                 id: "s1".to_string(),
                 rule: "krawczyk_1d".to_string(),
-                summary: "unique root in [1.4142, 1.4143] with contraction 0.01".to_string(),
+                summary: "unique root in [1.4142, 1.4143] with `sirs_pos_a`".to_string(),
                 lean_conservation: None,
                 lean_sylvester: None,
             }],
@@ -481,7 +804,27 @@ mod tests {
     }
 
     #[test]
-    fn tex_preprint_allows_prose_edits_and_catches_tamper() {
+    fn lean_audit_ignores_comments_nested_blocks_and_strings() {
+        let lean_src = r#"/-
+  Zero sorry, zero admit, zero axiom.
+  /- nested block comment mentioning sorry and admit -/
+-/
+-- Another comment: sorry
+theorem ok_thm : True := by
+  let _msg := "no sorry here either"
+  trivial
+"#;
+        let a = audit_lean_source("Test.lean", lean_src);
+        assert_eq!(a.theorem_count, 1);
+        assert_eq!(a.sorry_count, 0);
+        assert_eq!(a.custom_axiom_count, 0);
+
+        let bad_lean = "theorem bad : True := by sorry\n";
+        assert_eq!(audit_lean_source("Bad.lean", bad_lean).sorry_count, 1);
+    }
+
+    #[test]
+    fn tex_preprint_uses_longtable_backticks_and_custom_filename() {
         let rep = sample_report();
         let opts = PreprintOptions {
             title: None,
@@ -491,28 +834,27 @@ mod tests {
             witness_filename: "witness.json".to_string(),
             source_filename: Some("proof.vxl".to_string()),
             lean_filename: None,
+            output_filename: Some("my_custom.tex".to_string()),
         };
         let tex = render_preprint(&rep, None, &opts);
+        assert!(tex.contains("\\begin{longtable}"));
+        assert!(tex.contains("\\texttt{sirs\\_\\allowbreak{}pos\\_\\allowbreak{}a}"));
+        let b = tex.find("\n% BEGIN VEXIL-VERIFIED\n").unwrap(); let e = tex[b..].find("\n% END VEXIL-VERIFIED\n").unwrap() + b; let vb = &tex[b..e]; assert!(!vb.contains('`'));
+        assert!(tex.contains("vexil preprint --check my_custom.tex --witness witness.json"));
         assert!(verify_preprint_integrity(&tex).is_ok());
 
-        // Editing prose outside the VEXIL-VERIFIED block MUST still pass!
-        let edited_prose = tex.replace(
-            "% TODO: Describe the governing equations, parameter domain, and notation.",
-            "We consider $f(x) = x^2 - 2$ on $[1.4142, 1.4143]$.",
+        let edited = tex.replace(
+            "% TODO: State the governing equations, parameter regime, and notation.",
+            "We study $f(x) = x^2 - 2$.",
         );
-        assert!(verify_preprint_integrity(&edited_prose).is_ok());
-
-        // Altering 1 digit inside the verified block MUST fail!
-        let tampered = edited_prose.replace("1.4143", "1.4149");
-        assert!(verify_preprint_integrity(&tampered).is_err());
+        assert!(verify_preprint_integrity(&edited).is_ok());
+        assert!(verify_preprint_integrity(&edited.replace("1.4143", "1.4149")).is_err());
     }
 
     #[test]
     fn md_preprint_allows_prose_edits_and_catches_tamper() {
         let rep = sample_report();
         let lean = audit_lean_source("Proof.lean", "theorem root_ok : True := by trivial\n");
-        assert_eq!(lean.theorem_count, 1);
-        assert_eq!(lean.sorry_count, 0);
         let opts = PreprintOptions {
             title: Some("Custom Title".to_string()),
             author: "Shlok Bendkule".to_string(),
@@ -521,12 +863,12 @@ mod tests {
             witness_filename: "witness.json".to_string(),
             source_filename: None,
             lean_filename: Some("Proof.lean".to_string()),
+            output_filename: Some("draft.md".to_string()),
         };
         let md = render_preprint(&rep, Some(&lean), &opts);
         assert!(md.contains("1 theorems/lemmas, 0 `sorry`/`admit`"));
+        assert!(md.contains("vexil preprint --check draft.md --witness witness.json"));
         assert!(verify_preprint_integrity(&md).is_ok());
-
-        let tampered = md.replace("contraction 0.01", "contraction 0.00");
-        assert!(verify_preprint_integrity(&tampered).is_err());
+        assert!(verify_preprint_integrity(&md.replace("1.4143", "1.4149")).is_err());
     }
 }
