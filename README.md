@@ -1,4 +1,4 @@
-# Vexil (`.vxl`) — v4.3.1
+# Vexil (`.vxl`) — v4.4.0
 
 > **Disambiguation:** This is **Vexil (`.vxl`)**, a zero-dependency Rust compiler & scientific verification MCP server (`l4rp7/vexil`)—not to be confused with `vexil-lang/vexil`, the binary schema definition language.
 
@@ -6,7 +6,7 @@
 
 **Drop-in verified scientific & numerical execution for AI coding agents, backed by a zero-dependency pure-Rust compiler (13 crates on `crates.io`).**
 
-Instead of loading dozens of fragile tool schemas into an LLM context window or trusting unverified Python snippets, `vexil mcp` gives Claude Code, Cursor, and Codex **two core scientific tools** (`vexil_find` + `vexil_exec`) over a **63-tool catalog** (`51` native Rust kernels + `12` optional Python sidecar tools), returning compact, tamper-evident **SHA-256 execution receipts**.
+Instead of loading dozens of fragile tool schemas into an LLM context window or trusting unverified Python snippets, `vexil mcp` gives Claude Code, Cursor, and Codex **two core scientific tools** (`vexil_find` + `vexil_exec`) over a **64-tool catalog** (`52` native Rust kernels + `12` optional Python sidecar tools), returning compact, tamper-evident **SHA-256 execution receipts**.
 
 ---
 
@@ -15,7 +15,7 @@ Instead of loading dozens of fragile tool schemas into an LLM context window or 
 ### 1. Install (Prebuilt Binary or `cargo`)
 
 ```sh
-# Linux (x86_64) & macOS (Apple Silicon / Intel) — verifies SHA-256 before extracting
+# Linux (x86_64) & macOS (Apple Silicon; Intel falls back to cargo) — verifies SHA-256 before extracting
 curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh
 
 # Or install from crates.io (13 zero-dependency Rust crates)
@@ -25,11 +25,15 @@ cargo install vexil_cli
 ### 2. Run a Verified Kernel & Tamper-Evident Bundle
 
 ```sh
-# Search the 63-tool scientific catalog
+# Search the 64-tool scientific catalog
 vexil sci-find "krawczyk" --k 3
 
 # Execute a native interval-arithmetic Krawczyk check with a compact SHA-256 receipt
 vexil sci-exec --receipt-mode compact 'r = math.iv.krawczyk(1.41, 1.42, 0.0022249, 0.0022251, 2.82, 2.84)'
+
+# Generate a tamper-evident arXiv-ready LaTeX/Markdown preprint from a verified witness
+vexil preprint witness.json --source proof.vxl --format tex -o paper.tex
+vexil preprint --check paper.tex   # verifies prose edits did not alter any certified number
 
 # Package and verify a reproducible domain bundle
 vexil wrap --domain math --bundle /tmp/demo_math --name demo-math
@@ -78,7 +82,7 @@ fn main() @[io] -> void {
 
 ## Verified Proof-of-Work (`verified-science-proofs`)
 
-Every scientific workflow shipped in [`l4rp7/verified-science-proofs`](https://github.com/l4rp7/verified-science-proofs) is cross-checked across three independent stages (`vexil-kernel-1.2` + 60–65-digit `mpmath.iv` + Lean 4.33.1, 76 kernel rules across 6 domains):
+Every scientific workflow shipped in [`l4rp7/verified-science-proofs`](https://github.com/l4rp7/verified-science-proofs) is cross-checked across three independent stages (`vexil-kernel-1.2` + 60–65-digit `mpmath.iv` + Lean 4.33.1, 87 kernel rules across 7 domains):
 
 1. **Saltzman–Maasch 3D Cubic-Feedback Paleoclimate Model** (`arXiv:2508.15206v2`) — Bautin bifurcation surface
 2. **Low-Noise Depolarizing Channel Capacity** (`arXiv:2612.27233v1`) — thresholds & 5-qubit superadditivity
@@ -115,7 +119,7 @@ Underneath the scientific MCP runtime sits a complete, **zero-dependency** pure-
 | **LSP 3.17 Daemon (`vexild`)** | `crates/vexil_lsp` supports **completion, hover, go-to-definition, formatting, document symbols, diagnostics, and quick-fix code actions** |
 | **Speed Profile** | 10k-step RK4: `1.29 ms` vs Python 3 `15.73 ms` (`12.2x` faster); 1M-step RK4: `11.49 ms` vs standalone `rustc -O` `8.16 ms` |
 
-### Published Crates (`vexil_cli v4.3.1` · 12 core crates `v4.3.0`)
+### Published Crates (`vexil_cli v4.4.0` · 12 core crates `v4.3.0`)
 
 `vexil_cli` · `vexil_lexer` · `vexil_parser` · `vexil_ast` · `vexil_typeck` · `vexil_ir` · `vexil_verify` · `vexil_codegen_c` · `vexil_codegen_wasm` · `vexil_pkg` · `vexil_lsp` · `vexil_repl` · `vexil_ui`
 

@@ -103,9 +103,56 @@ fn run_spec(spec: &SidecarSpec, input: &str) -> Result<String, String> {
     } else {
         None
     };
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait_with_output failed: {}", e))?;
+    let timeout_ms: u64 = std::env::var("VEXIL_SIDECAR_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let mut limited = std::io::Read::take(r, 16 * 1024 * 1024);
+            std::io::Read::read_to_end(&mut limited, &mut buf)?;
+        }
+        Ok(buf)
+    });
+    let stderr_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let mut limited = std::io::Read::take(r, 1024 * 1024);
+            std::io::Read::read_to_end(&mut limited, &mut buf)?;
+        }
+        Ok(buf)
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("sidecar {} timed out after {} ms", spec.id, timeout_ms));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("try_wait failed: {}", e)),
+        }
+    };
+    let stdout_bytes = stdout_handle
+        .join()
+        .map_err(|_| "stdout reader thread panicked".to_string())?
+        .map_err(|e| format!("stdout read failed: {}", e))?;
+    let stderr_bytes = stderr_handle
+        .join()
+        .map_err(|_| "stderr reader thread panicked".to_string())?
+        .map_err(|e| format!("stderr read failed: {}", e))?;
+    let out = std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    };
     if let Some(h) = writer_handle {
         match h.join() {
             Ok(Ok(())) => {}

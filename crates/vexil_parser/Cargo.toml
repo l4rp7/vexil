@@ -1,6 +1,6 @@
 [package]
 name = "vexil_parser"
-version = "4.3.0"
+version = "4.4.0"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "LL(1) + Pratt parser, GBNF/Lark grammar exporter, and formatter for Vexil (.vxl)"
@@ -13,5 +13,5 @@ keywords = ["vexil", "parser", "ll1", "gbnf", "compiler"]
 categories = ["compilers", "parser-implementations"]
 
 [dependencies]
-vexil_lexer = { version = "4.3.0", path = "../vexil_lexer" }
-vexil_ast = { version = "4.3.0", path = "../vexil_ast" }
+vexil_lexer = { version = "4.4.0", path = "../vexil_lexer" }
+vexil_ast = { version = "4.4.0", path = "../vexil_ast" }

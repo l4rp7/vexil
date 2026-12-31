@@ -1,9 +1,9 @@
-# Vexil Language Specification — v4.3.0
+# Vexil Language Specification — v4.4.0
 
 > **Note:** This is Vexil (`.vxl`), a zero-dependency Rust compiler & scientific MCP server (`l4rp7/vexil`)—not to be confused with `vexil-lang/vexil`, the binary schema definition language.
 
 
-**Status**: v4.3.0 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
+**Status**: v4.4.0 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
 **Author**: Shlok Bendkule (`l4rp7`, ORCID `0009-0004-8376-4387`)  
 **File Extension**: `.vxl`  
 **Manifest**: `vexil.toml`  
@@ -110,7 +110,7 @@ Pure string & parsing builtins include `str_len`, `str_concat`, `str_eq`, `str_c
 ### 6.3 CLI, Manifest (`vexil.toml`), MCP & LSP
 - **Project Manifest**: `vexil new <name>` creates `vexil.toml` (`edition = "v1.0"`). Running `vexil check`, `build`, `run`, `test`, or `verify` inside a project directory auto-discovers `vexil.toml`.
 - **Argument Forwarding**: `vexil run app.vxl [--target native|wasi] -- arg1 arg2` forwards runtime arguments cleanly to `arg_count()`/`arg_get()`.
-- **MCP Server (`vexil mcp`)**: Zero-dependency RFC 8259 JSON-RPC 2.0 stdio server (supports NDJSON and `Content-Length` framing) exposing 8 tools: `vexil_check`, `vexil_run`, `vexil_test`, `vexil_verify`, `vexil_fmt`, `vexil_build_wasm`, `vexil_ui`, `vexil_grammar`.
+- **MCP Server (`vexil mcp`)**: Zero-dependency RFC 8259 JSON-RPC 2.0 stdio server (supports NDJSON and `Content-Length` framing) exposing 2 scientific tools by default (`vexil_find`, `vexil_exec`), or 12 tools with `--full-tools`: `vexil_check`, `vexil_run`, `vexil_test`, `vexil_verify`, `vexil_fmt`, `vexil_build_wasm`, `vexil_ui`, `vexil_grammar`.
 - **LSP Daemon (`vexild` / `vexil lsp`)**: LSP 3.17 server supporting `initialize`, `didOpen`, `didChange`, `didSave`, `didClose`, `hover`, `completion`, `definition`, `documentSymbol`, `formatting`, `codeAction` (Oracle quick fixes), and `vexil/oracleCheck`.
 
 ---

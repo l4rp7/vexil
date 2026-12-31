@@ -512,7 +512,46 @@ fn tool_schema_source_or_path() -> JsonValue {
     ])
 }
 
-fn tools_list_json() -> JsonValue {
+fn scientific_tools_vec() -> Vec<JsonValue> {
+    vec![
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_find".to_string())),
+            ("description", JsonValue::Str("Discover Vexil v4 scientific tools by keyword/domain with unit specs and negative scopes.".to_string())),
+            ("inputSchema", JsonValue::object(vec![
+                ("type", JsonValue::Str("object".to_string())),
+                ("properties", JsonValue::object(vec![
+                    ("query", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
+                    ("k", JsonValue::object(vec![("type", JsonValue::Str("integer".to_string()))])),
+                ])),
+                ("required", JsonValue::Array(vec![JsonValue::Str("query".to_string())])),
+            ])),
+        ]),
+        JsonValue::object(vec![
+            ("name", JsonValue::Str("vexil_exec".to_string())),
+            ("description", JsonValue::Str("Execute Vexil v4 flat line IR against stateful ref: session store with compact SHA-256 receipts.".to_string())),
+            ("inputSchema", JsonValue::object(vec![
+                ("type", JsonValue::Str("object".to_string())),
+                ("properties", JsonValue::object(vec![
+                    ("ir", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
+                    ("dry_run", JsonValue::object(vec![("type", JsonValue::Str("boolean".to_string()))])),
+                    ("receipt_mode", JsonValue::object(vec![
+                        ("type", JsonValue::Str("string".to_string())),
+                        ("enum", JsonValue::Array(vec![
+                            JsonValue::Str("full".to_string()),
+                            JsonValue::Str("compact".to_string()),
+                        ])),
+                    ])),
+                ])),
+                ("required", JsonValue::Array(vec![JsonValue::Str("ir".to_string())])),
+            ])),
+        ]),
+    ]
+}
+
+fn tools_list_json(full_tools: bool) -> JsonValue {
+    if !full_tools {
+        return JsonValue::object(vec![("tools", JsonValue::Array(scientific_tools_vec()))]);
+    }
     let tools = vec![
         JsonValue::object(vec![
             ("name", JsonValue::Str("vexil_check".to_string())),
@@ -633,7 +672,12 @@ fn tools_list_json() -> JsonValue {
     JsonValue::object(vec![("tools", JsonValue::Array(tools))])
 }
 
+#[allow(dead_code)]
 pub fn handle_mcp_line(line: &str) -> Option<String> {
+    handle_mcp_line_with_mode(line, true)
+}
+
+pub fn handle_mcp_line_with_mode(line: &str, full_tools: bool) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -659,7 +703,7 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("2024-11-05");
             let negotiated = match requested {
-                "2025-03-26" | "2024-11-05" => requested,
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => requested,
                 _ => "2024-11-05",
             };
             jsonrpc_result(
@@ -678,7 +722,7 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
             )
         }
         "ping" => jsonrpc_result(req_id, JsonValue::object(vec![])),
-        "tools/list" => jsonrpc_result(req_id, tools_list_json()),
+        "tools/list" => jsonrpc_result(req_id, tools_list_json(full_tools)),
         "tools/call" => {
             let p = match params {
                 Some(v) => v,
@@ -693,7 +737,11 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
                 }
             };
             let args = p.get("arguments");
-            let (ok, text) = dispatch_tool(tool_name, args);
+            let (ok, text) = if !full_tools && tool_name != "vexil_find" && tool_name != "vexil_exec" {
+                (false, format!("tool `{}` requires `vexil mcp --full-tools` (default MCP mode exposes only `vexil_find` and `vexil_exec`)", tool_name))
+            } else {
+                dispatch_tool(tool_name, args)
+            };
             jsonrpc_result(
                 req_id,
                 JsonValue::object(vec![
@@ -713,7 +761,12 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
     Some(resp)
 }
 
+#[allow(dead_code)]
 pub fn run_mcp_stdio() {
+    run_mcp_stdio_with_mode(false);
+}
+
+pub fn run_mcp_stdio_with_mode(full_tools: bool) {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -754,12 +807,12 @@ pub fn run_mcp_stdio() {
                 break;
             }
             let payload = String::from_utf8_lossy(&buf);
-            if let Some(resp) = handle_mcp_line(&payload) {
+            if let Some(resp) = handle_mcp_line_with_mode(&payload, full_tools) {
                 let frame = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
                 let _ = out.write_all(frame.as_bytes());
                 let _ = out.flush();
             }
-        } else if let Some(resp) = handle_mcp_line(trimmed) {
+        } else if let Some(resp) = handle_mcp_line_with_mode(trimmed, full_tools) {
             let _ = writeln!(out, "{}", resp);
             let _ = out.flush();
         }

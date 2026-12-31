@@ -63,50 +63,61 @@ jobs:
       - name: Verify zero external Rust crate dependencies
         run: |
           python3 - << 'PYEOF'
-          import glob, re, sys
-          bad = []
-          for toml in sorted(glob.glob("crates/*/Cargo.toml")):
-              in_deps = False
-              with open(toml, encoding="utf-8") as fh:
-                  for line in fh:
-                      st = line.strip()
-                      if st.startswith("["):
-                          in_deps = st in ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
-                          continue
-                      if in_deps and st and not st.startswith("#"):
-                          m = re.match(r"^([A-Za-z0-9_-]+)\s*=", st)
-                          if m and not m.group(1).startswith("vexil_"):
-                              bad.append((toml, m.group(1)))
-          if bad:
-              print("External dependencies detected:", bad, file=sys.stderr)
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"]))
+          ws_members = set(meta["workspace_members"])
+          ext = [p["name"] for p in meta["packages"] if p["id"] not in ws_members]
+          if ext:
+              print("External dependencies detected:", ext, file=sys.stderr)
               sys.exit(1)
-          print("Zero-dependency check PASS (13 workspace crates, 0 external deps)")
+          print(f"Zero-dependency check PASS ({len(ws_members)} workspace crates, 0 external deps)")
           PYEOF
-      - name: Run short adversarial parser & MCP fuzz smoke check
+      - name: Run adversarial parser, kernel-check & MCP fuzz smoke check
         run: |
           python3 - << 'PYEOF'
-          import subprocess, sys, tempfile, os
+          import os, random, subprocess, sys, tempfile
           vexil = "./target/release/vexil"
-          bad_inputs = [
-              "",
-              "fn (((((",
-              "let x = " + "1 + " * 400 + "1;",
-              "\x00\xff\xfe invalid utf8-like",
-              "struct A { a: A } fn main() { let x = 1 / 0; }",
+          rng = random.Random(42)
+          seeds = [
+              b"",
+              b"fn (((((",
+              b"let x = " + b"1 + " * 400 + b"1;",
+              bytes([0, 255, 254, 128, 192, 175]) + b" invalid raw bytes",
+              b"struct A { a: A } fn main() { let x = 1 / 0; }",
           ]
+          # Add 25 deterministic byte-mutated inputs
+          for i in range(25):
+              base = bytearray(seeds[i % len(seeds)] or b"fn main() -> i64 { 0 }")
+              for _ in range(rng.randint(1, 6)):
+                  pos = rng.randrange(0, max(1, len(base)))
+                  base[pos:pos+1] = bytes([rng.randrange(0, 256)])
+              seeds.append(bytes(base))
           with tempfile.TemporaryDirectory() as td:
-              for idx, src in enumerate(bad_inputs):
+              for idx, raw in enumerate(seeds):
                   fp = os.path.join(td, f"fuzz_{idx}.vxl")
-                  with open(fp, "w", encoding="utf-8") as fh:
-                      fh.write(src)
+                  with open(fp, "wb") as fh:
+                      fh.write(raw)
                   r = subprocess.run([vexil, "check", fp], capture_output=True, timeout=10)
                   if r.returncode == 101 or r.returncode < 0:
-                      print(f"PANIC/SIGNAL on fuzz_{idx}: rc={r.returncode} stderr={r.stderr[:200]}", file=sys.stderr)
+                      print(f"PANIC/SIGNAL on check fuzz_{idx}: rc={r.returncode}", file=sys.stderr)
                       sys.exit(1)
-          mcp_bad = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}\nnot-json\n'
+              for idx, bad_json in enumerate([b"", b"{", b'{"rules": [1,2,3]}', bytes([0, 255, 254])]):
+                  jp = os.path.join(td, f"witness_{idx}.json")
+                  with open(jp, "wb") as fh:
+                      fh.write(bad_json)
+                  r = subprocess.run([vexil, "kernel-check", jp], capture_output=True, timeout=10)
+                  if r.returncode == 101 or r.returncode < 0:
+                      print(f"PANIC/SIGNAL on kernel-check fuzz_{idx}: rc={r.returncode}", file=sys.stderr)
+                      sys.exit(1)
+          mcp_bad = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vexil_run","arguments":{"source":"fn main(){}"}}}
+not-json
+'
           r = subprocess.run([vexil, "mcp"], input=mcp_bad, capture_output=True, timeout=10)
           if r.returncode == 101 or r.returncode < 0:
               print(f"PANIC/SIGNAL on MCP fuzz: rc={r.returncode}", file=sys.stderr)
               sys.exit(1)
-          print("Short adversarial parser & MCP fuzz smoke check PASS (0 panics)")
+          if b"requires `vexil mcp --full-tools`" not in r.stdout:
+              print(f"Expected default MCP mode to block vexil_run, got: {r.stdout[:200]}", file=sys.stderr)
+              sys.exit(1)
+          print("Adversarial parser, kernel-check & MCP fuzz smoke check PASS (30 inputs, 0 panics)")
           PYEOF

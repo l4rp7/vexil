@@ -50,7 +50,7 @@ if [ -n "$TARGET_OS" ] && [ -n "$TARGET_ARCH" ]; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   echo "Downloading Vexil (${ASSET})..."
-  if curl -fsSL "$URL" -o "$TMP_DIR/$ASSET" && curl -fsSL "${URL}.sha256" -o "$TMP_DIR/${ASSET}.sha256"; then
+  if curl --proto "=https" --tlsv1.2 -fsSL "$URL" -o "$TMP_DIR/$ASSET" && curl --proto "=https" --tlsv1.2 -fsSL "${URL}.sha256" -o "$TMP_DIR/${ASSET}.sha256"; then
     verify_sha256 "$TMP_DIR/$ASSET" "$TMP_DIR/${ASSET}.sha256"
     echo "SHA-256 checksum verified."
     tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"

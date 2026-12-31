@@ -25,7 +25,7 @@ const fn tm(
     }
 }
 
-static EXT_CATALOG: [ToolManifest; 52] = [
+static EXT_CATALOG: [ToolManifest; 53] = [
     tm("stat.welch.ttest", "stats", ToolTier::Native, "welch ttest df mean", "x[],y[]", "t_df", &["paired"], "Welch t-test"),
     tm("stat.anova.oneway", "stats", ToolTier::Wasm, "anova fstat group", "g[][]", "f_p", &["manova"], "One-way ANOVA"),
     tm("stat.chi2.gof", "stats", ToolTier::Wasm, "chi2 goodness fit", "obs[],exp[]", "chi2", &["fisher"], "Chi-squared test"),
@@ -78,6 +78,7 @@ static EXT_CATALOG: [ToolManifest; 52] = [
     tm("math.lin.eig_sym", "math", ToolTier::Native, "symmetric matrix eigenvalues jacobi spectrum", "A[][]", "eig[]", &["nonsymmetric"], "Symmetric eigenvalues"),
     tm("math.iv.krawczyk", "math", ToolTier::Native, "interval krawczyk root enclosure certification", "xlo,xhi,flo,fhi,jlo,jhi", "cert", &["heuristic"], "1D Krawczyk verifier"),
     tm("math.ode.hopf_l1", "math", ToolTier::Native, "hopf bautin first lyapunov coefficient l1", "w0,g20,g11,g21", "l1", &["saddle"], "Hopf l1 classifier"),
+    tm("doc.preprint", "doc", ToolTier::Native, "arxiv preprint latex markdown paper witness certificate", "witness_path,format", "text", &["unverified"], "Generate tamper-evident arXiv-ready LaTeX/Markdown preprint from verified witness"),
 ];
 
 pub fn ext_catalog() -> &'static [ToolManifest] {
@@ -293,7 +294,7 @@ mod tests {
 
     #[test]
     fn catalog_len_48() {
-        assert_eq!(ext_catalog().len(), 52);
+        assert_eq!(ext_catalog().len(), 53);
     }
 
     #[test]

@@ -19,7 +19,7 @@ This document states the explicit security assumptions, trust boundaries, and no
 
 ### B. MCP Stdio Server (`vexil mcp`)
 - **Threat**: Prompt-injected or malformed JSON-RPC tool calls from an LLM client attempting arbitrary command execution, path traversal, or memory exhaustion.
-- **Mitigation**: `vexil mcp` exposes a bounded 2-tool surface (`vexil_find` + `vexil_exec`) over stdio with strict JSON schema validation and no network listener by default. Callers running untrusted prompts should still isolate the host process (e.g., container/VM) if `[S]`-tier sidecars or file-system stdlib functions are enabled.
+- **Mitigation**: `vexil mcp` runs locally over stdio (no remote server or network listener) and defaults to a bounded 2-tool scientific surface (`vexil_find` + `vexil_exec`) with strict JSON schema validation. Legacy compiler/IDE tools (`vexil_check`, `vexil_run`, `vexil_test`, etc.) are disabled by default and require opting in via `vexil mcp --full-tools`. Callers running untrusted prompts should still isolate the host process (e.g., container/VM) if `[S]`-tier sidecars or file-system stdlib functions are enabled.
 
 ### C. Package Lockfile Integrity (`vexil.lock`)
 - **Threat**: Tampered or drifted dependency artifacts in reproducible scientific runs.

@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to rebuild and upload assets for (e.g. v4.3.1)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -31,8 +37,11 @@ jobs:
             asset: vexil-windows-x86_64.zip
             archive: zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - name: Ensure Rust target installed
         run: rustup target add ${{ matrix.target }}
       - name: Build release binaries
@@ -40,25 +49,50 @@ jobs:
       - name: Package Unix tarball
         if: matrix.archive == 'tar'
         run: |
-          mkdir -p dist/examples dist/docs
+          mkdir -p dist/examples dist/docs out
           cp target/${{ matrix.target }}/release/vexil target/${{ matrix.target }}/release/vexild LICENSE README.md dist/
           cp examples/vexil_sidecar_worker.py dist/examples/
           cp docs/VEXIL_AI_CARD.md dist/docs/
-          tar -czf ${{ matrix.asset }} -C dist .
-          shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256 || sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+          tar -czf out/${{ matrix.asset }} -C dist .
+          (cd out && (shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256 || sha256sum ${{ matrix.asset }} > ${{ matrix.asset }}.sha256))
       - name: Package Windows zip
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/examples, dist/docs
+          New-Item -ItemType Directory -Force -Path dist/examples, dist/docs, out
           Copy-Item target/${{ matrix.target }}/release/vexil.exe, target/${{ matrix.target }}/release/vexild.exe, LICENSE, README.md dist/
           Copy-Item examples/vexil_sidecar_worker.py dist/examples/
           Copy-Item docs/VEXIL_AI_CARD.md dist/docs/
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
-          (Get-FileHash ${{ matrix.asset }} -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.asset }}" | Out-File -Encoding ascii ${{ matrix.asset }}.sha256
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+          Compress-Archive -Path dist/* -DestinationPath out/${{ matrix.asset }}
+          (Get-FileHash out/${{ matrix.asset }} -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.asset }}" | Out-File -Encoding ascii out/${{ matrix.asset }}.sha256
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: |
-            ${{ matrix.asset }}
-            ${{ matrix.asset }}.sha256
+          name: release-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-release
+    if: always() && (needs.build-release.result == 'success' || needs.build-release.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish or update GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          ls -lh release-assets/
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" release-assets/* --repo "${{ github.repository }}" --title "$TAG" --generate-notes
+          fi

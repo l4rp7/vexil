@@ -100,6 +100,7 @@ const TOOLS: &[(&str, usize)] = &[
     ("math.lin.eig_sym", 1),
     ("math.iv.krawczyk", 6),
     ("math.ode.hopf_l1", 4),
+    ("doc.preprint", 2),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1125,6 +1126,28 @@ fn eval_node(
                 "l1",
                 None,
             ))
+        }
+        "doc.preprint" => {
+            let witness_path = args[0].trim().trim_matches('"').trim_matches('\'');
+            let fmt_str = args[1].trim().trim_matches('"').trim_matches('\'');
+            let format = if fmt_str.eq_ignore_ascii_case("md") || fmt_str.eq_ignore_ascii_case("markdown") {
+                crate::preprint::PreprintFormat::Md
+            } else {
+                crate::preprint::PreprintFormat::Tex
+            };
+            let wp = std::path::Path::new(witness_path);
+            let wname = wp.file_name().and_then(|n| n.to_str()).unwrap_or(witness_path).to_string();
+            let opts = crate::preprint::PreprintOptions {
+                title: None,
+                author: "Author".to_string(),
+                orcid: None,
+                format,
+                witness_filename: wname,
+                source_filename: None,
+                lean_filename: None,
+            };
+            let (doc, _rep) = crate::preprint::generate_preprint_from_files(wp, None, None, &opts)?;
+            Ok((RefValue::Text(doc), "text", None))
         }
         _ => Err(format!("unknown tool `{}`", tool)),
     }

@@ -4,6 +4,7 @@ mod diag;
 mod json;
 mod mcp;
 mod mcp_v4;
+mod preprint;
 mod sidecar;
 mod wrap_bundle;
 
@@ -25,8 +26,10 @@ fn usage() {
 "Vexil v{ver} — Zero-Dependency Scientific Verification & Systems Toolchain
 
 USAGE:
-  vexil mcp     [--print-config]            (Start MCP stdio server or print client JSON config)
-  vexil sci-find <query> [--k <n>]          (Search 63-tool scientific catalog)
+  vexil mcp     [--print-config | --full-tools] (Local MCP stdio server: 2-tool scientific default)
+  vexil sci-find <query> [--k <n>]          (Search 64-tool scientific catalog)
+  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--format tex|md] [-o <out>]
+  vexil preprint --check <paper.tex|paper.md> (Verify VEXIL-VERIFIED block SHA-256 integrity)
   vexil sci-exec <ir> [--dry-run] [--compact | --receipt-mode full|compact]
   vexil wrap     [--bundle <dir>] [--domain <d>] [--name <n>] [--apptainer]
   vexil wrap-verify <bundle_dir>            (Verify SHA-256 integrity of a wrapped bundle)
@@ -397,7 +400,12 @@ fn main() {
             }
         }
         "mcp" => {
-            if args.iter().any(|a| a == "--print-config") {
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                println!("Usage: vexil mcp [--print-config | --full-tools]");
+                println!("  (default)       Run local JSON-RPC 2.0 stdio MCP server exposing the bounded 2-tool scientific surface (vexil_find, vexil_exec).");
+                println!("  --full-tools    Also expose the 10 compiler/IDE tools (vexil_check, vexil_run, vexil_test, etc.) for trusted local workspaces.");
+                println!("  --print-config  Print a ready-to-paste mcpServers JSON block for Claude Code, Cursor, or Codex.");
+            } else if args.iter().any(|a| a == "--print-config") {
                 println!(
                     "{{
   \"mcpServers\": {{
@@ -409,7 +417,8 @@ fn main() {
 }}"
                 );
             } else {
-                mcp::run_mcp_stdio();
+                let full_tools = args.iter().any(|a| a == "--full-tools");
+                mcp::run_mcp_stdio_with_mode(full_tools);
             }
         }
         "sci-find" => {
@@ -606,6 +615,78 @@ fn main() {
                     }
                 }
                 if failed { process::exit(1); }
+            }
+        }
+        "preprint" => {
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                println!("Usage:");
+                println!("  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--title <t>] [--author <a>] [--orcid <id>] [--format tex|md] [-o <out>]");
+                println!("  vexil preprint --check <paper.tex|paper.md>");
+                process::exit(0);
+            }
+            if let Some(check_path) = flag_value(&args, "--check") {
+                let text = match fs::read_to_string(&check_path) {
+                    Ok(t) => t,
+                    Err(e) => { eprintln!("error reading {}: {}", check_path, e); process::exit(1); }
+                };
+                match preprint::verify_preprint_integrity(&text) {
+                    Ok(sha) => {
+                        println!("{{\"valid\":true,\"file\":\"{}\",\"verified_block_sha256\":\"{}\"}}", check_path, sha);
+                        process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("{{\"valid\":false,\"file\":\"{}\",\"error\":\"{}\"}}", check_path, e.replace('"', "'"));
+                        process::exit(1);
+                    }
+                }
+            }
+            let witness_path = match find_positional_file(&args) {
+                Some(p) => p,
+                None => {
+                    eprintln!("error: usage: vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--format tex|md] [-o <out>]");
+                    process::exit(1);
+                }
+            };
+            let source_path = flag_value(&args, "--source");
+            let lean_path = flag_value(&args, "--lean");
+            let format = match flag_value(&args, "--format") {
+                Some("md") | Some("markdown") => preprint::PreprintFormat::Md,
+                _ => preprint::PreprintFormat::Tex,
+            };
+            let wp = Path::new(&witness_path);
+            let opts = preprint::PreprintOptions {
+                title: flag_value(&args, "--title").map(|s| s.to_string()),
+                author: flag_value(&args, "--author").unwrap_or("Author").to_string(),
+                orcid: flag_value(&args, "--orcid").map(|s| s.to_string()),
+                format,
+                witness_filename: wp.file_name().and_then(|n| n.to_str()).unwrap_or(&witness_path).to_string(),
+                source_filename: source_path.map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()),
+                lean_filename: lean_path.map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()),
+            };
+            match preprint::generate_preprint_from_files(
+                wp,
+                source_path.map(Path::new),
+                lean_path.map(Path::new),
+                &opts,
+            ) {
+                Ok((doc, rep)) => {
+                    if let Some(out_path) = flag_value(&args, "-o").or_else(|| flag_value(&args, "--out")) {
+                        if let Err(e) = fs::write(&out_path, &doc) {
+                            eprintln!("error writing {}: {}", out_path, e);
+                            process::exit(1);
+                        }
+                        println!(
+                            "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\"}}",
+                            out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256
+                        );
+                    } else {
+                        print!("{}", doc);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: preprint generation refused (verification failed): {}", e);
+                    process::exit(1);
+                }
             }
         }
         "kernel-check" => {
