@@ -17,8 +17,8 @@ pub struct CheckedStep {
     pub id: String,
     pub rule: String,
     pub summary: String,
-    pub lean_conservation: Option<(String, Vec<i128>, Vec<i128>)>,
-    pub lean_sylvester: Option<(String, Vec<Vec<i128>>)>,
+    pub lean_conservation: Option<(String, Vec<String>, Vec<String>)>,
+    pub lean_sylvester: Option<(String, Vec<Vec<String>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +239,200 @@ fn j_mat(v: &JVal, n: usize) -> Result<Vec<Vec<f64>>, String> {
     Ok(out)
 }
 
-// --- Rule 1: Exact i128 Linear Conservation ---
+
+// --- Pure-Rust arbitrary-precision signed integer (base 10^9, zero external crates) ---
+// Used by ExactLinearConservation and ExactIntegerSylvesterPSD so large 200+ bit minors
+// never hit i128 overflow while keeping the kernel 100% dependency-free and MSRV 1.63.0 safe.
+
+const BIGINT_BASE: u64 = 1_000_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BigInt {
+    neg: bool,
+    limbs: Vec<u32>, // little-endian base 10^9, no trailing zeros; zero has neg=false, limbs=[]
+}
+
+impl BigInt {
+    fn zero() -> Self {
+        BigInt { neg: false, limbs: Vec::new() }
+    }
+
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("empty integer string".into());
+        }
+        let (neg, digits) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid integer string `{}`", raw));
+        }
+        let mut limbs = Vec::with_capacity((digits.len() + 8) / 9);
+        let bytes = digits.as_bytes();
+        let mut end = bytes.len();
+        while end > 0 {
+            let start = end.saturating_sub(9);
+            let mut val: u32 = 0;
+            for &b in &bytes[start..end] {
+                val = val * 10 + (b - b'0') as u32;
+            }
+            limbs.push(val);
+            end = start;
+        }
+        let mut out = BigInt { neg, limbs };
+        out.normalize();
+        Ok(out)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn is_positive(&self) -> bool {
+        !self.neg && !self.limbs.is_empty()
+    }
+
+    fn negate(&self) -> Self {
+        if self.limbs.is_empty() {
+            Self::zero()
+        } else {
+            BigInt { neg: !self.neg, limbs: self.limbs.clone() }
+        }
+    }
+
+    fn cmp_mag(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+        if a.len() != b.len() {
+            return a.len().cmp(&b.len());
+        }
+        for i in (0..a.len()).rev() {
+            if a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry: u64 = 0;
+        for i in 0..n {
+            let av = *a.get(i).unwrap_or(&0) as u64;
+            let bv = *b.get(i).unwrap_or(&0) as u64;
+            let sum = av + bv + carry;
+            out.push((sum % BIGINT_BASE) as u32);
+            carry = sum / BIGINT_BASE;
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+
+    // Assumes a >= b
+    fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow: i64 = 0;
+        for i in 0..a.len() {
+            let av = a[i] as i64;
+            let bv = *b.get(i).unwrap_or(&0) as i64;
+            let mut diff = av - bv - borrow;
+            if diff < 0 {
+                diff += BIGINT_BASE as i64;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            out.push(diff as u32);
+        }
+        out
+    }
+
+    fn add(&self, rhs: &BigInt) -> BigInt {
+        if self.neg == rhs.neg {
+            let mut out = BigInt { neg: self.neg, limbs: Self::add_mag(&self.limbs, &rhs.limbs) };
+            out.normalize();
+            out
+        } else {
+            match Self::cmp_mag(&self.limbs, &rhs.limbs) {
+                std::cmp::Ordering::Equal => Self::zero(),
+                std::cmp::Ordering::Greater => {
+                    let mut out = BigInt { neg: self.neg, limbs: Self::sub_mag(&self.limbs, &rhs.limbs) };
+                    out.normalize();
+                    out
+                }
+                std::cmp::Ordering::Less => {
+                    let mut out = BigInt { neg: rhs.neg, limbs: Self::sub_mag(&rhs.limbs, &self.limbs) };
+                    out.normalize();
+                    out
+                }
+            }
+        }
+    }
+
+    fn sub(&self, rhs: &BigInt) -> BigInt {
+        self.add(&rhs.negate())
+    }
+
+    fn mul(&self, rhs: &BigInt) -> BigInt {
+        if self.is_zero() || rhs.is_zero() {
+            return Self::zero();
+        }
+        let mut out = vec![0u32; self.limbs.len() + rhs.limbs.len()];
+        for (i, &av) in self.limbs.iter().enumerate() {
+            let mut carry: u64 = 0;
+            let a64 = av as u64;
+            for (j, &bv) in rhs.limbs.iter().enumerate() {
+                let prod = (out[i + j] as u64) + a64 * (bv as u64) + carry;
+                out[i + j] = (prod % BIGINT_BASE) as u32;
+                carry = prod / BIGINT_BASE;
+            }
+            let mut k = i + rhs.limbs.len();
+            while carry > 0 {
+                let sum = (out[k] as u64) + carry;
+                out[k] = (sum % BIGINT_BASE) as u32;
+                carry = sum / BIGINT_BASE;
+                k += 1;
+            }
+        }
+        let mut res = BigInt { neg: self.neg != rhs.neg, limbs: out };
+        res.normalize();
+        res
+    }
+}
+
+impl std::fmt::Display for BigInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.limbs.is_empty() {
+            return write!(f, "0");
+        }
+        if self.neg {
+            write!(f, "-")?;
+        }
+        let last = self.limbs.len() - 1;
+        write!(f, "{}", self.limbs[last])?;
+        for i in (0..last).rev() {
+            write!(f, "{:09}", self.limbs[i])?;
+        }
+        Ok(())
+    }
+}
+
+// --- Rule 1: Exact Arbitrary-Precision Integer Linear Conservation ---
 
 fn check_exact_conservation(obj: &[(String, JVal)], id: &str) -> Result<CheckedStep, String> {
     let name = j_str(j_get(obj, "name")?)?.to_string();
@@ -250,22 +443,22 @@ fn check_exact_conservation(obj: &[(String, JVal)], id: &str) -> Result<CheckedS
     }
     let mut coeffs = Vec::with_capacity(coeffs_j.len());
     let mut qty = Vec::with_capacity(qty_j.len());
-    let mut acc: i128 = 0;
+    let mut acc = BigInt::zero();
     for (cj, qj) in coeffs_j.iter().zip(qty_j.iter()) {
-        let c: i128 = j_str(cj)?.parse().map_err(|_| "invalid i128 coeff string")?;
-        let q: i128 = j_str(qj)?.parse().map_err(|_| "invalid i128 qty string")?;
-        let prod = c.checked_mul(q).ok_or_else(|| "i128 overflow in conservation product".to_string())?;
-        acc = acc.checked_add(prod).ok_or_else(|| "i128 overflow in conservation sum".to_string())?;
-        coeffs.push(c);
-        qty.push(q);
+        let c = BigInt::parse(j_str(cj)?).map_err(|_| "invalid integer coeff string")?;
+        let q = BigInt::parse(j_str(qj)?).map_err(|_| "invalid integer qty string")?;
+        let prod = c.mul(&q);
+        acc = acc.add(&prod);
+        coeffs.push(c.to_string());
+        qty.push(q.to_string());
     }
-    if acc != 0 {
+    if !acc.is_zero() {
         return Err(format!("ExactLinearConservation `{}` FAILED: sum = {} != 0", name, acc));
     }
     Ok(CheckedStep {
         id: id.to_string(),
         rule: "ExactLinearConservation".into(),
-        summary: format!("Exact i128 identity `{}` verified: sum(c_i * q_i) = 0 ({} terms)", name, coeffs.len()),
+        summary: format!("Exact Int identity `{}` verified: sum(c_i * q_i) = 0 ({} terms)", name, coeffs.len()),
         lean_conservation: Some((name, coeffs, qty)),
         lean_sylvester: None,
     })
@@ -808,46 +1001,46 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
     })
 }
 
-// --- Rule 4: Exact i128 Sylvester Positive-Definiteness (ZERO float axioms, exports REAL Lean 4 theorems!) ---
+// --- Rule 4: Exact Arbitrary-Precision Integer Sylvester Positive-Definiteness (ZERO float axioms, exports REAL Lean 4 theorems!) ---
 
-fn det_i128(m: &[Vec<i128>], k: usize) -> Result<i128, String> {
+fn det_bigint(m: &[Vec<BigInt>], k: usize) -> Result<BigInt, String> {
     match k {
-        1 => Ok(m[0][0]),
+        1 => Ok(m[0][0].clone()),
         2 => {
-            let a = m[0][0].checked_mul(m[1][1]).ok_or("i128 overflow in 2x2 det")?;
-            let b = m[0][1].checked_mul(m[1][0]).ok_or("i128 overflow in 2x2 det")?;
-            a.checked_sub(b).ok_or_else(|| "i128 overflow in 2x2 det sub".to_string())
+            let a = m[0][0].mul(&m[1][1]);
+            let b = m[0][1].mul(&m[1][0]);
+            Ok(a.sub(&b))
         }
         3 => {
-            let mut acc: i128 = 0;
+            let mut acc = BigInt::zero();
             for col in 0..3 {
                 let c1 = (col + 1) % 3;
                 let c2 = (col + 2) % 3;
-                let p1 = m[1][c1].checked_mul(m[2][c2]).ok_or("i128 overflow in 3x3 det")?;
-                let p2 = m[1][c2].checked_mul(m[2][c1]).ok_or("i128 overflow in 3x3 det")?;
-                let minor = p1.checked_sub(p2).ok_or("i128 overflow in 3x3 minor")?;
-                let term = m[0][col].checked_mul(minor).ok_or("i128 overflow in 3x3 term")?;
-                acc = acc.checked_add(term).ok_or("i128 overflow in 3x3 sum")?;
+                let p1 = m[1][c1].mul(&m[2][c2]);
+                let p2 = m[1][c2].mul(&m[2][c1]);
+                let minor = p1.sub(&p2);
+                let term = m[0][col].mul(&minor);
+                acc = acc.add(&term);
             }
             Ok(acc)
         }
         4 => {
-            let mut acc: i128 = 0;
+            let mut acc = BigInt::zero();
             for col in 0..4 {
                 let mut sub = Vec::with_capacity(3);
                 for r in 1..4 {
                     let mut row = Vec::with_capacity(3);
                     for c in 0..4 {
-                        if c != col { row.push(m[r][c]); }
+                        if c != col { row.push(m[r][c].clone()); }
                     }
                     sub.push(row);
                 }
-                let minor = det_i128(&sub, 3)?;
-                let term = m[0][col].checked_mul(minor).ok_or("i128 overflow in 4x4 term")?;
+                let minor = det_bigint(&sub, 3)?;
+                let term = m[0][col].mul(&minor);
                 acc = if col % 2 == 0 {
-                    acc.checked_add(term).ok_or("i128 overflow in 4x4 add")?
+                    acc.add(&term)
                 } else {
-                    acc.checked_sub(term).ok_or("i128 overflow in 4x4 sub")?
+                    acc.sub(&term)
                 };
             }
             Ok(acc)
@@ -864,15 +1057,19 @@ fn check_exact_sylvester_psd(obj: &[(String, JVal)], id: &str) -> Result<Checked
         return Err("ExactIntegerSylvesterPSD: matrix dimension must be 1..=4".into());
     }
     let mut mat = Vec::with_capacity(n);
+    let mut mat_str = Vec::with_capacity(n);
     for r in rows {
         let cols = j_arr(r)?;
         if cols.len() != n { return Err("ExactIntegerSylvesterPSD: non-square matrix".into()); }
         let mut row = Vec::with_capacity(n);
+        let mut row_str = Vec::with_capacity(n);
         for c in cols {
-            let v: i128 = j_str(c)?.parse().map_err(|_| "invalid i128 matrix entry")?;
+            let v = BigInt::parse(j_str(c)?).map_err(|_| "invalid integer matrix entry")?;
+            row_str.push(v.to_string());
             row.push(v);
         }
         mat.push(row);
+        mat_str.push(row_str);
     }
     for i in 0..n {
         for j in 0..n {
@@ -883,8 +1080,8 @@ fn check_exact_sylvester_psd(obj: &[(String, JVal)], id: &str) -> Result<Checked
     }
     let mut minors = Vec::with_capacity(n);
     for k in 1..=n {
-        let d = det_i128(&mat, k)?;
-        if d <= 0 {
+        let d = det_bigint(&mat, k)?;
+        if !d.is_positive() {
             return Err(format!("ExactIntegerSylvesterPSD `{}` FAILED: leading minor delta_{} = {} <= 0", name, k, d));
         }
         minors.push(d);
@@ -893,9 +1090,9 @@ fn check_exact_sylvester_psd(obj: &[(String, JVal)], id: &str) -> Result<Checked
     Ok(CheckedStep {
         id: id.to_string(),
         rule: "ExactIntegerSylvesterPSD".into(),
-        summary: format!("Exact i128 Sylvester PSD `{}` ({}x{}, 0 float axioms): {} > 0", name, n, n, ms.join(", ")),
+        summary: format!("Exact Int Sylvester PSD `{}` ({}x{}, 0 float axioms): {} > 0", name, n, n, ms.join(", ")),
         lean_conservation: None,
-        lean_sylvester: Some((name, mat)),
+        lean_sylvester: Some((name, mat_str)),
     })
 }
 
@@ -1240,7 +1437,7 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
             if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() { safe.insert(0, '_'); }
             let n = mat.len();
             // Emit exact Lean 4 Int determinant > 0 theorems for every leading principal minor k=1..=n
-            fn lean_det_expr(m: &[Vec<i128>], k: usize) -> String {
+            fn lean_det_expr(m: &[Vec<String>], k: usize) -> String {
                 match k {
                     1 => format!("({} : Int)", m[0][0]),
                     2 => format!("((({} : Int) * ({} : Int)) - (({} : Int) * ({} : Int)))", m[0][0], m[1][1], m[0][1], m[1][0]),
@@ -1260,7 +1457,7 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
                             let mut sub = Vec::new();
                             for r in 1..4 {
                                 let mut row = Vec::new();
-                                for c in 0..4 { if c != col { row.push(m[r][c]); } }
+                                for c in 0..4 { if c != col { row.push(m[r][c].clone()); } }
                                 sub.push(row);
                             }
                             let sub_e = lean_det_expr(&sub, 3);
@@ -1287,4 +1484,107 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
     }
     out.push_str("\nend VexilScienceProof\n");
     out
+}
+
+
+#[cfg(test)]
+mod bigint_kernel_tests {
+    use super::*;
+
+    fn sign_witness(body_json: &str) -> String {
+        let trimmed = body_json.trim();
+        assert!(trimmed.ends_with('}'));
+        let prefix = trimmed[..trimmed.len() - 1].trim_end();
+        let canonical = format!("{}}}", prefix);
+        let h = sha256_hex(canonical.as_bytes());
+        format!("{},\"witness_sha256\":\"{}\"}}", prefix, h)
+    }
+
+    #[test]
+    fn test_bigint_arithmetic_and_parsing() {
+        let a = BigInt::parse("123456789012345678901234567890").unwrap();
+        let b = BigInt::parse("-98765432109876543210987654321").unwrap();
+        assert_eq!(a.add(&b).to_string(), "24691356902469135690246913569");
+        assert_eq!(b.add(&a).to_string(), "24691356902469135690246913569");
+        assert_eq!(a.sub(&b).to_string(), "222222221122222222112222222211");
+        assert_eq!(
+            a.mul(&b).to_string(),
+            "-12193263113702179522618503273362292333223746380111126352690"
+        );
+        assert!(BigInt::parse("-0").unwrap().is_zero());
+        assert_eq!(BigInt::parse("+00042").unwrap().to_string(), "42");
+        assert!(BigInt::parse("12a3").is_err());
+    }
+
+    #[test]
+    fn test_sylvester_psd_265bit_minors_pass_and_indefinite_fails() {
+        // 3x3 symmetric integer matrix with ~88-bit entries -> ~265-bit 3x3 minor (> i128::MAX).
+        let witness_pass = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "BigInt 265-bit Sylvester PSD",
+            "axioms": [],
+            "steps": [
+                {
+                    "id": "s_qint_psd",
+                    "rule": "ExactIntegerSylvesterPSD",
+                    "name": "Q_int_265bit",
+                    "M": [
+                        ["300000000000000000000000000", "-100000000000000000000000000", "50000000000000000000000000"],
+                        ["-100000000000000000000000000", "400000000000000000000000000", "-100000000000000000000000000"],
+                        ["50000000000000000000000000", "-100000000000000000000000000", "500000000000000000000000000"]
+                    ]
+                }
+            ]
+        }"#);
+        let rep = kernel_check_witness(&witness_pass, None).expect("265-bit PSD must pass");
+        assert_eq!(rep.steps.len(), 1);
+        assert!(
+            rep.steps[0].summary.contains("d3=52000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+            "unexpected summary: {}",
+            rep.steps[0].summary
+        );
+
+        // Indefinite 3x3 with huge negative 3x3 minor must fail closed.
+        let witness_fail = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "BigInt 265-bit Non-PSD",
+            "axioms": [],
+            "steps": [
+                {
+                    "id": "s_qint_bad",
+                    "rule": "ExactIntegerSylvesterPSD",
+                    "name": "Q_int_bad",
+                    "M": [
+                        ["300000000000000000000000000", "0", "500000000000000000000000000"],
+                        ["0", "400000000000000000000000000", "0"],
+                        ["500000000000000000000000000", "0", "100000000000000000000000000"]
+                    ]
+                }
+            ]
+        }"#);
+        let err = kernel_check_witness(&witness_fail, None).unwrap_err();
+        assert!(err.contains("FAILED: leading minor delta_3 = -88000000000000000000000000000000000000000000000000000000000000000000000000000000 <= 0"), "err={}", err);
+    }
+
+    #[test]
+    fn test_exact_linear_conservation_bigint() {
+        let witness = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "BigInt Conservation",
+            "axioms": [],
+            "steps": [
+                {
+                    "id": "s_cons",
+                    "rule": "ExactLinearConservation",
+                    "name": "big_balance",
+                    "coeffs": ["1000000000000000000000000000000000000000", "-1000000000000000000000000000000000000000"],
+                    "qty": ["987654321098765432109876543210987654321", "987654321098765432109876543210987654321"]
+                }
+            ]
+        }"#);
+        assert!(kernel_check_witness(&witness, None).is_ok());
+    }
 }

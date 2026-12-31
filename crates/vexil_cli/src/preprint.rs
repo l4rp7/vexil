@@ -218,17 +218,29 @@ fn latex_escape_with_backticks(s: &str) -> String {
             out.push_str(&latex_escape_breakable(part));
             out.push('}');
         } else {
-            out.push_str(&latex_escape(part));
+            out.push_str(&latex_escape_breakable(part));
         }
     }
     out
 }
 
-/// Escape LaTeX and insert `\allowbreak{}` after underscores, slashes, hyphens, and dots
-/// so long snake_case identifiers and rule names wrap gracefully inside `p{...}` table cells.
+/// Escape LaTeX and insert `\allowbreak{}` after underscores, slashes, hyphens, dots,
+/// and every 16 contiguous alphanumeric characters (such as 80-digit BigInt minors)
+/// so long tokens wrap gracefully inside `p{...}` table cells without Overfull \hbox.
 fn latex_escape_breakable(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 24);
-    for ch in s.chars() {
+    let mut alnum_run: usize = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphanumeric() {
+            if alnum_run > 0 && alnum_run % 16 == 0 {
+                out.push_str("\\allowbreak{}");
+            }
+            alnum_run += 1;
+            out.push(ch);
+            continue;
+        }
+        alnum_run = 0;
         match ch {
             '\\' => out.push_str("\\textbackslash{}"),
             '&' => out.push_str("\\&"),
@@ -240,7 +252,13 @@ fn latex_escape_breakable(s: &str) -> String {
             '}' => out.push_str("\\}"),
             '~' => out.push_str("\\textasciitilde{}"),
             '^' => out.push_str("\\textasciicircum{}"),
-            '.' => out.push_str(".\\allowbreak{}"),
+            '.' => {
+                if chars.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    out.push('.');
+                } else {
+                    out.push_str(".\\allowbreak{}");
+                }
+            }
             '/' => out.push_str("/\\allowbreak{}"),
             '-' => out.push_str("-\\allowbreak{}"),
             _ => out.push(ch),
@@ -464,7 +482,8 @@ fn render_tex(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOp
     ));
     out.push_str("\\documentclass[11pt]{article}\n");
     out.push_str("\\usepackage[margin=0.9in]{geometry}\n");
-    out.push_str("\\usepackage{amsmath,amssymb,array,booktabs,longtable,hyperref}\n\n");
+    out.push_str("\\usepackage{amsmath,amssymb,array,booktabs,longtable,hyperref}\n");
+    out.push_str("\\emergencystretch=2em\n\n");
     out.push_str(&format!("\\title{{{}}}\n", latex_escape(title)));
     out.push_str(&format!("\\author{{{}}}\n", author_line));
     out.push_str("\\date{\\today}\n\n");
@@ -483,12 +502,12 @@ fn render_tex(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOp
     out.push_str(&format!(
         "We present a computer-assisted verification of \\emph{{{}}}. \
          All {} certificate steps are independently checked by \\texttt{{{}}} \
-         (witness SHA-256 prefix \\texttt{{{}}}). \
+         (witness SHA-256 prefix {}). \
          % TODO: Replace with concise, publish-ready summary of the main theorem, method, and significance.\n",
         latex_escape(title),
         report.steps.len(),
         latex_escape(report.kernel_version),
-        latex_escape(&report.witness_sha256[..16.min(report.witness_sha256.len())]),
+        latex_wrap_hash(&report.witness_sha256[..16.min(report.witness_sha256.len())]),
     ));
     out.push_str("\\end{abstract}\n\n");
     out.push_str("\\section{Introduction \\& Mathematical Formulation}\n");

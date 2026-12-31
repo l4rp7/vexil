@@ -1,9 +1,9 @@
-# Vexil Language Specification — v4.4.1
+# Vexil Language Specification — v4.4.2
 
 > **Note:** This is Vexil (`.vxl`), a zero-dependency Rust compiler & scientific MCP server (`l4rp7/vexil`)—not to be confused with `vexil-lang/vexil`, the binary schema definition language.
 
 
-**Status**: v4.4.1 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
+**Status**: v4.4.2 Normative Specification (13 zero-dependency pure-Rust crates; `rustc 1.63.0`, `RUSTFLAGS="-D warnings"`)  
 **Author**: Shlok Bendkule (`l4rp7`, ORCID `0009-0004-8376-4387`)  
 **File Extension**: `.vxl`  
 **Manifest**: `vexil.toml`  

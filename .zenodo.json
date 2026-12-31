@@ -1,8 +1,8 @@
 {
   "title": "Vexil (.vxl): Zero-Dependency Rust Scientific Verification & Systems Toolchain",
   "upload_type": "software",
-  "version": "4.4.1",
-  "description": "Vexil v4.4.1 \u2014 Zero-dependency pure-Rust scientific verification runtime, MCP server (vexil_find + vexil_exec, 64-tool catalog, SHA-256 receipts), and systems compiler (13 crates on crates.io, C11/WASI backends, LSP 3.17 daemon).",
+  "version": "4.4.2",
+  "description": "Vexil v4.4.2 \u2014 Zero-dependency pure-Rust scientific verification runtime, MCP server (vexil_find + vexil_exec, 64-tool catalog, SHA-256 receipts), and systems compiler (13 crates on crates.io, C11/WASI backends, LSP 3.17 daemon).",
   "creators": [
     {
       "name": "Bendkule, Shlok",

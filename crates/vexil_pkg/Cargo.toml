@@ -1,6 +1,6 @@
 [package]
 name = "vexil_pkg"
-version = "4.4.1"
+version = "4.4.2"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Multi-file module bundler and SHA-256 lockfile engine for Vexil (.vxl)"
