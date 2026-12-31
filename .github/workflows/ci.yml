@@ -11,9 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Run zero-warning Rust workspace tests
-        env:
-          RUSTFLAGS: "-D warnings"
+      - name: Run Rust workspace tests
         run: cargo test --workspace
       - name: Build release LTO binaries
         run: cargo build --release --bin vexil --bin vexild

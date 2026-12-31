@@ -61,6 +61,21 @@ See [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md) for full Claude Code (`claude mcp a
 
 ---
 
+### 4. What Vexil (`.vxl`) Code Looks Like
+
+```vxl
+// Explicit algebraic effects (@[io]) + precondition contract + fallible return (! int)
+fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {
+    guard b > 0 else fail 1;
+    return a / b;
+}
+
+fn main() @[io] -> void {
+    let r = safe_div(42, 6);
+    println("ok");
+}
+```
+
 ## Verified Proof-of-Work (`verified-science-proofs`)
 
 Every scientific workflow shipped in [`l4rp7/verified-science-proofs`](https://github.com/l4rp7/verified-science-proofs) is cross-checked across three independent stages (`vexil-kernel-1.2` + 60–65-digit `mpmath.iv` + Lean 4.33.1, 76 kernel rules across 6 domains):
@@ -100,7 +115,7 @@ Underneath the scientific MCP runtime sits a complete, **zero-dependency** pure-
 | **LSP 3.17 Daemon (`vexild`)** | `crates/vexil_lsp` supports **completion, hover, go-to-definition, formatting, document symbols, diagnostics, and quick-fix code actions** |
 | **Speed Profile** | 10k-step RK4: `1.29 ms` vs Python 3 `15.73 ms` (`12.2x` faster); 1M-step RK4: `11.49 ms` vs standalone `rustc -O` `8.16 ms` |
 
-### Published Crates (`v4.3.1`)
+### Published Crates (`vexil_cli v4.3.1` · 12 core crates `v4.3.0`)
 
 `vexil_cli` · `vexil_lexer` · `vexil_parser` · `vexil_ast` · `vexil_typeck` · `vexil_ir` · `vexil_verify` · `vexil_codegen_c` · `vexil_codegen_wasm` · `vexil_pkg` · `vexil_lsp` · `vexil_repl` · `vexil_ui`
 

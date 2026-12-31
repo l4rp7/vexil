@@ -1,87 +1,572 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vexil (.vxl) v4.3.1 — Zero-Dependency Scientific Verification &amp; Systems Toolchain</title>
-<style>
-  :root { --bg:#0b0e14; --panel:#131823; --border:#232c3d; --text:#e6edf3; --muted:#8b9bb4; --accent:#58a6ff; --green:#3fb950; --amber:#d29922; --red:#f85149; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family:Inter,system-ui,-apple-system,sans-serif; line-height:1.55; }
-  .wrap { max-width:960px; margin:0 auto; padding:40px 20px 72px; }
-  header { border-bottom:1px solid var(--border); padding-bottom:28px; margin-bottom:32px; }
-  .badge { display:inline-block; font:600 12px/1 var(--mono); color:var(--accent); border:1px solid #26436d; background:#0f1d33; padding:6px 10px; border-radius:999px; margin-bottom:14px; }
-  h1 { font-size:clamp(28px,4vw,42px); margin:0 0 12px; letter-spacing:-0.02em; }
-  .lead { color:var(--muted); font-size:17px; max-width:740px; margin:0 0 22px; }
-  .cta-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
-  .btn { display:inline-block; padding:10px 16px; border-radius:8px; text-decoration:none; font-weight:600; font-size:14px; border:1px solid var(--border); color:var(--text); background:var(--panel); cursor:pointer; }
-  .btn.primary { background:var(--accent); color:#07111f; border-color:var(--accent); }
-  .cmd-box { background:#080b10; border:1px solid var(--border); border-radius:8px; padding:12px 14px; font:13px/1.4 var(--mono); display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:16px; overflow-x:auto; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; margin:24px 0 36px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
-  .metric { font:700 24px/1.1 var(--mono); color:var(--green); margin-bottom:6px; }
-  .label { font-size:13px; color:var(--muted); }
-  h2 { font-size:22px; margin:34px 0 12px; letter-spacing:-0.01em; }
-  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
-  .tab { background:var(--panel); color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:7px 12px; font:600 13px var(--mono); cursor:pointer; }
-  .tab.active { color:var(--text); border-color:var(--accent); background:#13233b; }
-  .demo-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-  @media (max-width:760px) { .demo-grid { grid-template-columns:1fr; } }
-  pre { margin:0; background:#080b10; border:1px solid var(--border); border-radius:8px; padding:14px; font:13px/1.5 var(--mono); overflow-x:auto; color:#dce6f2; }
-  .status-bar { display:flex; justify-content:space-between; align-items:center; margin-top:10px; font:12px var(--mono); color:var(--muted); }
-  .ok { color:var(--green); }
-  .err { color:var(--red); }
-  footer { margin-top:48px; padding-top:20px; border-top:1px solid var(--border); color:var(--muted); font-size:13px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; }
-  a { color:var(--accent); }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Vexil (.vxl) v4.3.1 — Zero-Dependency Rust Compiler &amp; Scientific MCP Server</title>
+  <meta name="description" content="Vexil (.vxl, l4rp7/vexil): zero-dependency Rust compiler (13 crates on crates.io), full vexild LSP, outward-rounded vexil-kernel-1.2 verifier, and 2-tool scientific MCP server over a 63-tool catalog.">
+  <meta name="author" content="Shlok Bendkule">
+  <meta name="theme-color" content="#0A0908">
+  <link rel="canonical" href="https://l4rp7.github.io/vexil/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230A0908'/%3E%3Cpath d='M8 9h3.4l4.6 11.4L20.6 9H24l-6.4 14.5h-3.2z' fill='%23C9A978'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,300;1,400;1,500&family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0A0908;
+      --bg-surface: #12100E;
+      --bg-elevated: #191613;
+      --cream: #F3ECE0;
+      --cream-soft: #CFC5B4;
+      --taupe: #948979;
+      --taupe-dim: #8A7F70;
+      --gold: #C9A978;
+      --gold-light: #F3D9AD;
+      --gold-soft: rgba(201, 169, 120, 0.16);
+      --hairline: rgba(243, 236, 224, 0.12);
+      --hairline-gold: rgba(201, 169, 120, 0.28);
+      --hairline-strong: rgba(243, 236, 224, 0.38);
+      --ok: #88B894;
+      --err: #D97A72;
+      --serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      background: var(--bg);
+      color: var(--cream);
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(201, 169, 120, 0.35) var(--bg);
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: var(--bg); }
+    ::-webkit-scrollbar-thumb { background: rgba(201, 169, 120, 0.3); border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(201, 169, 120, 0.55); }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      font-size: 14.5px;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--cream);
+      overflow-x: clip;
+    }
+
+    ::selection { background: rgba(201, 169, 120, 0.3); color: var(--cream); }
+    a { color: var(--gold); text-decoration: none; transition: color 200ms ease, opacity 200ms ease; }
+    a:hover { color: var(--gold-light); text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--hairline-gold); }
+    code { font-family: var(--mono); font-size: 0.88em; }
+
+    /* Reading progress hairline */
+    #scroll-line {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 1px;
+      background: var(--gold);
+      transform-origin: left center;
+      transform: scaleX(0);
+      opacity: 0.78;
+      z-index: 80;
+      pointer-events: none;
+    }
+
+    /* Single-row editorial topbar matching l4rp7.github.io */
+    .topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 70;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 18px clamp(18px, 4vw, 48px);
+      background: rgba(10, 9, 8, 0.76);
+      backdrop-filter: blur(22px) saturate(145%);
+      -webkit-backdrop-filter: blur(22px) saturate(145%);
+      border-bottom: 1px solid var(--hairline);
+      transition: border-color 300ms ease, padding 300ms ease;
+    }
+    .topbar.is-scrolled {
+      padding-top: 13px;
+      padding-bottom: 13px;
+      border-bottom-color: var(--hairline-gold);
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      color: var(--cream);
+      text-decoration: none;
+    }
+    .brand:hover { text-decoration: none; color: var(--cream); }
+    .brand-name {
+      font-family: var(--serif);
+      font-size: 22px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+    }
+    .brand-ver {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--gold);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+    }
+    .nav a { color: var(--cream-soft); }
+    .nav a:hover { color: var(--gold); text-decoration: none; }
+
+    .wrap {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 104px clamp(18px, 4vw, 48px) 96px;
+    }
+
+    .disambig {
+      font-size: 12.5px;
+      color: var(--taupe);
+      border: 1px solid var(--hairline);
+      background: var(--bg-surface);
+      padding: 10px 16px;
+      margin-bottom: 42px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .disambig strong {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--gold);
+      font-weight: 500;
+    }
+    .disambig code { color: var(--cream-soft); }
+
+    /* Editorial Hero */
+    .hero {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 44px;
+      align-items: start;
+      padding-bottom: 64px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: var(--gold);
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0 0 18px;
+      font-family: var(--serif);
+      font-size: clamp(38px, 5vw, 58px);
+      font-weight: 400;
+      line-height: 1.04;
+      letter-spacing: -0.015em;
+      color: var(--cream);
+    }
+    h1 em {
+      font-style: italic;
+      color: var(--gold);
+    }
+    .lead {
+      margin: 0 0 28px;
+      font-size: 15px;
+      color: var(--cream-soft);
+      max-width: 540px;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 18px;
+      border-radius: 999px;
+      border: 1px solid rgba(243, 236, 224, 0.28);
+      background: rgba(10, 9, 8, 0.35);
+      color: var(--cream);
+      font-family: var(--sans);
+      font-size: 12px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      cursor: pointer;
+      transition: background 200ms ease, border-color 200ms ease, color 200ms ease;
+    }
+    .pill-btn:hover {
+      background: var(--gold-soft);
+      border-color: var(--gold);
+      color: var(--cream);
+      text-decoration: none;
+    }
+    .pill-btn.primary {
+      border-color: var(--gold);
+      background: var(--gold-soft);
+      color: var(--gold-light);
+    }
+    .pill-btn.primary:hover {
+      background: rgba(201, 169, 120, 0.28);
+    }
+
+    .install-tabs {
+      display: flex;
+      gap: 18px;
+      margin-bottom: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+    .itab {
+      background: none;
+      border: 0;
+      padding: 0 0 5px;
+      color: var(--taupe);
+      font: inherit;
+      letter-spacing: inherit;
+      text-transform: inherit;
+      cursor: pointer;
+      border-bottom: 1px solid transparent;
+    }
+    .itab.active {
+      color: var(--gold);
+      border-bottom-color: var(--gold);
+    }
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline-gold);
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--cream);
+      overflow-x: auto;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      background: transparent;
+      border: 1px solid var(--hairline-strong);
+      color: var(--cream-soft);
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      padding: 5px 11px;
+      cursor: pointer;
+      transition: border-color 180ms ease, color 180ms ease, background 180ms ease;
+    }
+    .copy-btn:hover {
+      border-color: var(--gold);
+      color: var(--gold-light);
+      background: var(--gold-soft);
+    }
+
+    /* Code & Panel Surfaces */
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+    }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--hairline);
+      background: var(--bg-elevated);
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--taupe);
+    }
+    pre {
+      margin: 0;
+      padding: 16px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      overflow-x: auto;
+      color: var(--cream);
+      background: var(--bg-surface);
+    }
+    .kw { color: var(--gold); }
+    .ty { color: var(--gold-light); }
+    .cm { color: var(--taupe); }
+    .ok-txt { color: var(--ok); }
+    .err-txt { color: var(--err); }
+
+    /* Chapters */
+    .chapter {
+      padding: 64px 0 0;
+    }
+    .chapter + .chapter {
+      margin-top: 64px;
+      border-top: 1px solid var(--hairline);
+    }
+    .chapter-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 24px;
+      flex-wrap: wrap;
+      margin-bottom: 28px;
+    }
+    .chapter-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: var(--gold);
+      margin-bottom: 8px;
+    }
+    h2 {
+      margin: 0;
+      font-family: var(--serif);
+      font-size: clamp(30px, 3.8vw, 44px);
+      font-weight: 400;
+      line-height: 1.08;
+      letter-spacing: -0.01em;
+      color: var(--cream);
+    }
+    h2 em { font-style: italic; color: var(--gold); }
+    .chapter-sub {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--cream-soft);
+      max-width: 520px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .tab {
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      color: var(--taupe);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 7px 14px;
+      cursor: pointer;
+      transition: border-color 180ms ease, color 180ms ease, background 180ms ease;
+    }
+    .tab.active {
+      border-color: var(--gold);
+      color: var(--cream);
+      background: var(--gold-soft);
+    }
+    .panel-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      border-top: 1px solid var(--hairline);
+      background: var(--bg-elevated);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--taupe);
+    }
+
+    /* Editorial Registry Table */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      border-top: 1px solid var(--hairline-gold);
+      border-bottom: 1px solid var(--hairline);
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 14px 14px;
+      border-bottom: 1px solid var(--hairline);
+      vertical-align: top;
+    }
+    th {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--gold);
+      background: var(--bg-surface);
+    }
+    tr:last-child td { border-bottom: none; }
+    td { color: var(--cream-soft); }
+    td strong { color: var(--cream); font-weight: 500; }
+    td code {
+      color: var(--gold-light);
+      background: var(--bg-elevated);
+      padding: 2px 6px;
+    }
+
+    /* TCB Box */
+    .tcb-box {
+      background: linear-gradient(180deg, rgba(25, 22, 19, 0.72) 0%, rgba(18, 16, 14, 0.45) 100%);
+      border: 1px solid var(--hairline-gold);
+      padding: 24px 26px;
+    }
+    .tcb-box ul {
+      margin: 12px 0 0;
+      padding-left: 18px;
+      color: var(--cream-soft);
+    }
+    .tcb-box li { margin-bottom: 10px; }
+    .tcb-box li:last-child { margin-bottom: 0; }
+    .tcb-box strong { color: var(--cream); font-weight: 500; }
+
+    footer {
+      margin-top: 84px;
+      padding-top: 24px;
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px 24px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--taupe);
+    }
+
+    @media (max-width: 860px) {
+      .hero, .two-col { grid-template-columns: 1fr; }
+      .nav { display: none; }
+    }
+  </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="badge">VEXIL v4.3.1 · 13 ZERO-DEP RUST CRATES · 63-TOOL SCIENTIFIC MCP · SHA-256 RECEIPTS · C11 &amp; WASI</div>
-    <h1>Verified scientific execution &amp; zero-dependency systems toolchain.</h1>
-    <p class="lead">Vexil (<code>.vxl</code>, <code>l4rp7/vexil</code> — not <code>vexil-lang/vexil</code>) pairs a drop-in 2-tool scientific MCP server (<code>vexil_find</code> + <code>vexil_exec</code>, 63-tool catalog, compact SHA-256 receipts) with a 13-crate zero-dependency pure-Rust compiler, <code>vexil-kernel-1.2</code> interval verifier, portable C11/WASI backends, and full <code>vexild</code> LSP 3.17 support.</p>
-    <div class="cta-row">
-      <a class="btn primary" href="https://github.com/l4rp7/vexil">GitHub Repository</a>
-      <a class="btn" href="https://github.com/l4rp7/vexil/releases/latest">Download Binaries</a>
-      <a class="btn" href="https://github.com/l4rp7/verified-science-proofs">Verified Science Proofs</a>
-      <a class="btn" href="https://doi.org/10.5281/zenodo.25121139">Zenodo DOI</a>
-    </div>
-    <div class="cmd-box">
-      <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh</code>
-      <button class="btn" onclick="copyText('install-cmd', this)">Copy</button>
-    </div>
+  <div id="scroll-line" aria-hidden="true"></div>
+
+  <header class="topbar" id="topbar">
+    <a class="brand" href="#top">
+      <span class="brand-name">Vexil</span>
+      <span class="brand-ver">v4.3.1 · .vxl</span>
+    </a>
+    <nav class="nav" aria-label="Sections">
+      <a href="#mcp">MCP Server</a>
+      <a href="#oracle">Oracle</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#proofs">Proofs</a>
+      <a href="#tcb">TCB Scope</a>
+      <a href="https://l4rp7.github.io/">Portfolio</a>
+      <a href="https://github.com/l4rp7/vexil">GitHub</a>
+    </nav>
   </header>
 
-  <div class="grid">
-    <div class="card"><div class="metric">63 / 63</div><div class="label">Executable scientific catalog (51 native Rust + 12 optional Python sidecar) with SHA-256 receipts</div></div>
-    <div class="card"><div class="metric">238+</div><div class="label">Zero-warning Rust workspace tests (<code>-D warnings</code>) · 25,000 fuzz inputs (0 panics)</div></div>
-    <div class="card"><div class="metric">6 Domains</div><div class="label">Triple-oracle proof bundles in <code>l4rp7/verified-science-proofs</code> (76 kernel rules)</div></div>
-    <div class="card"><div class="metric">0 deps</div><div class="label">13 pure-Rust crates on <code>crates.io</code>, prebuilt Linux/macOS/Windows binaries &amp; <code>vexild</code> LSP</div></div>
-  </div>
+  <main class="wrap" id="top">
+    <div class="disambig">
+      <strong>Disambiguation</strong>
+      <span>This is <code>l4rp7/vexil</code> (<code>.vxl</code>), a zero-dependency Rust compiler &amp; scientific MCP server — unrelated to <code>vexil-lang/vexil</code>, the binary schema definition language.</span>
+    </div>
 
-  <h2>Interactive Self-Repair Oracle Walkthrough</h2>
-  <p class="lead" style="font-size:15px;margin-bottom:14px;">Instead of dumping 60 lines of cascading compiler noise into an LLM's context window, Vexil suppresses cascades and emits exact byte-span verified patches in ~1 millisecond.</p>
-  <div class="tabs">
-    <button class="tab active" onclick="selectCase(0, this)">1. Missing @[io] Effect</button>
-    <button class="tab" onclick="selectCase(1, this)">2. Missing @[async] Effect</button>
-    <button class="tab" onclick="selectCase(2, this)">3. Unhandled Fallible Return</button>
-  </div>
-  <div class="demo-grid">
-    <div>
-      <pre id="code-pane"></pre>
-      <div class="status-bar">
-        <span id="code-state" class="err"></span>
-        <button class="btn" id="patch-btn" onclick="applyPatch()">Apply Verified Patch</button>
+    <section class="hero">
+      <div>
+        <div class="eyebrow">13 Zero-Dep Rust Crates · C11 &amp; WASI · SHA-256 Receipts</div>
+        <h1>Verified scientific execution &amp; <em>systems</em> craft.</h1>
+        <p class="lead">
+          Vexil pairs a 13-crate pure-Rust compiler (explicit effects, portable C11/WASI backends, full <code>vexild</code> LSP, outward-rounded <code>vexil-kernel-1.2</code>) with a 2-tool MCP server (<code>vexil_find</code> + <code>vexil_exec</code>) over 63 executable scientific tools.
+        </p>
+
+        <div class="pill-row">
+          <a class="pill-btn primary" href="https://github.com/l4rp7/vexil">GitHub Repository</a>
+          <a class="pill-btn" href="https://github.com/l4rp7/vexil/releases/tag/v4.3.1">Release v4.3.1</a>
+          <a class="pill-btn" href="https://github.com/l4rp7/verified-science-proofs">6 Proof Bundles</a>
+          <a class="pill-btn" href="https://doi.org/10.5281/zenodo.25121139">Zenodo DOI</a>
+        </div>
+
+        <div class="install-tabs" role="tablist">
+          <button class="itab active" onclick="setInstall('curl', this)">Shell (SHA-256 Verified)</button>
+          <button class="itab" onclick="setInstall('cargo', this)">crates.io (Cargo)</button>
+        </div>
+        <div class="cmd-box">
+          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh</code>
+          <button class="copy-btn" onclick="copyEl('install-cmd', this)">Copy</button>
+        </div>
       </div>
-    </div>
-    <div>
-      <pre id="oracle-pane"></pre>
-    </div>
-  </div>
 
-  <h2>Wire Directly Into Claude Code or Cursor (<code>vexil mcp</code>)</h2>
-  <pre id="mcp-cfg">{
+      <div class="panel">
+        <div class="panel-head">
+          <span>example.vxl &amp; vexil sci-exec</span>
+          <span>compact receipt</span>
+        </div>
+        <pre><span class="cm">// Explicit effects &amp; precondition contract</span>
+<span class="kw">fn</span> safe_div(a: <span class="ty">int</span>, b: <span class="ty">int</span>) -&gt; <span class="ty">int</span> ! <span class="ty">int</span> <span class="kw">pre</span>(b &gt; 0) {
+    <span class="kw">guard</span> b &gt; 0 <span class="kw">else fail</span> 1;
+    <span class="kw">return</span> a / b;
+}
+
+<span class="kw">fn</span> main() @[io] -&gt; <span class="ty">void</span> {
+    println("ready");
+}
+
+<span class="cm">$ vexil sci-exec --receipt-mode compact \
+  'r = math.iv.krawczyk(1.41, 1.42, 0.0022249, 0.0022251, 2.82, 2.84)'</span>
+{"ok":true,"r":{"r":"text[72]:certified=true,
+  k=[1.414196077739,1.414231484099],
+  contraction=3.533569e-3"},"h":"94ecd092ce4dfbf6"}</pre>
+      </div>
+    </section>
+
+    <section class="chapter" id="mcp">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-num">01 / Agent Interface</div>
+          <h2>Two-Tool <em>Scientific</em> MCP Server</h2>
+        </div>
+        <p class="chapter-sub">
+          Rather than flooding an LLM context window with dozens of fragile tool schemas, <code>vexil mcp</code> exposes <code>vexil_find</code> + <code>vexil_exec</code> over 63 executable tools (51 native Rust kernels + 12 optional Python/Arb sidecar tools).
+        </p>
+      </div>
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head">
+            <span>Claude Code / Cursor / Codex Config</span>
+            <button class="copy-btn" onclick="copyEl('mcp-cfg', this)">Copy</button>
+          </div>
+          <pre id="mcp-cfg">$ vexil mcp --print-config
+{
   "mcpServers": {
     "vexil": {
       "command": "vexil",
@@ -89,64 +574,251 @@
     }
   }
 }</pre>
-  <p class="lead" style="font-size:14px;margin-top:10px;">Exposes 8 tools (<code>vexil_check</code>, <code>vexil_run</code>, <code>vexil_test</code>, <code>vexil_verify</code>, <code>vexil_fmt</code>, <code>vexil_build_wasm</code>, <code>vexil_ui</code>, and <code>vexil_grammar</code>) over RFC 8259 stdio JSON-RPC 2.0 with zero external dependencies.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>60-Second CLI Verification</span>
+            <span>examples/demo_60s.sh</span>
+          </div>
+          <pre>vexil sci-find "krawczyk" --k 3
+vexil wrap --domain math --bundle /tmp/demo --name demo
+vexil wrap-verify /tmp/demo
+bash examples/demo_60s.sh</pre>
+        </div>
+      </div>
+    </section>
 
-  <h2>Quickstart</h2>
-  <pre>vexil new hello_ai
-cd hello_ai
-vexil check
-vexil test
-vexil run -- Alice
-vexil run --target wasi</pre>
+    <section class="chapter" id="oracle">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-num">02 / Compiler Diagnostics</div>
+          <h2>Self-Repair <em>Oracle</em> Walkthrough</h2>
+        </div>
+        <p class="chapter-sub">
+          <code>vexil check --json</code> suppresses cascading compiler noise and emits exact byte-span patches verified by the typechecker.
+        </p>
+      </div>
+      <div class="tabs">
+        <button class="tab active" onclick="selectCase(0, this)">1. Missing @[io]</button>
+        <button class="tab" onclick="selectCase(1, this)">2. Missing @[async]</button>
+        <button class="tab" onclick="selectCase(2, this)">3. Unhandled Fallible Return</button>
+      </div>
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head">
+            <span>source.vxl</span>
+            <span id="code-state" class="err-txt">1 root error</span>
+          </div>
+          <pre id="code-pane"></pre>
+          <div class="panel-foot">
+            <span>Verified byte-span patch</span>
+            <button class="copy-btn" id="patch-btn" onclick="togglePatch()">Apply Verified Patch</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>vexil check --json</span>
+            <span>vexil.oracle.v1</span>
+          </div>
+          <pre id="oracle-pane"></pre>
+        </div>
+      </div>
+    </section>
 
-  <footer>
-    <span>Built by <strong>Shlok Bendkule</strong> (<a href="https://github.com/l4rp7">l4rp7</a> · <a href="https://orcid.org/0009-0004-8376-4387">ORCID</a>)</span>
-    <span>MIT License · <a href="https://github.com/l4rp7/vexil/blob/main/benchmarks/REPORT.md">tiktoken Benchmarks</a> · <a href="https://github.com/l4rp7/vexil/blob/main/benchmarks/ORACLE_EVAL_REPORT.md">Oracle Eval Report</a></span>
-  </footer>
-</div>
-<script>
-const CASES = [
-  {
-    broken: `fn main() -> void {\n\tprintln("Hello from Vexil!");\n}`,
-    fixed: `fn main() @[io] -> void {\n\tprintln("Hello from Vexil!");\n}`,
-    oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 0,\n  "diagnostics": [{\n    "code": "VXL-E001",\n    "msg": "calling \`println\` requires effect \`@[io]\`",\n    "patches": [{\n      "desc": "add missing effect \`@[io]\` to fn \`main\`",\n      "replacement": "@[io] "\n    }]\n  }]\n}`
-  },
-  {
-    broken: `fn worker(x: int) -> int { return x * 2; }\n\nfn main() @[io] -> void {\n\tlet t = spawn_task(worker, 21);\n\tprint(join_task(t));\n}`,
-    fixed: `fn worker(x: int) -> int { return x * 2; }\n\nfn main() @[io, async] -> void {\n\tlet t = spawn_task(worker, 21);\n\tprint(join_task(t));\n}`,
-    oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 1,\n  "diagnostics": [{\n    "code": "VXL-C001",\n    "msg": "structured task spawn requires effect \`@[async]\`",\n    "patches": [{\n      "desc": "add missing effect \`@[async]\` to fn \`main\`",\n      "replacement": "@[io, async] "\n    }]\n  }]\n}`
-  },
-  {
-    broken: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n\tguard b > 0 else fail 1;\n\treturn a / b;\n}\n\nfn run(x: int) -> int {\n\treturn safe_div(x, 2)?;\n}`,
-    fixed: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n\tguard b > 0 else fail 1;\n\treturn a / b;\n}\n\nfn run(x: int) -> int ! int {\n\treturn safe_div(x, 2)?;\n}`,
-    oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 0,\n  "diagnostics": [{\n    "code": "VXL-R002",\n    "msg": "operator \`?\` requires fallible return type \`! int\`",\n    "patches": [{\n      "desc": "propagate error type \`! int\` on fn \`run\`",\n      "replacement": " ! int"\n    }]\n  }]\n}`
-  }
-];
-let cur = 0, patched = false;
-function render() {
-  const c = CASES[cur];
-  document.getElementById('code-pane').textContent = patched ? c.fixed : c.broken;
-  document.getElementById('oracle-pane').textContent = patched
-    ? '{\n  "schema": "vexil.oracle.v1",\n  "ok": true,\n  "roots": 0,\n  "cascades_suppressed": 0,\n  "diagnostics": []\n}'
-    : c.oracle;
-  const st = document.getElementById('code-state');
-  st.textContent = patched ? 'OK (1.1 ms, 0 errors)' : '1 root error (verified patch ready)';
-  st.className = patched ? 'ok' : 'err';
-  document.getElementById('patch-btn').textContent = patched ? 'Reset Broken Code' : 'Apply Verified Patch';
-}
-function selectCase(i, btn) {
-  cur = i; patched = false;
-  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-  render();
-}
-function applyPatch() { patched = !patched; render(); }
-function copyText(id, btn) {
-  navigator.clipboard.writeText(document.getElementById(id).textContent);
-  btn.textContent = 'Copied!';
-  setTimeout(() => btn.textContent = 'Copy', 1400);
-}
-render();
-</script>
+    <section class="chapter" id="architecture">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-num">03 / Toolchain</div>
+          <h2>Zero-Dependency <em>Workspace</em></h2>
+        </div>
+        <p class="chapter-sub">
+          13 pure-Rust crates with zero external crate dependencies in core, 238 workspace tests, and 25,000 fuzz inputs (0 panics).
+        </p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 260px;">Component</th>
+              <th>Capabilities</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Frontend &amp; Type System</strong><br><code>vexil_lexer</code>, <code>parser</code>, <code>typeck</code></td>
+              <td>Explicit algebraic effects (<code>@[io]</code>, <code>@[fs]</code>, <code>@[net]</code>, <code>@[clock]</code>, <code>@[async]</code>), <code>Option</code>/<code>Result</code>, preconditions, and causal JSON diagnostics.</td>
+            </tr>
+            <tr>
+              <td><strong>Native &amp; WASI Backends</strong><br><code>vexil_codegen_c</code>, <code>codegen_wasm</code></td>
+              <td>Portable C11 (<code>--target native|c|cdylib</code>, compiled with <code>-ffp-contract=off</code>) and standalone WebAssembly / WASI Preview 1.</td>
+            </tr>
+            <tr>
+              <td><strong>Verification Kernel</strong><br><code>vexil_verify</code></td>
+              <td><code>vexil-kernel-1.2</code>: symbolic AD, outward-rounded Krawczyk root enclosures, Sylvester PSD minors, and cryptographic <code>source_sha256</code> / <code>witness_sha256</code> binding.</td>
+            </tr>
+            <tr>
+              <td><strong>LSP 3.17 Daemon</strong><br><code>vexil_lsp</code> (<code>vexild</code>)</td>
+              <td>Full editor support: completion, hover, go-to-definition, formatting, document symbols, diagnostics, and quick-fix code actions.</td>
+            </tr>
+            <tr>
+              <td><strong>Bundler &amp; Lockfiles</strong><br><code>vexil_pkg</code></td>
+              <td>Multi-file <code>import</code> bundler with deterministic SHA-256 <code>vexil.lock</code> verification.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="proofs">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-num">04 / Verified Registry</div>
+          <h2>Triple-Oracle <em>Proof</em> Bundles</h2>
+        </div>
+        <p class="chapter-sub">
+          Six reproducible bundles in <a href="https://github.com/l4rp7/verified-science-proofs"><code>l4rp7/verified-science-proofs</code></a> (76 kernel rules, 48/48 SHA-256 checksums). See <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md"><code>REPRODUCE.md</code></a> for from-scratch verification and a 1-character tamper test.
+        </p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Domain</th>
+              <th>Bundle</th>
+              <th>Vexil Kernel</th>
+              <th>Lean 4 Stage</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Climate Dynamics</strong></td>
+              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/climate_dynamics/saltzman_maasch_3d_bautin">Saltzman–Maasch 3D Bautin</a></td>
+              <td>10 rules checked</td>
+              <td>17 theorems, 0 sorry</td>
+            </tr>
+            <tr>
+              <td><strong>Quantum Information</strong></td>
+              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/quantum_info/depolarizing_low_noise_thresholds">Depolarizing Channel Thresholds</a></td>
+              <td>11 rules checked</td>
+              <td>All pass, 0 sorry</td>
+            </tr>
+            <tr>
+              <td><strong>Non-Hermitian Photonics</strong></td>
+              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/photonics/nonhermitian_ep_restoration">EP Restoration</a></td>
+              <td>11 rules checked</td>
+              <td>13 theorems, 0 sorry</td>
+            </tr>
+            <tr>
+              <td><strong>Chemical Reaction Networks</strong></td>
+              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/crnt/crnt_class3_bautin">Class 3 Bautin Bifurcation</a></td>
+              <td>13 rules checked</td>
+              <td>11 theorems, 0 sorry</td>
+            </tr>
+            <tr>
+              <td><strong>Celestial Mechanics</strong></td>
+              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/celestial_mechanics/coorbital_1plusN_problem14">Albouy–Cabral–Santos Problem 14</a></td>
+              <td>19 rules checked</td>
+              <td>23 theorems, 0 sorry</td>
+            </tr>
+            <tr>
+              <td><strong>Power Grids</strong></td>
+              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/power_grids/lossy_5bus_pv_powerflow">Lossy 5-Bus PV Power-Flow</a></td>
+              <td>12 rules checked</td>
+              <td>5 theorems, 0 sorry</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="chapter" id="tcb">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-num">05 / Provenance &amp; Rigor</div>
+          <h2>Trusted Computing <em>Base</em></h2>
+        </div>
+        <p class="chapter-sub">
+          Explicit verification boundaries and honest scope for third-party reviewers.
+        </p>
+      </div>
+      <div class="tcb-box">
+        <ul>
+          <li><strong>Outward-rounded intervals, not unverified float64:</strong> <code>vexil-kernel-1.2</code> (compiled with <code>-ffp-contract=off</code>), <code>mpmath.iv</code> (60–65 digits), and <code>Arb/FLINT</code> track mathematically rigorous real-number enclosures with guaranteed outward rounding bounds.</li>
+          <li><strong>Explicit TCB trust levels:</strong> Only the <strong>Lean 4 kernel</strong> (<code>0 sorry</code>, <code>0</code> custom axioms) is a formally audited proof assistant kernel. The Rust (<code>vexil-kernel-1.2</code>) and Python (<code>mpmath.iv</code>) stages are independent cross-checked verifiers that are <em>not</em> themselves formally verified inside Lean 4.</li>
+          <li><strong>Independent solo work:</strong> Both <code>l4rp7/vexil</code> and <code>l4rp7/verified-science-proofs</code> are independent solo-authored works by Shlok Bendkule (not peer-reviewed or externally audited). Third-party reproduction and adversarial review are invited via <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md"><code>REPRODUCE.md</code></a>.</li>
+        </ul>
+      </div>
+    </section>
+
+    <footer>
+      <span>Built by <a href="https://l4rp7.github.io/">Shlok Bendkule</a> · ORCID <a href="https://orcid.org/0009-0004-8376-4387">0009-0004-8376-4387</a></span>
+      <span>MIT License · <a href="https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md">Spec</a> · <a href="https://github.com/l4rp7/vexil/blob/main/docs/MCP_GUIDE.md">MCP Guide</a> · <a href="https://crates.io/crates/vexil_cli">crates.io</a></span>
+    </footer>
+  </main>
+
+  <script>
+    const scrollLine = document.getElementById("scroll-line");
+    const topbar = document.getElementById("topbar");
+    window.addEventListener("scroll", () => {
+      const h = document.documentElement.scrollHeight - window.innerHeight;
+      const p = h > 0 ? Math.min(1, Math.max(0, window.scrollY / h)) : 0;
+      scrollLine.style.transform = `scaleX(${p})`;
+      topbar.classList.toggle("is-scrolled", window.scrollY > 18);
+    }, { passive: true });
+
+    const INSTALLS = {
+      curl: "curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh",
+      cargo: "cargo install vexil_cli"
+    };
+    function setInstall(mode, btn) {
+      document.getElementById("install-cmd").textContent = INSTALLS[mode];
+      document.querySelectorAll(".itab").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+    function copyEl(id, btn) {
+      navigator.clipboard.writeText(document.getElementById(id).textContent);
+      const prev = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = prev; }, 1200);
+    }
+
+    const CASES = [
+      {
+        broken: `fn main() -> void {\n  println("Hello from Vexil");\n}`,
+        fixed: `fn main() @[io] -> void {\n  println("Hello from Vexil");\n}`,
+        oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 0,\n  "diagnostics": [{\n    "code": "VXL-E001",\n    "msg": "calling \`println\` requires effect \`@[io]\`",\n    "patches": [{ "replacement": "@[io] " }]\n  }]\n}`
+      },
+      {
+        broken: `fn worker(x: int) -> int { return x * 2; }\n\nfn main() @[io] -> void {\n  let t = spawn_task(worker, 21);\n  print(join_task(t));\n}`,
+        fixed: `fn worker(x: int) -> int { return x * 2; }\n\nfn main() @[io, async] -> void {\n  let t = spawn_task(worker, 21);\n  print(join_task(t));\n}`,
+        oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 1,\n  "diagnostics": [{\n    "code": "VXL-C001",\n    "msg": "structured task spawn requires effect \`@[async]\`",\n    "patches": [{ "replacement": "@[io, async] " }]\n  }]\n}`
+      },
+      {
+        broken: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n  guard b > 0 else fail 1;\n  return a / b;\n}\n\nfn run(x: int) -> int {\n  return safe_div(x, 2)?;\n}`,
+        fixed: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n  guard b > 0 else fail 1;\n  return a / b;\n}\n\nfn run(x: int) -> int ! int {\n  return safe_div(x, 2)?;\n}`,
+        oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 0,\n  "diagnostics": [{\n    "code": "VXL-R002",\n    "msg": "operator \`?\` requires fallible return type \`! int\`",\n    "patches": [{ "replacement": " ! int" }]\n  }]\n}`
+      }
+    ];
+    let cur = 0, patched = false;
+    function render() {
+      const c = CASES[cur];
+      document.getElementById("code-pane").textContent = patched ? c.fixed : c.broken;
+      document.getElementById("oracle-pane").textContent = patched
+        ? `{\n  "schema": "vexil.oracle.v1",\n  "ok": true,\n  "roots": 0,\n  "cascades_suppressed": 0,\n  "diagnostics": []\n}`
+        : c.oracle;
+      const st = document.getElementById("code-state");
+      st.textContent = patched ? "OK (0 errors)" : "1 root error";
+      st.className = patched ? "ok-txt" : "err-txt";
+      document.getElementById("patch-btn").textContent = patched ? "Reset" : "Apply Verified Patch";
+    }
+    function selectCase(i, btn) {
+      cur = i; patched = false;
+      document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      render();
+    }
+    function togglePatch() { patched = !patched; render(); }
+    render();
+  </script>
 </body>
 </html>
