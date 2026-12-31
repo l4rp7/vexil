@@ -109,7 +109,7 @@ jobs:
                   if r.returncode == 101 or r.returncode < 0:
                       print(f"PANIC/SIGNAL on kernel-check fuzz_{idx}: rc={r.returncode}", file=sys.stderr)
                       sys.exit(1)
-          mcp_bad = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vexil_run","arguments":{"source":"fn main(){}"}}}\nnot-json\n\'
+          mcp_bad = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vexil_run","arguments":{"source":"fn main(){}"}}}\nnot-json\n'
           r = subprocess.run([vexil, "mcp"], input=mcp_bad, capture_output=True, timeout=10)
           if r.returncode == 101 or r.returncode < 0:
               print(f"PANIC/SIGNAL on MCP fuzz: rc={r.returncode}", file=sys.stderr)
