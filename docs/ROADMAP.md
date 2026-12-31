@@ -8,7 +8,7 @@
 - **Verification (`vexil-kernel-1.2`)**: Tier 1 interval/sign div-by-zero checks, Tier 3 boundary fuzzing, arbitrary-precision `BigInt` exact linear conservation & `1×1`–`4×4` Sylvester PSD, and outward-rounded interval Krawczyk / Lyapunov witness verification.
 - **Preprint Scaffold (`vexil preprint`)**: ArXiv-ready LaTeX/Markdown base preprints with sealed `VEXIL-VERIFIED` blocks, comment-aware Lean 4 `sorry`/`admit` auditing, and `--check --witness` cryptographic verification.
 - **Release Distribution**: Prebuilt binaries for static Linux (`x86_64-unknown-linux-musl`), macOS (`arm64` + `x86_64`), and Windows (`x86_64`), plus 13 crates on `crates.io`.
-- **External Proof Portfolio**: `https://github.com/l4rp7/verified-science-proofs` (8 domains, 102 kernel rules).
+- **External Proof Portfolio**: `https://github.com/l4rp7/verified-science-proofs` (9 domains, 114 kernel rules).
 
 ## Known Missing Capabilities (Not Yet Built)
 - No dependent type system, interactive tactic engine, totality/termination checker, or Mathlib-scale library (use Lean 4 alongside Vexil for formal proof obligations).
