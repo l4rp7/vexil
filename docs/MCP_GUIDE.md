@@ -1,4 +1,4 @@
-# Vexil MCP Server Guide (`v4.4.2`)
+# Vexil MCP Server Guide (`v4.4.3`)
 
 `vexil mcp` runs a zero-dependency local Model Context Protocol (MCP) stdio server supporting both `Content-Length` framed and newline-delimited JSON-RPC 2.0 (negotiating `protocolVersion` `2025-06-18`, `2025-03-26`, or `2024-11-05`).
 

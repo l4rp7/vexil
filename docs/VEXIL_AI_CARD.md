@@ -1,4 +1,4 @@
-# Vexil v4.4.2 AI Card (2-Tool Stateful MCP)
+# Vexil v4.4.3 AI Card (2-Tool Stateful MCP)
 
 Default `vexil mcp` exposes **two** MCP tools over a **64-tool** scientific catalog (`52` native Rust + `12` optional Python sidecar). Pass `--full-tools` only when you also need `.vxl` compiler/IDE tools.
 

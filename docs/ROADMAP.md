@@ -2,7 +2,7 @@
 
 > **Alpha Status:** Vexil is early-stage, solo-authored software. Language syntax (`.vxl`), stdlib APIs, CLI flags, and MCP tool signatures are not yet frozen at 1.0 and may change between minor versions.
 
-## Current Baseline (`v4.4.2`)
+## Current Baseline (`v4.4.3`)
 - **Core Compiler & Runtime**: 13 zero-external-crate Rust workspace crates (`MSRV 1.63.0`, `RUSTFLAGS="-D warnings"` clean, `244/244` tests passing).
 - **Scientific Catalog**: 52 native `[R]`-tier Rust kernels + 12 `[S]`-tier Python sidecars (30s timeout, 16 MiB cap) = **64 executable tools** (`--receipt-mode full|compact`), including `doc.preprint`.
 - **Verification (`vexil-kernel-1.2`)**: Tier 1 interval/sign div-by-zero checks, Tier 3 boundary fuzzing, arbitrary-precision `BigInt` exact linear conservation & `1×1`–`4×4` Sylvester PSD, and outward-rounded interval Krawczyk / Lyapunov witness verification.

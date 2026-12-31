@@ -1,4 +1,4 @@
-# Vexil Threat Model & Trust Boundaries (`v4.4.2`)
+# Vexil Threat Model & Trust Boundaries (`v4.4.3`)
 
 This document states the explicit security assumptions, trust boundaries, and non-goals of `l4rp7/vexil` (alpha / early-stage software).
 
@@ -15,7 +15,7 @@ This document states the explicit security assumptions, trust boundaries, and no
 
 ### A. Untrusted `.vxl` Source or Witness JSON
 - **Threat**: Crafted `.vxl` files, deeply nested expressions, or malformed witness JSON triggering panics, stack overflows, or unbounded allocation in `vexil check`, `vexil verify`, `vexil kernel-check`, or `vexild`.
-- **Mitigation**: Pure safe Rust across core modules, explicit error diagnostics instead of `unwrap()` on user input, arbitrary-precision `BigInt` for integer conservation/Sylvester rules, and adversarial/fuzz smoke checks in CI.
+- **Mitigation**: Pure safe Rust across core modules, explicit error diagnostics instead of `unwrap()` on user input, arbitrary-precision `BigInt` (capped at 10,000 decimal digits), bounded JSON recursion (`MAX_JSON_DEPTH = 64`), strict UTF-8 string validation, bounded interval DAG evaluation (`MAX_DAG_NODES = 4,096`) with finite-interval enforcement, and adversarial red-team/fuzz checks in CI.
 
 ### B. MCP Stdio Server (`vexil mcp`)
 - **Threat**: Prompt-injected or malformed JSON-RPC tool calls from an LLM client attempting arbitrary command execution, path traversal, or memory exhaustion.
@@ -25,7 +25,7 @@ This document states the explicit security assumptions, trust boundaries, and no
 - **Threat**: Prose edits (by a human or AI co-author) accidentally or maliciously altering certified numbers, hashes, or axiom counts inside a generated `.tex` / `.md` preprint.
 - **Mitigation**:
   - **Standalone `vexil preprint --check <file>` (`inline_drift_check`)**: Detects accidental edits inside `% BEGIN VEXIL-VERIFIED` / `<!-- BEGIN VEXIL-VERIFIED -->` against the inline SHA-256 comment. Does **not** defend against an adversary who edits both a number and the inline comment.
-  - **Cryptographic `vexil preprint --check <file> --witness <witness.json> [--source <.vxl>] [--lean <.lean>]` (`witness_verified`)**: Re-runs `vexil-kernel-1.2` on the witness and compares the recomputed sealed block hash against the file, rejecting forged inline hashes with exit code `1`.
+  - **Cryptographic `vexil preprint --check <file> --witness <witness.json> [--source <.vxl>] [--lean <.lean>]` (`witness_verified`)**: Re-runs `vexil-kernel-1.2` on the witness and compares the recomputed sealed block hash against the file, rejecting forged inline hashes, duplicate `VEXIL-VERIFIED` markers, LaTeX `\iffalse`/`comment` hiding around sealed blocks, and Lean 4 soundness escapes (`sorryAx`, `private axiom`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `ofReduceBool`, `trustCompiler`, char-literal string desync, and `s!"..."` interpolation hiding) with exit code `1`.
 
 ### D. Package Lockfile Integrity (`vexil.lock`)
 - **Threat**: Tampered or drifted dependency artifacts in reproducible scientific runs.

@@ -92,9 +92,14 @@ enum JVal {
     Obj(Vec<(String, JVal)>),
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+const MAX_BIGINT_DIGITS: usize = 10_000;
+const MAX_DAG_NODES: usize = 4_096;
+
 struct JParser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> JParser<'a> {
@@ -109,28 +114,30 @@ impl<'a> JParser<'a> {
             return Err("expected JSON string".into());
         }
         self.i += 1;
-        let mut out = String::new();
+        let mut raw = Vec::new();
         while self.i < self.b.len() {
             let c = self.b[self.i];
             self.i += 1;
             if c == b'"' {
-                return Ok(out);
+                return String::from_utf8(raw).map_err(|_| "invalid UTF-8 in JSON string".into());
             }
             if c == b'\\' {
                 if self.i >= self.b.len() { return Err("unterminated escape".into()); }
                 let e = self.b[self.i];
                 self.i += 1;
                 match e {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => raw.push(b'"'),
+                    b'\\' => raw.push(b'\\'),
+                    b'/' => raw.push(b'/'),
+                    b'n' => raw.push(b'\n'),
+                    b'r' => raw.push(b'\r'),
+                    b't' => raw.push(b'\t'),
                     _ => return Err("unsupported JSON escape".into()),
                 }
+            } else if c < 0x20 {
+                return Err("unescaped control character in JSON string".into());
             } else {
-                out.push(c as char);
+                raw.push(c);
             }
         }
         Err("unterminated JSON string".into())
@@ -154,39 +161,74 @@ impl<'a> JParser<'a> {
         match self.b[self.i] {
             b'"' => Ok(JVal::Str(self.parse_str()?)),
             b'[' => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(format!("JSON nesting depth exceeds kernel limit ({})", MAX_JSON_DEPTH));
+                }
+                self.depth += 1;
                 self.i += 1;
                 let mut arr = Vec::new();
                 self.skip_ws();
-                if self.i < self.b.len() && self.b[self.i] == b']' { self.i += 1; return Ok(JVal::Arr(arr)); }
+                if self.i < self.b.len() && self.b[self.i] == b']' {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(JVal::Arr(arr));
+                }
                 loop {
-                    arr.push(self.parse_val()?);
+                    let elem = self.parse_val();
+                    let elem = match elem {
+                        Ok(v) => v,
+                        Err(e) => { self.depth -= 1; return Err(e); }
+                    };
+                    arr.push(elem);
                     self.skip_ws();
                     if self.i < self.b.len() && self.b[self.i] == b',' { self.i += 1; continue; }
                     if self.i < self.b.len() && self.b[self.i] == b']' { self.i += 1; break; }
+                    self.depth -= 1;
                     return Err("expected `,` or `]` in array".into());
                 }
+                self.depth -= 1;
                 Ok(JVal::Arr(arr))
             }
             b'{' => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(format!("JSON nesting depth exceeds kernel limit ({})", MAX_JSON_DEPTH));
+                }
+                self.depth += 1;
                 self.i += 1;
                 let mut kvs = Vec::new();
                 self.skip_ws();
-                if self.i < self.b.len() && self.b[self.i] == b'}' { self.i += 1; return Ok(JVal::Obj(kvs)); }
-                loop {
-                    let k = self.parse_str()?;
-                    self.skip_ws();
-                    if self.i >= self.b.len() || self.b[self.i] != b':' { return Err("expected `:`".into()); }
+                if self.i < self.b.len() && self.b[self.i] == b'}' {
                     self.i += 1;
-                    let v = self.parse_val()?;
+                    self.depth -= 1;
+                    return Ok(JVal::Obj(kvs));
+                }
+                loop {
+                    let k = match self.parse_str() {
+                        Ok(s) => s,
+                        Err(e) => { self.depth -= 1; return Err(e); }
+                    };
+                    self.skip_ws();
+                    if self.i >= self.b.len() || self.b[self.i] != b':' {
+                        self.depth -= 1;
+                        return Err("expected `:`".into());
+                    }
+                    self.i += 1;
+                    let v = match self.parse_val() {
+                        Ok(val) => val,
+                        Err(e) => { self.depth -= 1; return Err(e); }
+                    };
                     if kvs.iter().any(|(ek, _)| ek == &k) {
+                        self.depth -= 1;
                         return Err(format!("duplicate JSON key `{}` rejected", k));
                     }
                     kvs.push((k, v));
                     self.skip_ws();
                     if self.i < self.b.len() && self.b[self.i] == b',' { self.i += 1; continue; }
                     if self.i < self.b.len() && self.b[self.i] == b'}' { self.i += 1; break; }
+                    self.depth -= 1;
                     return Err("expected `,` or `}` in object".into());
                 }
+                self.depth -= 1;
                 Ok(JVal::Obj(kvs))
             }
             b'-' | b'0'..=b'9' => Ok(JVal::Num(self.parse_num()?)),
@@ -280,6 +322,9 @@ impl BigInt {
         };
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("invalid integer string `{}`", raw));
+        }
+        if digits.len() > MAX_BIGINT_DIGITS {
+            return Err(format!("integer string exceeds kernel limit ({} digits)", MAX_BIGINT_DIGITS));
         }
         let mut limbs = Vec::with_capacity((digits.len() + 8) / 9);
         let bytes = digits.as_bytes();
@@ -518,7 +563,7 @@ fn check_lyapunov_contraction(obj: &[(String, JVal)], id: &str, axioms: &[String
         }
     }
     let frob_p = sqrt_up(sum_sq_p);
-    if frob_p > eps_p {
+    if !frob_p.is_finite() || !(frob_p <= eps_p) {
         return Err(format!("Cholesky residual ||L*L^T - P||_F <= {:.3e} exceeds eps_P {:.3e}", frob_p, eps_p));
     }
 
@@ -573,6 +618,9 @@ fn check_lyapunov_contraction(obj: &[(String, JVal)], id: &str, axioms: &[String
             }
         }
     }
+    if !p_max_hi.is_finite() || !(p_max_hi > 0.0) {
+        return Err("LyapunovContractionWitness: non-finite or non-positive lambda_max(P)".into());
+    }
     if !(p_min_lo > 0.0) {
         return Err(format!("could not certify lambda_min(P) > 0 (got {:.3e}); provide L_inv witness", p_min_lo));
     }
@@ -602,7 +650,7 @@ fn check_lyapunov_contraction(obj: &[(String, JVal)], id: &str, axioms: &[String
         }
     }
     let frob_l = sqrt_up(sum_sq_l);
-    if frob_l > eps_l {
+    if !frob_l.is_finite() || !(frob_l <= eps_l) {
         return Err(format!("Lyapunov residual ||A^T P + P A + Q||_F <= {:.3e} exceeds eps_L {:.3e}", frob_l, eps_l));
     }
     let gamma = sub_dn(q_min_lo, frob_l);
@@ -613,13 +661,13 @@ fn check_lyapunov_contraction(obj: &[(String, JVal)], id: &str, axioms: &[String
     // 5. Certified contraction radius r_e and invariant sublevel axis-aligned box r_box
     let denom = mul_up(mul_up(2.0, p_max_hi), c_lip);
     let cert_re = div_dn(gamma, denom);
-    if claimed_re > cert_re {
+    if !cert_re.is_finite() || !(claimed_re <= cert_re) {
         return Err(format!("claimed_r_e {:.6e} exceeds kernel-certified bound {:.6e}", claimed_re, cert_re));
     }
     // For e in [-r_box, r_box]^n, ||e||_2^2 <= n * r_box^2 => e^T P e <= p_max_hi * n * r_box^2 <= p_min_lo * r_e^2
     let ratio = div_dn(p_min_lo, mul_up(n as f64, p_max_hi));
     let cert_rbox = mul_dn(claimed_re, sqrt_dn(ratio));
-    if claimed_rbox > cert_rbox {
+    if !cert_rbox.is_finite() || !(claimed_rbox <= cert_rbox) {
         return Err(format!("claimed_r_box {:.6e} exceeds kernel-certified sublevel box {:.6e}", claimed_rbox, cert_rbox));
     }
 
@@ -818,6 +866,7 @@ pub fn cos_iv(a: (f64, f64)) -> (f64, f64) {
 
 fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64, f64), String> {
     if nodes.is_empty() { return Err("Interval DAG: empty dag".into()); }
+    if nodes.len() > MAX_DAG_NODES { return Err(format!("Interval DAG: node count {} exceeds kernel limit ({})", nodes.len(), MAX_DAG_NODES)); }
     let mut vals: Vec<(f64, f64)> = Vec::with_capacity(nodes.len());
     for nd in nodes {
         let o = j_obj(nd)?;
@@ -879,6 +928,9 @@ fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64
             }
             _ => return Err(format!("unsupported interval op `{}`", op)),
         };
+        if !iv.0.is_finite() || !iv.1.is_finite() || !(iv.0 <= iv.1) {
+            return Err("Interval DAG: non-finite or inverted interval".into());
+        }
         vals.push(iv);
     }
     Ok(*vals.last().unwrap())
@@ -888,6 +940,7 @@ fn eval_interval_dag(nodes: &[JVal], args: Option<&[(f64, f64)]>) -> Result<(f64
 /// Returns `(primal_interval, grad_intervals[0..n])` with provable outward rounding.
 fn eval_interval_dag_ad(nodes: &[JVal], args: &[(f64, f64)], n: usize) -> Result<((f64, f64), Vec<(f64, f64)>), String> {
     if nodes.is_empty() { return Err("Krawczyk AD DAG: empty dag".into()); }
+    if nodes.len() > MAX_DAG_NODES { return Err(format!("Krawczyk AD DAG: node count {} exceeds kernel limit ({})", nodes.len(), MAX_DAG_NODES)); }
     let mut vals: Vec<(f64, f64)> = Vec::with_capacity(nodes.len());
     let mut grads: Vec<Vec<(f64, f64)>> = Vec::with_capacity(nodes.len());
     for nd in nodes {
@@ -975,6 +1028,14 @@ fn eval_interval_dag_ad(nodes: &[JVal], args: &[(f64, f64)], n: usize) -> Result
             }
             _ => return Err(format!("unsupported interval AD op `{}`", op)),
         };
+        if !iv.0.is_finite() || !iv.1.is_finite() || !(iv.0 <= iv.1) {
+            return Err("Krawczyk AD DAG: non-finite or inverted primal interval".into());
+        }
+        for gk in &g {
+            if !gk.0.is_finite() || !gk.1.is_finite() || !(gk.0 <= gk.1) {
+                return Err("Krawczyk AD DAG: non-finite or inverted derivative interval".into());
+            }
+        }
         vals.push(iv);
         grads.push(g);
     }
@@ -989,7 +1050,7 @@ fn check_interval_enclosure(obj: &[(String, JVal)], id: &str, axioms: &[String])
     let claimed_lo = j_num(j_get(obj, "claimed_lo")?)?;
     let claimed_hi = j_num(j_get(obj, "claimed_hi")?)?;
     let (lo, hi) = eval_interval_dag(nodes, None)?;
-    if claimed_lo > lo || claimed_hi < hi {
+    if !lo.is_finite() || !hi.is_finite() || !(claimed_lo <= lo && hi <= claimed_hi) {
         return Err(format!("IntervalEnclosureWitness FAILED: computed [{:.6e}, {:.6e}] not inside claimed [{:.6e}, {:.6e}]", lo, hi, claimed_lo, claimed_hi));
     }
     Ok(CheckedStep {
@@ -1244,7 +1305,8 @@ pub fn kernel_check_witness_with_source(
     }
     let raw_payload = format!("{}}}", trimmed[..comma_idx].trim_end());
     let actual_hash = sha256_hex(raw_payload.as_bytes());
-    if claimed_hash != actual_hash {
+    let claimed_hash_lc = claimed_hash.to_ascii_lowercase();
+    if claimed_hash_lc != actual_hash {
         let compact_payload = {
             let mut out = String::with_capacity(raw_payload.len());
             let mut in_str = false;
@@ -1274,12 +1336,12 @@ pub fn kernel_check_witness_with_source(
             out
         };
         let compact_hash = sha256_hex(compact_payload.as_bytes());
-        if claimed_hash != compact_hash {
+        if claimed_hash_lc != compact_hash {
             return Err(format!("witness_sha256 mismatch: expected {}, got {}", actual_hash, claimed_hash));
         }
     }
 
-    let mut parser = JParser { b: trimmed.as_bytes(), i: 0 };
+    let mut parser = JParser { b: trimmed.as_bytes(), i: 0, depth: 0 };
     let root = parser.parse_val()?;
     parser.skip_ws();
     if parser.i != trimmed.len() {
@@ -1385,10 +1447,10 @@ pub fn render_paper_markdown(report: &KernelReport, m: &Module, vxl_filename: &s
     out.push_str("| Step | Tier | Rule | Kernel-Verified Claim & Residual |\n| --- | --- | --- | --- |\n");
     for s in &report.steps {
         let tier = match s.rule.as_str() {
-            "ExactLinearConservation" => "Kernel-Proved (Exact `i128`)",
+            "ExactLinearConservation" => "Kernel-Proved (Exact `BigInt`)",
             "LyapunovContractionWitness" => "Certified-Inner-Regime (Outward IEEE-754)",
             "IntervalEnclosureWitness" => "Certified-Inner-Regime (Outward Interval)",
-            "ExactIntegerSylvesterPSD" => "Kernel-Proved (Exact `i128`, 0 float axioms)",
+            "ExactIntegerSylvesterPSD" => "Kernel-Proved (Exact `BigInt`, 0 float axioms)",
             "KrawczykRootWitness" => "Certified-Nonlinear-Root (Outward Krawczyk)",
             _ => "Runtime-Guarded",
         };
@@ -1412,6 +1474,24 @@ pub fn render_paper_markdown(report: &KernelReport, m: &Module, vxl_filename: &s
     out
 }
 
+fn sanitize_lean_ident(name: &str) -> String {
+    let mut safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let is_kw = matches!(
+        safe.as_str(),
+        "theorem" | "lemma" | "axiom" | "def" | "sorry" | "admit" | "end" | "namespace"
+            | "by" | "where" | "in" | "let" | "fun" | "match" | "with" | "if" | "then"
+            | "else" | "true" | "false" | "unsafe" | "private" | "protected" | "import"
+            | "open" | "section" | "structure" | "inductive" | "class" | "instance"
+    );
+    if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() || is_kw {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
 /// Renders a standalone Lean 4 cross-check file (zero Mathlib required for integer conservation theorems).
 pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
     let mut out = String::new();
@@ -1422,10 +1502,7 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
     for (idx, s) in report.steps.iter().enumerate() {
         if let Some((name, coeffs, qty)) = &s.lean_conservation {
             if coeffs.is_empty() { continue; }
-            let mut safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
-            if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
-                safe.insert(0, '_');
-            }
+            let mut safe = sanitize_lean_ident(name);
             safe.push_str(&format!("_s{}", idx + 1));
             let terms: Vec<String> = coeffs.iter().zip(qty.iter())
                 .map(|(c, q)| format!("(({} : Int) * ({} : Int))", c, q))
@@ -1433,8 +1510,7 @@ pub fn render_lean4_crosscheck(report: &KernelReport) -> String {
             out.push_str(&format!("theorem {} : {} = 0 := by decide\n\n", safe, terms.join(" + ")));
             emitted += 1;
         } else if let Some((name, mat)) = &s.lean_sylvester {
-            let mut safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
-            if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() { safe.insert(0, '_'); }
+            let safe = sanitize_lean_ident(name);
             let n = mat.len();
             // Emit exact Lean 4 Int determinant > 0 theorems for every leading principal minor k=1..=n
             fn lean_det_expr(m: &[Vec<String>], k: usize) -> String {
@@ -1586,5 +1662,170 @@ mod bigint_kernel_tests {
             ]
         }"#);
         assert!(kernel_check_witness(&witness, None).is_ok());
+    }
+
+    #[test]
+    fn test_redteam_json_depth_dos_rejected() {
+        let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        let w = sign_witness(&format!(
+            r#"{{"schema":"vexil.proof_witness.v1","module_sha256":"","title":"DepthDoS","axioms":[],"steps":{}}}"#,
+            deep
+        ));
+        let err = kernel_check_witness(&w, None).unwrap_err();
+        assert!(err.contains("nesting depth exceeds"), "err={}", err);
+    }
+
+    #[test]
+    fn test_redteam_bigint_digit_dos_rejected() {
+        let huge = "9".repeat(MAX_BIGINT_DIGITS + 1);
+        let err = BigInt::parse(&huge).unwrap_err();
+        assert!(err.contains("exceeds kernel limit"), "err={}", err);
+    }
+
+    #[test]
+    fn test_redteam_dag_overflow_and_node_cap_rejected() {
+        // Overflow 1e308 * 1e308 -> +Inf must be rejected (cannot sneak past NaN/Inf checks)
+        let w_ovf = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "DAG Overflow Attack",
+            "axioms": ["ieee754_round_nearest_even"],
+            "steps": [{
+                "id": "s_ovf",
+                "rule": "IntervalEnclosureWitness",
+                "claimed_lo": -1.0,
+                "claimed_hi": 1.0,
+                "dag": [
+                    {"op": "const", "v": 1e308},
+                    {"op": "mul", "a": 0, "b": 0},
+                    {"op": "sub", "a": 1, "b": 1}
+                ]
+            }]
+        }"#);
+        let err = kernel_check_witness(&w_ovf, None).unwrap_err();
+        assert!(err.contains("non-finite"), "err={}", err);
+
+        // Node cap > MAX_DAG_NODES rejected
+        let nodes = vec![r#"{"op":"const","v":1.0}"#; MAX_DAG_NODES + 1].join(",");
+        let w_cap = sign_witness(&format!(r#"{{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "DAG Node Cap Attack",
+            "axioms": ["ieee754_round_nearest_even"],
+            "steps": [{{
+                "id": "s_cap",
+                "rule": "IntervalEnclosureWitness",
+                "claimed_lo": 0.0,
+                "claimed_hi": 2.0,
+                "dag": [{}]
+            }}]
+        }}"#, nodes));
+        let err = kernel_check_witness(&w_cap, None).unwrap_err();
+        assert!(err.contains("exceeds kernel limit"), "err={}", err);
+    }
+
+    #[test]
+    fn test_redteam_utf8_json_string_preserved() {
+        let w = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "Carrasco — α² ≥ 0",
+            "axioms": [],
+            "steps": [{
+                "id": "s1",
+                "rule": "ExactIntegerSylvesterPSD",
+                "name": "P",
+                "M": [["2"]]
+            }]
+        }"#);
+        let rep = kernel_check_witness(&w, None).expect("UTF-8 witness must pass");
+        assert_eq!(rep.title, "Carrasco — α² ≥ 0");
+    }
+
+    #[test]
+    fn test_redteam_lyapunov_overflow_cholesky_rejected() {
+        // Attempt to overflow L*L^T to Inf/NaN while P = I passes Gershgorin
+        let w = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "Lyapunov Overflow Attack",
+            "axioms": ["ieee754_round_nearest_even"],
+            "steps": [{
+                "id": "s_lyap",
+                "rule": "LyapunovContractionWitness",
+                "n": 2,
+                "A": [[-1.0, 0.0], [0.0, -1.0]],
+                "P": [[1.0, 0.0], [0.0, 1.0]],
+                "L": [[1e200, 0.0], [1e200, 1e200]],
+                "Q": [[2.0, 0.0], [0.0, 2.0]],
+                "C": 1.0,
+                "eps_P": 1e-6,
+                "eps_L": 1e-6,
+                "claimed_r_e": 0.1,
+                "claimed_r_box": 0.05
+            }]
+        }"#);
+        assert!(kernel_check_witness(&w, None).is_err());
+    }
+
+    #[test]
+    fn test_redteam_krawczyk_tampered_jacobian_and_singular_y_rejected() {
+        // Tampered J_X_dags claiming df/dx = 100 for f(x) = x^2 - 2 near sqrt(2)
+        let w_bad_j = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "Tampered Krawczyk Jacobian",
+            "axioms": ["ieee754_round_nearest_even"],
+            "steps": [{
+                "id": "s_k",
+                "rule": "KrawczykRootWitness",
+                "n": 1,
+                "X": [[1.414, 1.415]],
+                "m": [1.4142135623730951],
+                "Y": [[0.35355339059327373]],
+                "f_m_dags": [[
+                    {"op": "arg", "i": 0},
+                    {"op": "mul", "a": 0, "b": 0},
+                    {"op": "const", "v": 2.0},
+                    {"op": "sub", "a": 1, "b": 2}
+                ]],
+                "J_X_dags": [[[
+                    {"op": "const", "v": 100.0}
+                ]]]
+            }]
+        }"#);
+        let err = kernel_check_witness(&w_bad_j, None).unwrap_err();
+        assert!(err.contains("contradicts kernel symbolic AD"), "err={}", err);
+
+        // Singular Y = [[0.0]] must fail strict inclusion
+        let w_sing_y = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "Singular Y Krawczyk",
+            "axioms": ["ieee754_round_nearest_even"],
+            "steps": [{
+                "id": "s_k2",
+                "rule": "KrawczykRootWitness",
+                "n": 1,
+                "X": [[1.414, 1.415]],
+                "m": [1.4142135623730951],
+                "Y": [[0.0]],
+                "f_m_dags": [[
+                    {"op": "arg", "i": 0},
+                    {"op": "mul", "a": 0, "b": 0},
+                    {"op": "const", "v": 2.0},
+                    {"op": "sub", "a": 1, "b": 2}
+                ]]
+            }]
+        }"#);
+        assert!(kernel_check_witness(&w_sing_y, None).is_err());
+    }
+
+    #[test]
+    fn test_redteam_lean_reserved_keyword_sanitized() {
+        assert_eq!(sanitize_lean_ident("sorry"), "_sorry");
+        assert_eq!(sanitize_lean_ident("axiom"), "_axiom");
+        assert_eq!(sanitize_lean_ident("123bad"), "_123bad");
+        assert_eq!(sanitize_lean_ident("good_name"), "good_name");
     }
 }

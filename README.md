@@ -1,4 +1,4 @@
-# Vexil (`.vxl`) — v4.4.2
+# Vexil (`.vxl`) — v4.4.3
 
 > **Disambiguation:** This is **Vexil (`.vxl`)**, a zero-dependency Rust compiler & scientific verification MCP server (`l4rp7/vexil`)—not to be confused with `vexil-lang/vexil`, the binary schema definition language.
 >

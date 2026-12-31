@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use Vexil (.vxl) in your research or tooling, please cite it using these metadata."
 type: software
 title: "Vexil (.vxl): Zero-Dependency Rust Scientific Verification & Systems Toolchain"
-version: "4.4.2"
+version: "4.4.3"
 date-released: "2026-12-31"
 license: MIT
 doi: "10.6084/m9.figshare.35306329"

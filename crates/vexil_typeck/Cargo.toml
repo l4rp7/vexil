@@ -1,6 +1,6 @@
 [package]
 name = "vexil_typeck"
-version = "4.4.2"
+version = "4.4.3"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Type checker, algebraic effect checker, causal error graph, and patch engine for Vexil (.vxl)"
@@ -13,6 +13,6 @@ keywords = ["vexil", "typechecker", "effects", "ownership", "compiler"]
 categories = ["compilers", "development-tools"]
 
 [dependencies]
-vexil_lexer = { version = "4.4.2", path = "../vexil_lexer" }
-vexil_ast = { version = "4.4.2", path = "../vexil_ast" }
-vexil_parser = { version = "4.4.2", path = "../vexil_parser" }
+vexil_lexer = { version = "4.4.3", path = "../vexil_lexer" }
+vexil_ast = { version = "4.4.3", path = "../vexil_ast" }
+vexil_parser = { version = "4.4.3", path = "../vexil_parser" }

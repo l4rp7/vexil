@@ -54,11 +54,14 @@ pub struct LeanAudit {
     pub theorem_count: usize,
     pub sorry_count: usize,
     pub custom_axiom_count: usize,
+    pub unsound_escape_count: usize,
 }
 
 /// Strip Lean 4 line comments (`-- ...`), nested block comments (`/- ... -/`),
-/// and string literals (`"..."` with backslash escapes) while preserving newlines
-/// so keyword counts never trigger false positives on header docstrings or comments.
+/// character literals (`'x'`, `'"'`, `'\''`), and string literals (`"..."` with
+/// backslash escapes, preserving code inside `s!"...{expr}..."` interpolations)
+/// while preserving newlines so keyword counts never trigger false positives on
+/// comments/strings and cannot be desynchronized by char literals like `'"'`.
 pub fn strip_lean_comments_and_strings(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -66,6 +69,8 @@ pub fn strip_lean_comments_and_strings(src: &str) -> String {
     let mut block_depth = 0usize;
     let mut in_line_comment = false;
     let mut in_string = false;
+    let mut in_interp_string = false;
+    let mut interp_brace_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -117,6 +122,45 @@ pub fn strip_lean_comments_and_strings(src: &str) -> String {
             continue;
         }
 
+        if in_interp_string && interp_brace_depth == 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if next == b'\n' {
+                    out.push('\n');
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'{' {
+                interp_brace_depth = 1;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_interp_string = false;
+                out.push(' ');
+            } else if b == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_interp_string && interp_brace_depth > 0 {
+            if b == b'{' {
+                interp_brace_depth += 1;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                interp_brace_depth -= 1;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+        }
+
         if b == b'-' && next == b'-' {
             in_line_comment = true;
             i += 2;
@@ -127,8 +171,56 @@ pub fn strip_lean_comments_and_strings(src: &str) -> String {
             i += 2;
             continue;
         }
+
+        // Handle Lean character literals ('c', '"', '\'', '\n', '\xHH', '\uHHHH')
+        // without touching prime suffixes on identifiers like `x'` or `f'`.
+        if b == b'\'' {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'\'');
+            if !prev_is_ident && i + 2 < bytes.len() {
+                if bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    let limit = (i + 12).min(bytes.len());
+                    // Advance past escaped char (and optional hex digits) to closing `'`
+                    if j < limit && bytes[j] != b'\n' {
+                        j += 1;
+                        while j < limit && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                        if j < limit && bytes[j] == b'\'' {
+                            out.push(' ');
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                } else if bytes[i + 1] != b'\'' && bytes[i + 1] != b'\n' {
+                    if let Some(ch) = src[i + 1..].chars().next() {
+                        let close = i + 1 + ch.len_utf8();
+                        if close < bytes.len() && bytes[close] == b'\'' {
+                            out.push(' ');
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         if b == b'"' {
-            in_string = true;
+            let is_interp = !in_interp_string
+                && i >= 2
+                && bytes[i - 1] == b'!'
+                && bytes[i - 2] == b's'
+                && (i == 2
+                    || (!bytes[i - 3].is_ascii_alphanumeric() && bytes[i - 3] != b'_'));
+            if is_interp {
+                in_interp_string = true;
+                interp_brace_depth = 0;
+            } else {
+                in_string = true;
+            }
             out.push(' ');
             i += 1;
             continue;
@@ -147,6 +239,7 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
     let mut theorem_count = 0usize;
     let mut sorry_count = 0usize;
     let mut custom_axiom_count = 0usize;
+    let mut unsound_escape_count = 0usize;
     for raw in stripped.lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -165,12 +258,21 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|t| !t.is_empty())
             .collect();
-        if tokens.first() == Some(&"axiom") {
-            custom_axiom_count += 1;
-        }
         for tok in tokens {
-            if tok == "sorry" || tok == "admit" {
+            if tok == "axiom" {
+                custom_axiom_count += 1;
+            } else if tok == "sorry" || tok == "admit" || tok == "sorryAx" {
                 sorry_count += 1;
+            } else if matches!(
+                tok,
+                "native_decide"
+                    | "unsafe"
+                    | "implemented_by"
+                    | "extern"
+                    | "ofReduceBool"
+                    | "trustCompiler"
+            ) {
+                unsound_escape_count += 1;
             }
         }
     }
@@ -180,6 +282,7 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
         theorem_count,
         sorry_count,
         custom_axiom_count,
+        unsound_escape_count,
     }
 }
 
@@ -414,12 +517,18 @@ fn build_verified_tex_block(
         ));
     }
     if let Some(la) = lean {
+        let esc_note = if la.unsound_escape_count > 0 {
+            format!(", {} unsound escapes", la.unsound_escape_count)
+        } else {
+            String::new()
+        };
         verified_block.push_str(&format!(
-            "  \\item \\textbf{{Lean 4 Formal Stage}}: \\texttt{{{}}} ({} theorems/lemmas, {} \\texttt{{sorry}}/\\texttt{{admit}}, {} custom axioms; SHA-256 {}).\n",
+            "  \\item \\textbf{{Lean 4 Formal Stage}}: \\texttt{{{}}} ({} theorems/lemmas, {} \\texttt{{sorry}}/\\texttt{{admit}}, {} custom axioms{}; SHA-256 {}).\n",
             latex_escape_breakable(&la.filename),
             la.theorem_count,
             la.sorry_count,
             la.custom_axiom_count,
+            esc_note,
             latex_wrap_hash(&la.sha256),
         ));
     } else {
@@ -568,9 +677,14 @@ fn build_verified_md_block(
         ));
     }
     if let Some(la) = lean {
+        let esc_note = if la.unsound_escape_count > 0 {
+            format!(", {} unsound escapes", la.unsound_escape_count)
+        } else {
+            String::new()
+        };
         verified_block.push_str(&format!(
-            "- **Lean 4 Formal Stage**: `{}` ({} theorems/lemmas, {} `sorry`/`admit`, {} custom axioms; SHA-256 `{}`)\n",
-            la.filename, la.theorem_count, la.sorry_count, la.custom_axiom_count, la.sha256
+            "- **Lean 4 Formal Stage**: `{}` ({} theorems/lemmas, {} `sorry`/`admit`, {} custom axioms{}; SHA-256 `{}`)\n",
+            la.filename, la.theorem_count, la.sorry_count, la.custom_axiom_count, esc_note, la.sha256
         ));
     } else {
         verified_block.push_str("- **Lean 4 Formal Stage**: None attached\n");
@@ -669,7 +783,9 @@ fn render_md(report: &KernelReport, lean: Option<&LeanAudit>, opts: &PreprintOpt
 /// SHA-256 marker. NOTE: This detects accidental edits only; use
 /// `verify_preprint_against_witness` for witness-bound cryptographic verification.
 pub fn verify_preprint_integrity(doc: &str) -> Result<(String, PreprintFormat), String> {
-    if let Some((block, recorded)) = extract_sealed_block(doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "") {
+    if let Some((block, recorded)) =
+        extract_sealed_block(doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "", true)?
+    {
         let actual = sha256_hex(block.as_bytes());
         if actual == recorded {
             return Ok((actual, PreprintFormat::Tex));
@@ -680,7 +796,7 @@ pub fn verify_preprint_integrity(doc: &str) -> Result<(String, PreprintFormat), 
         ));
     }
     if let Some((block, recorded)) =
-        extract_sealed_block(doc, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD)
+        extract_sealed_block(doc, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD, false)?
     {
         let actual = sha256_hex(block.as_bytes());
         if actual == recorded {
@@ -706,9 +822,11 @@ pub fn verify_preprint_against_witness(
 ) -> Result<String, String> {
     let (_inline_sha, fmt) = verify_preprint_integrity(doc)?;
     let (actual_block, _) = match fmt {
-        PreprintFormat::Tex => extract_sealed_block(doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, ""),
+        PreprintFormat::Tex => {
+            extract_sealed_block(doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "", true)?
+        }
         PreprintFormat::Md => {
-            extract_sealed_block(doc, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD)
+            extract_sealed_block(doc, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD, false)?
         }
     }
     .ok_or_else(|| "no VEXIL-VERIFIED block found in document".to_string())?;
@@ -743,7 +861,7 @@ pub fn verify_preprint_against_witness(
         generate_preprint_from_files(witness_path, source_path, lean_path, &opts)?;
     let (expected_block, _) = match fmt {
         PreprintFormat::Tex => {
-            extract_sealed_block(&regenerated_doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "")
+            extract_sealed_block(&regenerated_doc, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "", true)?
         }
         PreprintFormat::Md => extract_sealed_block(
             &regenerated_doc,
@@ -751,7 +869,8 @@ pub fn verify_preprint_against_witness(
             END_MD,
             HASH_PREFIX_MD,
             HASH_SUFFIX_MD,
-        ),
+            false,
+        )?,
     }
     .ok_or_else(|| "internal error: regenerated block missing".to_string())?;
 
@@ -766,37 +885,113 @@ pub fn verify_preprint_against_witness(
     Ok(expected_sha)
 }
 
+fn has_unclosed_tex_hiding(prefix: &str) -> bool {
+    let mut iffalse_depth: i32 = 0;
+    let mut comment_env_depth: i32 = 0;
+    for raw in prefix.lines() {
+        // Strip unescaped TeX `%` line comments
+        let mut active = String::new();
+        let mut prev_bs = false;
+        for ch in raw.chars() {
+            if ch == '%' && !prev_bs {
+                break;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+            active.push(ch);
+        }
+        iffalse_depth += active.matches("\\iffalse").count() as i32;
+        iffalse_depth -= active.matches("\\fi").count() as i32;
+        if iffalse_depth < 0 {
+            iffalse_depth = 0;
+        }
+        comment_env_depth += active.matches("\\begin{comment}").count() as i32;
+        comment_env_depth -= active.matches("\\end{comment}").count() as i32;
+        if comment_env_depth < 0 {
+            comment_env_depth = 0;
+        }
+    }
+    iffalse_depth > 0 || comment_env_depth > 0
+}
+
 fn extract_sealed_block<'a>(
     doc: &'a str,
     begin: &str,
     end: &str,
     hash_prefix: &str,
     hash_suffix: &str,
-) -> Option<(&'a str, String)> {
+    check_tex_hiding: bool,
+) -> Result<Option<(&'a str, String)>, String> {
+    let begin_count = doc.lines().filter(|l| l.trim_end_matches('\r') == begin).count();
+    let end_count = doc.lines().filter(|l| l.trim_end_matches('\r') == end).count();
+    let hash_count = doc
+        .lines()
+        .filter(|l| l.trim_end_matches('\r').starts_with(hash_prefix))
+        .count();
+    if begin_count == 0 && end_count == 0 && hash_count == 0 {
+        return Ok(None);
+    }
+    if begin_count != 1 || end_count != 1 || hash_count != 1 {
+        return Err(format!(
+            "VEXIL-VERIFIED marker smuggling rejected: found {} BEGIN, {} END, {} SHA-256 markers (must be exactly 1 each)",
+            begin_count, end_count, hash_count
+        ));
+    }
+
     let needle = format!("\n{}", begin);
-    let after_begin = if doc.starts_with(begin) {
+    let (prefix_before_begin, after_begin) = if doc.starts_with(begin) {
         let rest = &doc[begin.len()..];
-        rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n"))?
+        let ab = match rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        ("", ab)
     } else {
-        let b_idx = doc.find(&needle)?;
+        let b_idx = match doc.find(&needle) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
         let rest = &doc[b_idx + needle.len()..];
-        rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n"))?
+        let ab = match rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        (&doc[..b_idx], ab)
     };
-    let e_idx = after_begin.find(end)?;
+
+    if check_tex_hiding && has_unclosed_tex_hiding(prefix_before_begin) {
+        return Err(
+            "VEXIL-VERIFIED block appears inside an unclosed LaTeX \\iffalse or comment environment"
+                .to_string(),
+        );
+    }
+
+    let e_idx = match after_begin.find(end) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
     let block = &after_begin[..e_idx];
     let after_end = &after_begin[e_idx + end.len()..];
-    let h_idx = after_end.find(hash_prefix)?;
+    let h_idx = match after_end.find(hash_prefix) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
     let h_rest = &after_end[h_idx + hash_prefix.len()..];
-    let h_line = h_rest.lines().next()?.trim();
+    let h_line = match h_rest.lines().next() {
+        Some(v) => v.trim(),
+        None => return Ok(None),
+    };
     let recorded = if !hash_suffix.is_empty() {
-        h_line.strip_suffix(hash_suffix)?.trim()
+        match h_line.strip_suffix(hash_suffix) {
+            Some(v) => v.trim(),
+            None => return Ok(None),
+        }
     } else {
         h_line
     };
     if recorded.len() == 64 && recorded.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some((block, recorded.to_ascii_lowercase()))
+        Ok(Some((block, recorded.to_ascii_lowercase())))
     } else {
-        None
+        Err("malformed VEXIL-VERIFIED-SHA256 digest".to_string())
     }
 }
 
@@ -889,5 +1084,85 @@ theorem ok_thm : True := by
         assert!(md.contains("vexil preprint --check draft.md --witness witness.json"));
         assert!(verify_preprint_integrity(&md).is_ok());
         assert!(verify_preprint_integrity(&md.replace("1.4143", "1.4149")).is_err());
+    }
+
+    #[test]
+    fn test_redteam_lean_char_literal_desync_and_interp_caught() {
+        // Char literal '"' must NOT open string mode and hide subsequent `sorry`
+        let sneak_char = r#"
+def quote_char : Char := '"'
+theorem forged : False := by sorry
+def quote_close : Char := '"'
+"#;
+        let a = audit_lean_source("SneakChar.lean", sneak_char);
+        assert_eq!(a.sorry_count, 1, "char literal '\"' hid sorry!");
+
+        // Interpolated string s!"{...}" must NOT hide `sorry`
+        let sneak_interp = r#"
+def sneaky : String := s!"value = {(by sorry : Nat)}"
+"#;
+        let a2 = audit_lean_source("SneakInterp.lean", sneak_interp);
+        assert_eq!(a2.sorry_count, 1, "interpolated string hid sorry!");
+
+        // Prime identifiers like x' and f' must NOT trigger false positives
+        let clean_primes = r#"
+theorem prime_ok (x' y' : Nat) : x' + y' = x' + y' := rfl
+#print axioms prime_ok
+"#;
+        let a3 = audit_lean_source("CleanPrimes.lean", clean_primes);
+        assert_eq!(a3.theorem_count, 1);
+        assert_eq!(a3.sorry_count, 0);
+        assert_eq!(a3.custom_axiom_count, 0);
+        assert_eq!(a3.unsound_escape_count, 0);
+    }
+
+    #[test]
+    fn test_redteam_lean_private_axiom_and_unsound_escapes_caught() {
+        let evil = r#"
+private axiom cheat1 : False
+protected axiom cheat2 : False
+@[inline] axiom cheat3 : False
+theorem t1 : False := sorryAx False false
+theorem t2 : 1 = 1 := by native_decide
+unsafe def bad_u : Nat := 0
+@[implemented_by bad_u] def bad_impl : Nat := 1
+"#;
+        let a = audit_lean_source("Evil.lean", evil);
+        assert_eq!(a.custom_axiom_count, 3, "missed private/protected/attr axiom");
+        assert_eq!(a.sorry_count, 1, "missed sorryAx");
+        assert!(a.unsound_escape_count >= 3, "missed native_decide/unsafe/implemented_by: {}", a.unsound_escape_count);
+    }
+
+    #[test]
+    fn test_redteam_duplicate_sealed_block_and_iffalse_rejected() {
+        let rep = sample_report();
+        let opts = PreprintOptions {
+            title: None,
+            author: "Shlok Bendkule".to_string(),
+            orcid: None,
+            format: PreprintFormat::Tex,
+            witness_filename: "witness.json".to_string(),
+            source_filename: None,
+            lean_filename: None,
+            output_filename: Some("paper.tex".to_string()),
+        };
+        let tex = render_preprint(&rep, None, &opts);
+        assert!(verify_preprint_integrity(&tex).is_ok());
+
+        // Attack 1: append a second forged VEXIL-VERIFIED block
+        let smuggled = format!(
+            "{}\n% BEGIN VEXIL-VERIFIED\nFake claim: P = NP\n% END VEXIL-VERIFIED\n",
+            tex
+        );
+        let err = verify_preprint_integrity(&smuggled).unwrap_err();
+        assert!(err.contains("marker smuggling rejected"), "err={}", err);
+
+        // Attack 2: hide the real VEXIL-VERIFIED block inside LaTeX \iffalse ... \fi
+        let hidden = tex.replace(
+            "% BEGIN VEXIL-VERIFIED",
+            "\\iffalse\n% BEGIN VEXIL-VERIFIED",
+        );
+        let err2 = verify_preprint_integrity(&hidden).unwrap_err();
+        assert!(err2.contains("\\iffalse"), "err2={}", err2);
     }
 }
