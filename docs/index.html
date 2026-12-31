@@ -439,7 +439,7 @@
     .blk-num { font-size: 26px; font-weight: 500; letter-spacing: -0.02em; }
     .blk-lbl { font-size: 13px; opacity: 0.9; line-height: 1.3; }
 
-    /* 7 Proof Domain Pills (Interactive, clean, human) */
+    /* 8 Proof Domain Pills (Interactive, clean, human) */
     .proof-grid {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -564,7 +564,7 @@
       </p>
       <div class="hero-actions">
         <a class="btn-primary" href="https://github.com/l4rp7/vexil">View on GitHub ↗</a>
-        <a class="btn-secondary" href="https://github.com/l4rp7/verified-science-proofs">Explore 7 Proof Bundles</a>
+        <a class="btn-secondary" href="https://github.com/l4rp7/verified-science-proofs">Explore 8 Proof Bundles</a>
       </div>
     </section>
 
@@ -792,7 +792,7 @@
       {
         label: "Reproducible check",
         tag: "03 / 03",
-        code: `$ sha256sum -c SHA256SUMS.txt\n48/48 files: OK\n\n$ vexil kernel-check witness.json --source model.vxl\n{"valid": true, "rules_checked": 12}`,
+        code: `$ sha256sum -c SHA256SUMS.txt\n127/127 files: OK\n\n$ vexil kernel-check witness.json --source model.vxl\n{"valid": true, "rules_checked": 12}`,
         foot: "Every published bundle includes its source, interval check, and standalone Lean 4 proof."
       }
     ];
@@ -822,10 +822,12 @@
       setStep(p < 0.34 ? 0 : (p < 0.68 ? 1 : 2));
     }, { passive: true });
 
-    // Clean 6-Domain Proof Tiles
+    // Clean 8-Domain Proof Tiles
     const proofs = [
+      { name: "Control", meta: "15 Lean theorems", desc: "Continuous-time Carrasco Conjecture counterexample: Z[i] interpolation, harmonic duality, and BigInt 4x4 Lyapunov PSD matrices." },
+      { name: "Epidemiology", meta: "17 Lean theorems", desc: "Cubic psychological SIRS model: codimension-3 degenerate Hopf (3 limit cycles), Bautin, and Bogdanov–Takens certificates." },
       { name: "Climate", meta: "17 Lean theorems", desc: "Saltzman–Maasch 3D climate model: closed-form bifurcation surface checked across Rust, interval Python, and 17 Lean 4 theorems." },
-      { name: "Quantum", meta: "11 kernel rules", desc: "Low-noise depolarizing channel thresholds and 5-qubit superadditivity witness checked across all three stages." },
+      { name: "Quantum", meta: "17 Lean theorems", desc: "Low-noise depolarizing channel thresholds and 5-qubit superadditivity witness checked across all three stages." },
       { name: "Photonics", meta: "13 Lean theorems", desc: "Non-Hermitian coupled optical cavities: 6 disjoint equilibrium boxes and exceptional-point coalescence." },
       { name: "Chemistry", meta: "11 Lean theorems", desc: "Minimal chemical reaction network exhibiting a certified Bautin bifurcation with strict sign flip." },
       { name: "Orbits", meta: "23 Lean theorems", desc: "Albouy–Cabral–Santos Problem 14: 11 distinct coorbital configurations for N=6, 7, 8 with certified stability inertia." },
