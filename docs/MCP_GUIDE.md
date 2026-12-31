@@ -1,6 +1,8 @@
-# Vexil MCP Server Guide (`v4.3.1`)
+# Vexil MCP Server Guide (`v4.4.2`)
 
-`vexil mcp` runs a zero-dependency Model Context Protocol (MCP) stdio server supporting both `Content-Length` framed and newline-delimited JSON-RPC 2.0 (negotiating `protocolVersion` `2025-03-26` or `2024-11-05`).
+`vexil mcp` runs a zero-dependency local Model Context Protocol (MCP) stdio server supporting both `Content-Length` framed and newline-delimited JSON-RPC 2.0 (negotiating `protocolVersion` `2025-06-18`, `2025-03-26`, or `2024-11-05`).
+
+> **Alpha notice:** MCP tool schemas and catalog op names may evolve across minor releases.
 
 ## Quick Setup
 
@@ -45,20 +47,36 @@ Or in `.mcp.json`:
 }
 ```
 
-> `VEXIL_SIDECAR_PY` is optional; it is only needed if you invoke the 12 Python-backed catalog tools (the other 51 tools execute natively in pure Rust).
+> `VEXIL_SIDECAR_PY` is optional; it is only needed if you invoke the 12 `[S]`-tier Python-backed catalog tools (the other 52 `[R]`-tier tools execute natively in pure Rust). Sidecar calls enforce a 30-second timeout and 16 MiB stdout cap.
 
-## Core Scientific Workflow (2-Tool Interface)
+## Default Mode: Bounded 2-Tool Scientific Surface
 
-1. **`vexil_find`** (`required: ["query"]`, optional `k: integer`): Searches the 63-tool scientific catalog by keyword/domain and returns compact signatures, unit contracts, and negative scopes.
+By default, `vexil mcp` exposes **only two tools** to keep agent context minimal and avoid exposing compiler/shell execution by default:
+
+1. **`vexil_find`** (`required: ["query"]`, optional `k: integer`): Searches the **64-tool** scientific catalog (`52` native Rust + `12` optional Python sidecar, including `doc.preprint`) by keyword/domain and returns compact signatures, unit contracts, and negative scopes.
 2. **`vexil_exec`** (`required: ["ir"]`, optional `dry_run: boolean`, optional `receipt_mode: "full" | "compact"`): Executes flat SSA-style lines (`r1 = op(args...)`), passes values across calls via `ref:r1` handles, and emits tamper-evident SHA-256 receipts (`receipt_mode: "compact"` minimizes token usage).
 
-## All Exposed MCP Tools
+### Preprint Generation Inside MCP / `sci-exec`
 
-In addition to the two primary v4 scientific tools, `vexil mcp` exposes legacy `.vxl` language tooling on the same server (12 tools total):
+Agents can generate a verified base-preprint scaffold (`.tex` or `.md`) directly from a witness JSON file:
+
+```vexil
+r1 = doc.preprint("proof.witness.v1.json", "tex")
+```
+
+After drafting prose outside `% BEGIN VEXIL-VERIFIED` / `<!-- BEGIN VEXIL-VERIFIED -->`, verify zero numerical drift via the CLI:
+
+```sh
+vexil preprint --check paper.tex --witness proof.witness.v1.json --source proof.vxl --lean proof.lean
+```
+
+## Opt-In Full Mode (`vexil mcp --full-tools`)
+
+To also expose the 10 legacy `.vxl` compiler/IDE tools (12 tools total), start the server with `--full-tools` (note that `vexil_run` and `vexil_test` compile and execute `.vxl` programs locally):
 
 | Tool | Purpose |
 | :--- | :--- |
-| `vexil_find` | Search the 63-tool scientific catalog (`51` native Rust + `12` optional Python sidecar) |
+| `vexil_find` | Search the 64-tool scientific catalog (`52` native Rust + `12` optional Python sidecar) |
 | `vexil_exec` | Execute scientific line IR with stateful `ref:` handles and SHA-256 receipts |
 | `vexil_check` | Type-check & effect-check `.vxl` source, returning structured causal JSON diagnostics |
 | `vexil_repair` | Compute and optionally apply verified byte-span patches for `.vxl` errors |
