@@ -1,824 +1,819 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Vexil (.vxl) v4.3.1 — Zero-Dependency Rust Compiler &amp; Scientific MCP Server</title>
-  <meta name="description" content="Vexil (.vxl, l4rp7/vexil): zero-dependency Rust compiler (13 crates on crates.io), full vexild LSP, outward-rounded vexil-kernel-1.2 verifier, and 2-tool scientific MCP server over a 63-tool catalog.">
-  <meta name="author" content="Shlok Bendkule">
-  <meta name="theme-color" content="#0A0908">
+  <title>Vexil — A small, fast language for checkable math</title>
+  <meta name="description" content="Vexil (.vxl) is a zero-dependency Rust compiler and scientific MCP server that compiles to C11 and WebAssembly and pairs results with checkable receipts.">
   <link rel="canonical" href="https://l4rp7.github.io/vexil/">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230A0908'/%3E%3Cpath d='M8 9h3.4l4.6 11.4L20.6 9H24l-6.4 14.5h-3.2z' fill='%23C9A978'/%3E%3C/svg%3E">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://l4rp7.github.io/vexil/">
+  <meta property="og:title" content="Vexil — A small, fast language for checkable math">
+  <meta property="og:description" content="Zero-dependency Rust compiler, AI agent MCP server, and reproducible scientific proof bundles.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,300;1,400;1,500&family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <style>
-    :root {
-      --bg: #0A0908;
-      --bg-surface: #12100E;
-      --bg-elevated: #191613;
-      --cream: #F3ECE0;
-      --cream-soft: #CFC5B4;
-      --taupe: #948979;
-      --taupe-dim: #8A7F70;
-      --gold: #C9A978;
-      --gold-light: #F3D9AD;
-      --gold-soft: rgba(201, 169, 120, 0.16);
-      --hairline: rgba(243, 236, 224, 0.12);
-      --hairline-gold: rgba(201, 169, 120, 0.28);
-      --hairline-strong: rgba(243, 236, 224, 0.38);
-      --ok: #88B894;
-      --err: #D97A72;
-      --serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
-      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    :root, [data-theme="light"] {
+      --bg: #F9F9F7;
+      --grid: rgba(18, 22, 19, 0.048);
+      --card: #FFFFFF;
+      --card-soft: #F2F2ED;
+      --ink: #141815;
+      --ink-2: #555D57;
+      --ink-3: #88908A;
+      --border: rgba(20, 24, 21, 0.10);
+      --border-strong: rgba(20, 24, 21, 0.22);
+      --pine: #254638;
+      --sage: #6C8474;
+      --mist: #B8C7B6;
+      --lime: #C5E86C;
+      --lime-ink: #141815;
+      --pill-bg: #141815;
+      --pill-ink: #F9F9F7;
+      --ascii-bg: #17241E;
+      --ascii-fg: #C5E86C;
     }
 
-    *, *::before, *::after { box-sizing: border-box; }
-
-    html {
-      background: var(--bg);
-      color: var(--cream);
-      scroll-behavior: smooth;
-      -webkit-font-smoothing: antialiased;
-      -moz-osx-font-smoothing: grayscale;
-      scrollbar-width: thin;
-      scrollbar-color: rgba(201, 169, 120, 0.35) var(--bg);
+    [data-theme="dark"] {
+      --bg: #0B0D0C;
+      --grid: rgba(242, 244, 240, 0.045);
+      --card: #121614;
+      --card-soft: #191F1C;
+      --ink: #F2F4F0;
+      --ink-2: #9AA49D;
+      --ink-3: #667069;
+      --border: rgba(242, 244, 240, 0.09);
+      --border-strong: rgba(242, 244, 240, 0.22);
+      --pine: #2B5443;
+      --sage: #587262;
+      --mist: #889F8B;
+      --lime: #C5E86C;
+      --lime-ink: #0B0D0C;
+      --pill-bg: #F2F4F0;
+      --pill-ink: #0B0D0C;
+      --ascii-bg: #0E1411;
+      --ascii-fg: #C5E86C;
     }
 
-    ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: var(--bg); }
-    ::-webkit-scrollbar-thumb { background: rgba(201, 169, 120, 0.3); border-radius: 3px; }
-    ::-webkit-scrollbar-thumb:hover { background: rgba(201, 169, 120, 0.55); }
-
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; -webkit-font-smoothing: antialiased; }
     body {
       margin: 0;
-      font-family: var(--sans);
-      font-size: 14.5px;
-      line-height: 1.65;
-      background: var(--bg);
-      color: var(--cream);
-      overflow-x: clip;
+      font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      color: var(--ink);
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(to right, var(--grid) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
+      background-size: 44px 44px;
+      line-height: 1.55;
+      transition: background-color 240ms ease, color 240ms ease;
     }
+    a { color: inherit; text-decoration: none; }
+    code, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
 
-    ::selection { background: rgba(201, 169, 120, 0.3); color: var(--cream); }
-    a { color: var(--gold); text-decoration: none; transition: color 200ms ease, opacity 200ms ease; }
-    a:hover { color: var(--gold-light); text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--hairline-gold); }
-    code { font-family: var(--mono); font-size: 0.88em; }
-
-    /* Reading progress hairline */
-    #scroll-line {
-      position: fixed;
-      top: 0;
-      left: 0;
+    /* Quiet Floating Pill Navbar */
+    .nav-shell {
+      position: sticky;
+      top: 18px;
+      z-index: 50;
+      padding: 0 20px;
+      display: flex;
+      justify-content: center;
+    }
+    .nav {
       width: 100%;
-      height: 1px;
-      background: var(--gold);
-      transform-origin: left center;
-      transform: scaleX(0);
-      opacity: 0.78;
-      z-index: 80;
-      pointer-events: none;
-    }
-
-    /* Single-row editorial topbar matching l4rp7.github.io */
-    .topbar {
-      position: fixed;
-      top: 0;
-      left: 0;
-      right: 0;
-      z-index: 70;
+      max-width: 860px;
+      background: color-mix(in srgb, var(--card) 86%, transparent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 8px 9px 8px 22px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 20px;
-      padding: 18px clamp(18px, 4vw, 48px);
-      background: rgba(10, 9, 8, 0.76);
-      backdrop-filter: blur(22px) saturate(145%);
-      -webkit-backdrop-filter: blur(22px) saturate(145%);
-      border-bottom: 1px solid var(--hairline);
-      transition: border-color 300ms ease, padding 300ms ease;
+      gap: 16px;
     }
-    .topbar.is-scrolled {
-      padding-top: 13px;
-      padding-bottom: 13px;
-      border-bottom-color: var(--hairline-gold);
+    .wordmark {
+      font-weight: 600;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
-    .brand {
+    .wordmark-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--pine);
+    }
+    [data-theme="dark"] .wordmark-dot { background: var(--lime); }
+    .nav-links {
       display: flex;
-      align-items: baseline;
-      gap: 12px;
-      color: var(--cream);
-      text-decoration: none;
+      gap: 26px;
+      font-size: 14px;
+      color: var(--ink-2);
     }
-    .brand:hover { text-decoration: none; color: var(--cream); }
-    .brand-name {
-      font-family: var(--serif);
-      font-size: 22px;
-      font-weight: 500;
-      letter-spacing: 0.02em;
-    }
-    .brand-ver {
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
-      color: var(--gold);
-    }
-    .nav {
+    .nav-links a:hover { color: var(--ink); }
+    .nav-right {
       display: flex;
       align-items: center;
-      gap: 22px;
-      flex-wrap: wrap;
-      font-size: 11px;
-      letter-spacing: 0.18em;
-      text-transform: uppercase;
+      gap: 8px;
     }
-    .nav a { color: var(--cream-soft); }
-    .nav a:hover { color: var(--gold); text-decoration: none; }
-
-    .wrap {
-      max-width: 1080px;
-      margin: 0 auto;
-      padding: 104px clamp(18px, 4vw, 48px) 96px;
-    }
-
-    .disambig {
-      font-size: 12.5px;
-      color: var(--taupe);
-      border: 1px solid var(--hairline);
-      background: var(--bg-surface);
-      padding: 10px 16px;
-      margin-bottom: 42px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .disambig strong {
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
-      color: var(--gold);
-      font-weight: 500;
-    }
-    .disambig code { color: var(--cream-soft); }
-
-    /* Editorial Hero */
-    .hero {
+    .theme-toggle {
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card-soft);
+      color: var(--ink);
       display: grid;
-      grid-template-columns: 1.05fr 0.95fr;
-      gap: 44px;
-      align-items: start;
-      padding-bottom: 64px;
-      border-bottom: 1px solid var(--hairline);
+      place-items: center;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .theme-toggle:hover { border-color: var(--border-strong); }
+    .nav-cta {
+      padding: 8px 18px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--pill-ink);
+      font-size: 13.5px;
+      font-weight: 500;
+      transition: opacity 160ms ease;
+    }
+    .nav-cta:hover { opacity: 0.85; }
+
+    /* Page Container */
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 96px 24px 110px;
+    }
+
+    /* Hero — spacious, calm, human */
+    .hero {
+      max-width: 720px;
     }
     .eyebrow {
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.22em;
-      text-transform: uppercase;
-      color: var(--gold);
-      margin-bottom: 14px;
-    }
-    h1 {
-      margin: 0 0 18px;
-      font-family: var(--serif);
-      font-size: clamp(38px, 5vw, 58px);
-      font-weight: 400;
-      line-height: 1.04;
-      letter-spacing: -0.015em;
-      color: var(--cream);
-    }
-    h1 em {
-      font-style: italic;
-      color: var(--gold);
-    }
-    .lead {
-      margin: 0 0 28px;
-      font-size: 15px;
-      color: var(--cream-soft);
-      max-width: 540px;
-    }
-
-    .pill-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 24px;
-    }
-    .pill-btn {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 9px 18px;
+      padding: 6px 14px;
       border-radius: 999px;
-      border: 1px solid rgba(243, 236, 224, 0.28);
-      background: rgba(10, 9, 8, 0.35);
-      color: var(--cream);
-      font-family: var(--sans);
-      font-size: 12px;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
-      cursor: pointer;
-      transition: background 200ms ease, border-color 200ms ease, color 200ms ease;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--ink-2);
+      margin-bottom: 28px;
     }
-    .pill-btn:hover {
-      background: var(--gold-soft);
-      border-color: var(--gold);
-      color: var(--cream);
-      text-decoration: none;
+    .eyebrow span {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--sage);
     }
-    .pill-btn.primary {
-      border-color: var(--gold);
-      background: var(--gold-soft);
-      color: var(--gold-light);
+    h1 {
+      margin: 0 0 22px;
+      font-size: clamp(36px, 5.2vw, 56px);
+      font-weight: 500;
+      letter-spacing: -0.035em;
+      line-height: 1.08;
     }
-    .pill-btn.primary:hover {
-      background: rgba(201, 169, 120, 0.28);
+    .lead {
+      margin: 0 0 34px;
+      font-size: 18px;
+      color: var(--ink-2);
+      max-width: 580px;
+      line-height: 1.55;
     }
-
-    .install-tabs {
+    .hero-actions {
       display: flex;
-      gap: 18px;
-      margin-bottom: 8px;
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
-    }
-    .itab {
-      background: none;
-      border: 0;
-      padding: 0 0 5px;
-      color: var(--taupe);
-      font: inherit;
-      letter-spacing: inherit;
-      text-transform: inherit;
-      cursor: pointer;
-      border-bottom: 1px solid transparent;
-    }
-    .itab.active {
-      color: var(--gold);
-      border-bottom-color: var(--gold);
-    }
-    .cmd-box {
-      display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
       gap: 12px;
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline-gold);
-      padding: 12px 14px;
-      font-family: var(--mono);
-      font-size: 12.5px;
-      color: var(--cream);
-      overflow-x: auto;
     }
-    .copy-btn {
-      flex-shrink: 0;
-      background: transparent;
-      border: 1px solid var(--hairline-strong);
-      color: var(--cream-soft);
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      padding: 5px 11px;
-      cursor: pointer;
-      transition: border-color 180ms ease, color 180ms ease, background 180ms ease;
+    .btn-primary {
+      padding: 12px 24px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--pill-ink);
+      font-size: 14.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
     }
-    .copy-btn:hover {
-      border-color: var(--gold);
-      color: var(--gold-light);
-      background: var(--gold-soft);
+    .btn-secondary {
+      padding: 12px 24px;
+      border-radius: 999px;
+      background: var(--card);
+      color: var(--ink);
+      border: 1px solid var(--border-strong);
+      font-size: 14.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
     }
+    .btn-primary:hover { opacity: 0.88; }
+    .btn-secondary:hover { background: var(--card-soft); }
 
-    /* Code & Panel Surfaces */
-    .panel {
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
+    /* Quiet ASCII Art Frame */
+    .ascii-frame {
+      margin-top: 64px;
+      background: var(--ascii-bg);
+      border-radius: 26px;
+      padding: 26px 28px 20px;
+      border: 1px solid var(--border);
+      overflow: hidden;
     }
-    .panel-head {
+    #ascii-canvas {
+      margin: 0;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      line-height: 1.2;
+      color: var(--ascii-fg);
+      opacity: 0.88;
+      white-space: pre;
+      overflow: hidden;
+      min-height: 205px;
+      user-select: none;
+      cursor: default;
+    }
+    .ascii-caption {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid rgba(197, 232, 108, 0.14);
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 10px 14px;
-      border-bottom: 1px solid var(--hairline);
-      background: var(--bg-elevated);
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
-      color: var(--taupe);
-    }
-    pre {
-      margin: 0;
-      padding: 16px;
-      font-family: var(--mono);
+      flex-wrap: wrap;
+      gap: 10px;
       font-size: 12.5px;
-      line-height: 1.6;
-      overflow-x: auto;
-      color: var(--cream);
-      background: var(--bg-surface);
+      color: #93A599;
     }
-    .kw { color: var(--gold); }
-    .ty { color: var(--gold-light); }
-    .cm { color: var(--taupe); }
-    .ok-txt { color: var(--ok); }
-    .err-txt { color: var(--err); }
+    .ascii-switch {
+      display: flex;
+      gap: 6px;
+    }
+    .sw-btn {
+      background: transparent;
+      border: 1px solid rgba(197, 232, 108, 0.22);
+      color: #A8B8AD;
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .sw-btn.active {
+      background: var(--lime);
+      color: var(--lime-ink);
+      border-color: var(--lime);
+      font-weight: 500;
+    }
 
-    /* Chapters */
-    .chapter {
-      padding: 64px 0 0;
+    /* Calm Scroll-Triggered Story (3 simple steps) */
+    .story {
+      margin-top: 120px;
+      position: relative;
+      height: 185vh;
     }
-    .chapter + .chapter {
-      margin-top: 64px;
-      border-top: 1px solid var(--hairline);
+    .story-sticky {
+      position: sticky;
+      top: 92px;
+      display: grid;
+      grid-template-columns: 0.9fr 1.1fr;
+      gap: 40px;
+      align-items: center;
     }
-    .chapter-head {
+    .steps {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .step {
+      padding-left: 18px;
+      border-left: 2px solid var(--border);
+      opacity: 0.42;
+      transition: opacity 280ms ease, border-color 280ms ease;
+      cursor: pointer;
+    }
+    .step.active {
+      opacity: 1;
+      border-left-color: var(--pine);
+    }
+    [data-theme="dark"] .step.active { border-left-color: var(--lime); }
+    .step-num {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12px;
+      color: var(--ink-3);
+      margin-bottom: 4px;
+    }
+    .step h3 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+    }
+    .step p {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--ink-2);
+    }
+    .story-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 26px;
+      min-height: 270px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .story-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12.5px;
+      color: var(--ink-3);
+      margin-bottom: 18px;
+    }
+    .story-pre {
+      margin: 0;
+      padding: 18px;
+      border-radius: 16px;
+      background: var(--card-soft);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+    .story-foot {
+      margin-top: 16px;
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+
+    /* Tactile Ochre-Inspired Bento Section */
+    .section {
+      margin-top: 120px;
+    }
+    .sec-head {
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
-      gap: 24px;
       flex-wrap: wrap;
+      gap: 16px;
       margin-bottom: 28px;
-    }
-    .chapter-num {
-      font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: 0.22em;
-      text-transform: uppercase;
-      color: var(--gold);
-      margin-bottom: 8px;
     }
     h2 {
       margin: 0;
-      font-family: var(--serif);
-      font-size: clamp(30px, 3.8vw, 44px);
-      font-weight: 400;
-      line-height: 1.08;
-      letter-spacing: -0.01em;
-      color: var(--cream);
-    }
-    h2 em { font-style: italic; color: var(--gold); }
-    .chapter-sub {
-      margin: 0;
-      font-size: 14.5px;
-      color: var(--cream-soft);
-      max-width: 520px;
-    }
-
-    .two-col {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 20px;
-    }
-
-    .tabs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 14px;
-    }
-    .tab {
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      color: var(--taupe);
-      font-family: var(--mono);
-      font-size: 12px;
-      padding: 7px 14px;
-      cursor: pointer;
-      transition: border-color 180ms ease, color 180ms ease, background 180ms ease;
-    }
-    .tab.active {
-      border-color: var(--gold);
-      color: var(--cream);
-      background: var(--gold-soft);
-    }
-    .panel-foot {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 10px 14px;
-      border-top: 1px solid var(--hairline);
-      background: var(--bg-elevated);
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--taupe);
-    }
-
-    /* Editorial Registry Table */
-    .table-wrap { overflow-x: auto; }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      border-top: 1px solid var(--hairline-gold);
-      border-bottom: 1px solid var(--hairline);
-      font-size: 14px;
-    }
-    th, td {
-      text-align: left;
-      padding: 14px 14px;
-      border-bottom: 1px solid var(--hairline);
-      vertical-align: top;
-    }
-    th {
-      font-family: var(--mono);
-      font-size: 11px;
+      font-size: clamp(26px, 3.4vw, 34px);
       font-weight: 500;
-      letter-spacing: 0.16em;
-      text-transform: uppercase;
-      color: var(--gold);
-      background: var(--bg-surface);
+      letter-spacing: -0.03em;
     }
-    tr:last-child td { border-bottom: none; }
-    td { color: var(--cream-soft); }
-    td strong { color: var(--cream); font-weight: 500; }
-    td code {
-      color: var(--gold-light);
-      background: var(--bg-elevated);
-      padding: 2px 6px;
+    .sec-note {
+      margin: 0;
+      font-size: 15px;
+      color: var(--ink-2);
+      max-width: 440px;
     }
 
-    /* TCB Box */
-    .tcb-box {
-      background: linear-gradient(180deg, rgba(25, 22, 19, 0.72) 0%, rgba(18, 16, 14, 0.45) 100%);
-      border: 1px solid var(--hairline-gold);
-      padding: 24px 26px;
+    .bento {
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 18px;
     }
-    .tcb-box ul {
-      margin: 12px 0 0;
-      padding-left: 18px;
-      color: var(--cream-soft);
+    .tile {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 24px;
     }
-    .tcb-box li { margin-bottom: 10px; }
-    .tcb-box li:last-child { margin-bottom: 0; }
-    .tcb-box strong { color: var(--cream); font-weight: 500; }
+    .tile-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 20px;
+    }
+    .tile-title { margin: 0; font-size: 16px; font-weight: 500; }
+    .tile-sub { margin: 3px 0 0; font-size: 13.5px; color: var(--ink-3); }
+    .circle-arrow {
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      background: var(--card-soft);
+      display: grid;
+      place-items: center;
+      font-size: 14px;
+      color: var(--ink);
+      flex-shrink: 0;
+      transition: transform 160ms ease;
+    }
+    .circle-arrow:hover { transform: translate(1px, -1px); }
 
+    /* Proportional Botanical Blocks (from Image 2) */
+    .blocks {
+      display: grid;
+      grid-template-columns: 2.2fr 1fr 1fr;
+      gap: 10px;
+      height: 176px;
+    }
+    .blk {
+      border-radius: 18px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .blk-pine { background: var(--pine); color: #F4F6F3; }
+    .blk-sage { background: var(--sage); color: #F4F6F3; }
+    .blk-lime { background: var(--lime); color: var(--lime-ink); }
+    .blk-num { font-size: 26px; font-weight: 500; letter-spacing: -0.02em; }
+    .blk-lbl { font-size: 13px; opacity: 0.9; line-height: 1.3; }
+
+    /* 6 Proof Domain Pills (Interactive, clean, human) */
+    .proof-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    .p-tile {
+      padding: 14px 16px;
+      border-radius: 16px;
+      background: var(--card-soft);
+      cursor: pointer;
+      transition: background 180ms ease, color 180ms ease;
+    }
+    .p-tile:hover { background: var(--mist); color: #141815; }
+    .p-tile.active { background: var(--pine); color: #F4F6F3; }
+    .p-name { font-size: 14px; font-weight: 500; }
+    .p-meta { font-size: 12px; opacity: 0.72; margin-top: 2px; }
+    .p-summary {
+      margin-top: 14px;
+      font-size: 13.5px;
+      color: var(--ink-2);
+      min-height: 42px;
+    }
+
+    /* Install Strip */
+    .install-card {
+      margin-top: 18px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 22px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .install-cmd {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 13px;
+      color: var(--ink);
+      background: var(--card-soft);
+      padding: 10px 14px;
+      border-radius: 12px;
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .copy-pill {
+      padding: 9px 18px;
+      border-radius: 999px;
+      background: var(--lime);
+      color: var(--lime-ink);
+      border: 0;
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    /* Calm Footnote & Footer */
+    .footnote {
+      margin-top: 48px;
+      font-size: 13.5px;
+      color: var(--ink-3);
+      max-width: 680px;
+    }
     footer {
-      margin-top: 84px;
-      padding-top: 24px;
-      border-top: 1px solid var(--hairline);
+      margin-top: 56px;
+      padding-top: 22px;
+      border-top: 1px solid var(--border);
       display: flex;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 12px 24px;
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--taupe);
+      gap: 12px;
+      font-size: 13.5px;
+      color: var(--ink-3);
     }
 
-    @media (max-width: 860px) {
-      .hero, .two-col { grid-template-columns: 1fr; }
-      .nav { display: none; }
+    @media (max-width: 820px) {
+      .story { height: auto; }
+      .story-sticky, .bento { grid-template-columns: 1fr; position: static; }
+      .nav-links { display: none; }
+      .blocks { grid-template-columns: 1fr; height: auto; }
     }
   </style>
 </head>
 <body>
-  <div id="scroll-line" aria-hidden="true"></div>
-
-  <header class="topbar" id="topbar">
-    <a class="brand" href="#top">
-      <span class="brand-name">Vexil</span>
-      <span class="brand-ver">v4.3.1 · .vxl</span>
-    </a>
-    <nav class="nav" aria-label="Sections">
-      <a href="#mcp">MCP Server</a>
-      <a href="#oracle">Oracle</a>
-      <a href="#architecture">Architecture</a>
-      <a href="#proofs">Proofs</a>
-      <a href="#tcb">TCB Scope</a>
-      <a href="https://l4rp7.github.io/">Portfolio</a>
-      <a href="https://github.com/l4rp7/vexil">GitHub</a>
+  <div class="nav-shell">
+    <nav class="nav" aria-label="Main">
+      <a class="wordmark" href="#top">vexil<span class="wordmark-dot"></span></a>
+      <div class="nav-links">
+        <a href="#how">How it works</a>
+        <a href="#work">What's inside</a>
+        <a href="https://github.com/l4rp7/verified-science-proofs">Proofs</a>
+        <a href="https://l4rp7.github.io/">l4rp7</a>
+      </div>
+      <div class="nav-right">
+        <button class="theme-toggle" id="theme-btn" title="Switch light or dark mode" aria-label="Switch theme">◐</button>
+        <a class="nav-cta" href="https://github.com/l4rp7/vexil">GitHub</a>
+      </div>
     </nav>
-  </header>
+  </div>
 
   <main class="wrap" id="top">
-    <div class="disambig">
-      <strong>Disambiguation</strong>
-      <span>This is <code>l4rp7/vexil</code> (<code>.vxl</code>), a zero-dependency Rust compiler &amp; scientific MCP server — unrelated to <code>vexil-lang/vexil</code>, the binary schema definition language.</span>
-    </div>
-
     <section class="hero">
-      <div>
-        <div class="eyebrow">13 Zero-Dep Rust Crates · C11 &amp; WASI · SHA-256 Receipts</div>
-        <h1>Verified scientific execution &amp; <em>systems</em> craft.</h1>
-        <p class="lead">
-          Vexil pairs a 13-crate pure-Rust compiler (explicit effects, portable C11/WASI backends, full <code>vexild</code> LSP, outward-rounded <code>vexil-kernel-1.2</code>) with a 2-tool MCP server (<code>vexil_find</code> + <code>vexil_exec</code>) over 63 executable scientific tools.
-        </p>
-
-        <div class="pill-row">
-          <a class="pill-btn primary" href="https://github.com/l4rp7/vexil">GitHub Repository</a>
-          <a class="pill-btn" href="https://github.com/l4rp7/vexil/releases/tag/v4.3.1">Release v4.3.1</a>
-          <a class="pill-btn" href="https://github.com/l4rp7/verified-science-proofs">6 Proof Bundles</a>
-          <a class="pill-btn" href="https://doi.org/10.5281/zenodo.25121139">Zenodo DOI</a>
-        </div>
-
-        <div class="install-tabs" role="tablist">
-          <button class="itab active" onclick="setInstall('curl', this)">Shell (SHA-256 Verified)</button>
-          <button class="itab" onclick="setInstall('cargo', this)">crates.io (Cargo)</button>
-        </div>
-        <div class="cmd-box">
-          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh</code>
-          <button class="copy-btn" onclick="copyEl('install-cmd', this)">Copy</button>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <span>example.vxl &amp; vexil sci-exec</span>
-          <span>compact receipt</span>
-        </div>
-        <pre><span class="cm">// Explicit effects &amp; precondition contract</span>
-<span class="kw">fn</span> safe_div(a: <span class="ty">int</span>, b: <span class="ty">int</span>) -&gt; <span class="ty">int</span> ! <span class="ty">int</span> <span class="kw">pre</span>(b &gt; 0) {
-    <span class="kw">guard</span> b &gt; 0 <span class="kw">else fail</span> 1;
-    <span class="kw">return</span> a / b;
-}
-
-<span class="kw">fn</span> main() @[io] -&gt; <span class="ty">void</span> {
-    println("ready");
-}
-
-<span class="cm">$ vexil sci-exec --receipt-mode compact \
-  'r = math.iv.krawczyk(1.41, 1.42, 0.0022249, 0.0022251, 2.82, 2.84)'</span>
-{"ok":true,"r":{"r":"text[72]:certified=true,
-  k=[1.414196077739,1.414231484099],
-  contraction=3.533569e-3"},"h":"94ecd092ce4dfbf6"}</pre>
+      <div class="eyebrow"><span></span> Vexil v4.3.1 · Open-source Rust toolchain</div>
+      <h1>A small, fast language for math you can actually check.</h1>
+      <p class="lead">
+        Vexil compiles to native C and WebAssembly with zero dependencies, connects directly to AI coding agents, and pairs every scientific result with a checkable receipt.
+      </p>
+      <div class="hero-actions">
+        <a class="btn-primary" href="https://github.com/l4rp7/vexil">View on GitHub ↗</a>
+        <a class="btn-secondary" href="https://github.com/l4rp7/verified-science-proofs">Explore 6 Proof Bundles</a>
       </div>
     </section>
 
-    <section class="chapter" id="mcp">
-      <div class="chapter-head">
-        <div>
-          <div class="chapter-num">01 / Agent Interface</div>
-          <h2>Two-Tool <em>Scientific</em> MCP Server</h2>
-        </div>
-        <p class="chapter-sub">
-          Rather than flooding an LLM context window with dozens of fragile tool schemas, <code>vexil mcp</code> exposes <code>vexil_find</code> + <code>vexil_exec</code> over 63 executable tools (51 native Rust kernels + 12 optional Python/Arb sidecar tools).
-        </p>
-      </div>
-      <div class="two-col">
-        <div class="panel">
-          <div class="panel-head">
-            <span>Claude Code / Cursor / Codex Config</span>
-            <button class="copy-btn" onclick="copyEl('mcp-cfg', this)">Copy</button>
-          </div>
-          <pre id="mcp-cfg">$ vexil mcp --print-config
-{
-  "mcpServers": {
-    "vexil": {
-      "command": "vexil",
-      "args": ["mcp"]
-    }
-  }
-}</pre>
-        </div>
-        <div class="panel">
-          <div class="panel-head">
-            <span>60-Second CLI Verification</span>
-            <span>examples/demo_60s.sh</span>
-          </div>
-          <pre>vexil sci-find "krawczyk" --k 3
-vexil wrap --domain math --bundle /tmp/demo --name demo
-vexil wrap-verify /tmp/demo
-bash examples/demo_60s.sh</pre>
+    <section class="ascii-frame" aria-label="Interactive ASCII visual">
+      <pre id="ascii-canvas"></pre>
+      <div class="ascii-caption">
+        <span id="ascii-note">Move across the field to perturb the surface</span>
+        <div class="ascii-switch">
+          <button class="sw-btn active" onclick="setWave('field', this)">Wave</button>
+          <button class="sw-btn" onclick="setWave('orbit', this)">Orbit</button>
+          <button class="sw-btn" onclick="setWave('torus', this)">Torus</button>
         </div>
       </div>
     </section>
 
-    <section class="chapter" id="oracle">
-      <div class="chapter-head">
-        <div>
-          <div class="chapter-num">02 / Compiler Diagnostics</div>
-          <h2>Self-Repair <em>Oracle</em> Walkthrough</h2>
-        </div>
-        <p class="chapter-sub">
-          <code>vexil check --json</code> suppresses cascading compiler noise and emits exact byte-span patches verified by the typechecker.
-        </p>
-      </div>
-      <div class="tabs">
-        <button class="tab active" onclick="selectCase(0, this)">1. Missing @[io]</button>
-        <button class="tab" onclick="selectCase(1, this)">2. Missing @[async]</button>
-        <button class="tab" onclick="selectCase(2, this)">3. Unhandled Fallible Return</button>
-      </div>
-      <div class="two-col">
-        <div class="panel">
-          <div class="panel-head">
-            <span>source.vxl</span>
-            <span id="code-state" class="err-txt">1 root error</span>
+    <!-- Calm Scroll-Driven Story -->
+    <section class="story" id="how">
+      <div class="story-sticky">
+        <div class="steps">
+          <div class="step active" onclick="setStep(0)">
+            <div class="step-num">01</div>
+            <h3>Write clear code</h3>
+            <p>Explicit effects and simple contracts keep side effects and assumptions visible right in the function signature.</p>
           </div>
-          <pre id="code-pane"></pre>
-          <div class="panel-foot">
-            <span>Verified byte-span patch</span>
-            <button class="copy-btn" id="patch-btn" onclick="togglePatch()">Apply Verified Patch</button>
+          <div class="step" onclick="setStep(1)">
+            <div class="step-num">02</div>
+            <h3>Run from your editor or agent</h3>
+            <p>Plug into Claude Code, Cursor, or your terminal with one command and get compact, verifiable receipts back.</p>
+          </div>
+          <div class="step" onclick="setStep(2)">
+            <div class="step-num">03</div>
+            <h3>Check the math independently</h3>
+            <p>Critical results are cross-checked with interval arithmetic and standalone Lean 4 proofs anyone can replay.</p>
           </div>
         </div>
-        <div class="panel">
-          <div class="panel-head">
-            <span>vexil check --json</span>
-            <span>vexil.oracle.v1</span>
+
+        <div class="story-card">
+          <div>
+            <div class="story-card-top">
+              <span id="story-label">example.vxl</span>
+              <span class="mono" id="story-tag">01 / 03</span>
+            </div>
+            <pre class="story-pre" id="story-code"></pre>
           </div>
-          <pre id="oracle-pane"></pre>
+          <div class="story-foot" id="story-foot">Compiles cleanly to C11 or WebAssembly with zero external dependencies.</div>
         </div>
       </div>
     </section>
 
-    <section class="chapter" id="architecture">
-      <div class="chapter-head">
-        <div>
-          <div class="chapter-num">03 / Toolchain</div>
-          <h2>Zero-Dependency <em>Workspace</em></h2>
-        </div>
-        <p class="chapter-sub">
-          13 pure-Rust crates with zero external crate dependencies in core, 238 workspace tests, and 25,000 fuzz inputs (0 panics).
-        </p>
+    <!-- Ochre-Inspired Bento Showcase -->
+    <section class="section" id="work">
+      <div class="sec-head">
+        <h2>What's inside</h2>
+        <p class="sec-note">Built as a solo open-source project—cleanly packaged on crates.io with six reproducible proof bundles.</p>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th style="width: 260px;">Component</th>
-              <th>Capabilities</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>Frontend &amp; Type System</strong><br><code>vexil_lexer</code>, <code>parser</code>, <code>typeck</code></td>
-              <td>Explicit algebraic effects (<code>@[io]</code>, <code>@[fs]</code>, <code>@[net]</code>, <code>@[clock]</code>, <code>@[async]</code>), <code>Option</code>/<code>Result</code>, preconditions, and causal JSON diagnostics.</td>
-            </tr>
-            <tr>
-              <td><strong>Native &amp; WASI Backends</strong><br><code>vexil_codegen_c</code>, <code>codegen_wasm</code></td>
-              <td>Portable C11 (<code>--target native|c|cdylib</code>, compiled with <code>-ffp-contract=off</code>) and standalone WebAssembly / WASI Preview 1.</td>
-            </tr>
-            <tr>
-              <td><strong>Verification Kernel</strong><br><code>vexil_verify</code></td>
-              <td><code>vexil-kernel-1.2</code>: symbolic AD, outward-rounded Krawczyk root enclosures, Sylvester PSD minors, and cryptographic <code>source_sha256</code> / <code>witness_sha256</code> binding.</td>
-            </tr>
-            <tr>
-              <td><strong>LSP 3.17 Daemon</strong><br><code>vexil_lsp</code> (<code>vexild</code>)</td>
-              <td>Full editor support: completion, hover, go-to-definition, formatting, document symbols, diagnostics, and quick-fix code actions.</td>
-            </tr>
-            <tr>
-              <td><strong>Bundler &amp; Lockfiles</strong><br><code>vexil_pkg</code></td>
-              <td>Multi-file <code>import</code> bundler with deterministic SHA-256 <code>vexil.lock</code> verification.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
 
-    <section class="chapter" id="proofs">
-      <div class="chapter-head">
-        <div>
-          <div class="chapter-num">04 / Verified Registry</div>
-          <h2>Triple-Oracle <em>Proof</em> Bundles</h2>
+      <div class="bento">
+        <div class="tile">
+          <div class="tile-top">
+            <div>
+              <h3 class="tile-title">The toolchain at a glance</h3>
+              <p class="tile-sub">Pure Rust workspace, native scientific tools, and full LSP support</p>
+            </div>
+            <a class="circle-arrow" href="https://github.com/l4rp7/vexil" aria-label="GitHub">↗</a>
+          </div>
+          <div class="blocks">
+            <div class="blk blk-pine">
+              <div class="blk-num">51</div>
+              <div class="blk-lbl">Native Rust math &amp; physics tools</div>
+            </div>
+            <div class="blk blk-sage">
+              <div class="blk-num">13</div>
+              <div class="blk-lbl">Zero-dep crates</div>
+            </div>
+            <div class="blk blk-lime">
+              <div class="blk-num">6</div>
+              <div class="blk-lbl">Proof bundles</div>
+            </div>
+          </div>
         </div>
-        <p class="chapter-sub">
-          Six reproducible bundles in <a href="https://github.com/l4rp7/verified-science-proofs"><code>l4rp7/verified-science-proofs</code></a> (76 kernel rules, 48/48 SHA-256 checksums). See <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md"><code>REPRODUCE.md</code></a> for from-scratch verification and a 1-character tamper test.
-        </p>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Domain</th>
-              <th>Bundle</th>
-              <th>Vexil Kernel</th>
-              <th>Lean 4 Stage</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>Climate Dynamics</strong></td>
-              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/climate_dynamics/saltzman_maasch_3d_bautin">Saltzman–Maasch 3D Bautin</a></td>
-              <td>10 rules checked</td>
-              <td>17 theorems, 0 sorry</td>
-            </tr>
-            <tr>
-              <td><strong>Quantum Information</strong></td>
-              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/quantum_info/depolarizing_low_noise_thresholds">Depolarizing Channel Thresholds</a></td>
-              <td>11 rules checked</td>
-              <td>All pass, 0 sorry</td>
-            </tr>
-            <tr>
-              <td><strong>Non-Hermitian Photonics</strong></td>
-              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/photonics/nonhermitian_ep_restoration">EP Restoration</a></td>
-              <td>11 rules checked</td>
-              <td>13 theorems, 0 sorry</td>
-            </tr>
-            <tr>
-              <td><strong>Chemical Reaction Networks</strong></td>
-              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/crnt/crnt_class3_bautin">Class 3 Bautin Bifurcation</a></td>
-              <td>13 rules checked</td>
-              <td>11 theorems, 0 sorry</td>
-            </tr>
-            <tr>
-              <td><strong>Celestial Mechanics</strong></td>
-              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/celestial_mechanics/coorbital_1plusN_problem14">Albouy–Cabral–Santos Problem 14</a></td>
-              <td>19 rules checked</td>
-              <td>23 theorems, 0 sorry</td>
-            </tr>
-            <tr>
-              <td><strong>Power Grids</strong></td>
-              <td><a href="https://github.com/l4rp7/verified-science-proofs/tree/main/proofs/power_grids/lossy_5bus_pv_powerflow">Lossy 5-Bus PV Power-Flow</a></td>
-              <td>12 rules checked</td>
-              <td>5 theorems, 0 sorry</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
 
-    <section class="chapter" id="tcb">
-      <div class="chapter-head">
-        <div>
-          <div class="chapter-num">05 / Provenance &amp; Rigor</div>
-          <h2>Trusted Computing <em>Base</em></h2>
+        <div class="tile">
+          <div class="tile-top">
+            <div>
+              <h3 class="tile-title">Verified work</h3>
+              <p class="tile-sub">Click a domain to see what was checked</p>
+            </div>
+            <a class="circle-arrow" href="https://github.com/l4rp7/verified-science-proofs" aria-label="Proofs">↗</a>
+          </div>
+          <div class="proof-grid" id="proof-grid"></div>
+          <div class="p-summary" id="p-summary">
+            Saltzman–Maasch 3D climate model: closed-form bifurcation surface checked across Rust, interval Python, and 17 Lean 4 theorems.
+          </div>
         </div>
-        <p class="chapter-sub">
-          Explicit verification boundaries and honest scope for third-party reviewers.
-        </p>
       </div>
-      <div class="tcb-box">
-        <ul>
-          <li><strong>Outward-rounded intervals, not unverified float64:</strong> <code>vexil-kernel-1.2</code> (compiled with <code>-ffp-contract=off</code>), <code>mpmath.iv</code> (60–65 digits), and <code>Arb/FLINT</code> track mathematically rigorous real-number enclosures with guaranteed outward rounding bounds.</li>
-          <li><strong>Explicit TCB trust levels:</strong> Only the <strong>Lean 4 kernel</strong> (<code>0 sorry</code>, <code>0</code> custom axioms) is a formally audited proof assistant kernel. The Rust (<code>vexil-kernel-1.2</code>) and Python (<code>mpmath.iv</code>) stages are independent cross-checked verifiers that are <em>not</em> themselves formally verified inside Lean 4.</li>
-          <li><strong>Independent solo work:</strong> Both <code>l4rp7/vexil</code> and <code>l4rp7/verified-science-proofs</code> are independent solo-authored works by Shlok Bendkule (not peer-reviewed or externally audited). Third-party reproduction and adversarial review are invited via <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md"><code>REPRODUCE.md</code></a>.</li>
-        </ul>
+
+      <div class="install-card">
+        <div>
+          <div style="font-weight:500; font-size:15px;">Try it in one line</div>
+          <div style="font-size:13.5px; color:var(--ink-3);">Verifies SHA-256 checksums automatically, or use <code class="mono">cargo install vexil_cli</code>.</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <code class="install-cmd" id="inst-cmd">curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh</code>
+          <button class="copy-pill" onclick="copyInst(this)">Copy</button>
+        </div>
       </div>
+
+      <p class="footnote">
+        Independent solo work by <a href="https://l4rp7.github.io/" style="text-decoration:underline; text-underline-offset:3px;">Shlok Bendkule</a> (not peer-reviewed or externally audited). Note: <code>l4rp7/vexil</code> is unrelated to <code>vexil-lang/vexil</code>. Only the Lean 4 stage is formally audited; Rust and Python stages are independent cross-checked verifiers.
+      </p>
     </section>
 
     <footer>
-      <span>Built by <a href="https://l4rp7.github.io/">Shlok Bendkule</a> · ORCID <a href="https://orcid.org/0009-0004-8376-4387">0009-0004-8376-4387</a></span>
-      <span>MIT License · <a href="https://github.com/l4rp7/vexil/blob/main/docs/SPEC.md">Spec</a> · <a href="https://github.com/l4rp7/vexil/blob/main/docs/MCP_GUIDE.md">MCP Guide</a> · <a href="https://crates.io/crates/vexil_cli">crates.io</a></span>
+      <span>Vexil · MIT License</span>
+      <span><a href="https://github.com/l4rp7/vexil">GitHub</a> · <a href="https://crates.io/crates/vexil_cli">crates.io</a> · <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md">Reproduce</a></span>
     </footer>
   </main>
 
   <script>
-    const scrollLine = document.getElementById("scroll-line");
-    const topbar = document.getElementById("topbar");
-    window.addEventListener("scroll", () => {
-      const h = document.documentElement.scrollHeight - window.innerHeight;
-      const p = h > 0 ? Math.min(1, Math.max(0, window.scrollY / h)) : 0;
-      scrollLine.style.transform = `scaleX(${p})`;
-      topbar.classList.toggle("is-scrolled", window.scrollY > 18);
-    }, { passive: true });
+    // Light / Dark Mode Toggle
+    const root = document.documentElement;
+    const saved = localStorage.getItem("l4rp7_theme");
+    if (saved) root.setAttribute("data-theme", saved);
+    document.getElementById("theme-btn").addEventListener("click", () => {
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      localStorage.setItem("l4rp7_theme", next);
+    });
 
-    const INSTALLS = {
-      curl: "curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh",
-      cargo: "cargo install vexil_cli"
-    };
-    function setInstall(mode, btn) {
-      document.getElementById("install-cmd").textContent = INSTALLS[mode];
-      document.querySelectorAll(".itab").forEach(b => b.classList.remove("active"));
+    function copyInst(btn) {
+      navigator.clipboard.writeText(document.getElementById("inst-cmd").textContent);
+      btn.textContent = "Copied";
+      setTimeout(() => btn.textContent = "Copy", 1200);
+    }
+
+    // Gentle, Slow-Breathing Interactive ASCII Art
+    const canvas = document.getElementById("ascii-canvas");
+    const ramp = "  .,-~:;+=*#%@";
+    let mode = "field", mx = 0.5, my = 0.5, t = 0;
+    function setWave(m, btn) {
+      mode = m;
+      document.querySelectorAll(".sw-btn").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
     }
-    function copyEl(id, btn) {
-      navigator.clipboard.writeText(document.getElementById(id).textContent);
-      const prev = btn.textContent;
-      btn.textContent = "Copied";
-      setTimeout(() => { btn.textContent = prev; }, 1200);
+    canvas.addEventListener("mousemove", e => {
+      const r = canvas.getBoundingClientRect();
+      mx = (e.clientX - r.left) / r.width;
+      my = (e.clientY - r.top) / r.height;
+    });
+    function draw() {
+      t += 0.024;
+      const W = 82, H = 17;
+      let out = "";
+      if (mode === "torus") {
+        const A = t + my * 1.6, B = t * 0.65 + mx * 2.1;
+        const b = Array(W * H).fill(" "), z = Array(W * H).fill(0);
+        const cA = Math.cos(A), sA = Math.sin(A), cB = Math.cos(B), sB = Math.sin(B);
+        for (let j = 0; j < 6.28; j += 0.14) {
+          const ct = Math.cos(j), st = Math.sin(j);
+          for (let i = 0; i < 6.28; i += 0.07) {
+            const sp = Math.sin(i), cp = Math.cos(i);
+            const h = ct + 2.2, D = 1 / (sp * h * sA + st * cA + 5.2);
+            const l = sp * h * cA - st * sA;
+            const x = Math.floor(W / 2 + 30 * D * (cp * h * cB - l * sB));
+            const y = Math.floor(H / 2 + 10 * D * (cp * h * sB + l * cB));
+            const o = x + W * y;
+            const N = Math.floor(10 * ((st * sA - sp * ct * cA) * cB - sp * ct * sA - st * cA - cp * ct * sB));
+            if (y >= 0 && y < H && x >= 0 && x < W && D > z[o]) {
+              z[o] = D;
+              b[o] = ramp[Math.max(0, Math.min(ramp.length - 1, N + 2))];
+            }
+          }
+        }
+        for (let y = 0; y < H; y++) out += b.slice(y * W, (y + 1) * W).join("") + "\n";
+      } else {
+        for (let y = 0; y < H; y++) {
+          for (let x = 0; x < W; x++) {
+            const u = (x / W - mx) * 5.2, v = (y / H - my) * 3.1;
+            const d = Math.hypot(u, v);
+            const val = mode === "field"
+              ? Math.sin(u * 1.1 + t) * Math.cos(v * 1.4 - t * 0.7) + Math.sin(d * 1.8 - t * 1.6) * 0.55
+              : Math.cos(Math.atan2(v, u) * 3 + d * 2.1 - t * 1.8) * Math.exp(-d * 0.22);
+            const idx = Math.floor(((val + 1.55) / 3.1) * (ramp.length - 1));
+            out += ramp[Math.max(0, Math.min(ramp.length - 1, idx))];
+          }
+          out += "\n";
+        }
+      }
+      canvas.textContent = out;
+      requestAnimationFrame(draw);
     }
+    requestAnimationFrame(draw);
 
-    const CASES = [
+    // Calm Scroll-Driven 3-Step Story
+    const storyData = [
       {
-        broken: `fn main() -> void {\n  println("Hello from Vexil");\n}`,
-        fixed: `fn main() @[io] -> void {\n  println("Hello from Vexil");\n}`,
-        oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 0,\n  "diagnostics": [{\n    "code": "VXL-E001",\n    "msg": "calling \`println\` requires effect \`@[io]\`",\n    "patches": [{ "replacement": "@[io] " }]\n  }]\n}`
+        label: "example.vxl",
+        tag: "01 / 03",
+        code: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n    guard b > 0 else fail 1;\n    return a / b;\n}\n\nfn main() @[io] -> void {\n    println("ready");\n}`,
+        foot: "Compiles cleanly to C11 or WebAssembly with zero external dependencies."
       },
       {
-        broken: `fn worker(x: int) -> int { return x * 2; }\n\nfn main() @[io] -> void {\n  let t = spawn_task(worker, 21);\n  print(join_task(t));\n}`,
-        fixed: `fn worker(x: int) -> int { return x * 2; }\n\nfn main() @[io, async] -> void {\n  let t = spawn_task(worker, 21);\n  print(join_task(t));\n}`,
-        oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 1,\n  "diagnostics": [{\n    "code": "VXL-C001",\n    "msg": "structured task spawn requires effect \`@[async]\`",\n    "patches": [{ "replacement": "@[io, async] " }]\n  }]\n}`
+        label: "vexil mcp --print-config",
+        tag: "02 / 03",
+        code: `{\n  "mcpServers": {\n    "vexil": {\n      "command": "vexil",\n      "args": ["mcp"]\n    }\n  }\n}`,
+        foot: "Drop straight into Claude Code, Cursor, or Codex—two clean tools, zero schema bloat."
       },
       {
-        broken: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n  guard b > 0 else fail 1;\n  return a / b;\n}\n\nfn run(x: int) -> int {\n  return safe_div(x, 2)?;\n}`,
-        fixed: `fn safe_div(a: int, b: int) -> int ! int pre(b > 0) {\n  guard b > 0 else fail 1;\n  return a / b;\n}\n\nfn run(x: int) -> int ! int {\n  return safe_div(x, 2)?;\n}`,
-        oracle: `{\n  "schema": "vexil.oracle.v1",\n  "ok": false,\n  "roots": 1,\n  "cascades_suppressed": 0,\n  "diagnostics": [{\n    "code": "VXL-R002",\n    "msg": "operator \`?\` requires fallible return type \`! int\`",\n    "patches": [{ "replacement": " ! int" }]\n  }]\n}`
+        label: "Reproducible check",
+        tag: "03 / 03",
+        code: `$ sha256sum -c SHA256SUMS.txt\n48/48 files: OK\n\n$ vexil kernel-check witness.json --source model.vxl\n{"valid": true, "rules_checked": 12}`,
+        foot: "Every published bundle includes its source, interval check, and standalone Lean 4 proof."
       }
     ];
-    let cur = 0, patched = false;
-    function render() {
-      const c = CASES[cur];
-      document.getElementById("code-pane").textContent = patched ? c.fixed : c.broken;
-      document.getElementById("oracle-pane").textContent = patched
-        ? `{\n  "schema": "vexil.oracle.v1",\n  "ok": true,\n  "roots": 0,\n  "cascades_suppressed": 0,\n  "diagnostics": []\n}`
-        : c.oracle;
-      const st = document.getElementById("code-state");
-      st.textContent = patched ? "OK (0 errors)" : "1 root error";
-      st.className = patched ? "ok-txt" : "err-txt";
-      document.getElementById("patch-btn").textContent = patched ? "Reset" : "Apply Verified Patch";
+    const stepEls = Array.from(document.querySelectorAll(".step"));
+    const sLabel = document.getElementById("story-label");
+    const sTag = document.getElementById("story-tag");
+    const sCode = document.getElementById("story-code");
+    const sFoot = document.getElementById("story-foot");
+    let curStep = -1;
+    function setStep(i) {
+      if (i === curStep) return;
+      curStep = i;
+      stepEls.forEach((el, idx) => el.classList.toggle("active", idx === i));
+      const d = storyData[i];
+      sLabel.textContent = d.label;
+      sTag.textContent = d.tag;
+      sCode.textContent = d.code;
+      sFoot.textContent = d.foot;
     }
-    function selectCase(i, btn) {
-      cur = i; patched = false;
-      document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-      btn.classList.add("active");
-      render();
-    }
-    function togglePatch() { patched = !patched; render(); }
-    render();
+    setStep(0);
+
+    const storySec = document.getElementById("how");
+    window.addEventListener("scroll", () => {
+      const r = storySec.getBoundingClientRect();
+      const span = Math.max(1, storySec.offsetHeight - window.innerHeight);
+      const p = Math.min(1, Math.max(0, -r.top / span));
+      setStep(p < 0.34 ? 0 : (p < 0.68 ? 1 : 2));
+    }, { passive: true });
+
+    // Clean 6-Domain Proof Tiles
+    const proofs = [
+      { name: "Climate", meta: "17 Lean theorems", desc: "Saltzman–Maasch 3D climate model: closed-form bifurcation surface checked across Rust, interval Python, and 17 Lean 4 theorems." },
+      { name: "Quantum", meta: "11 kernel rules", desc: "Low-noise depolarizing channel thresholds and 5-qubit superadditivity witness checked across all three stages." },
+      { name: "Photonics", meta: "13 Lean theorems", desc: "Non-Hermitian coupled optical cavities: 6 disjoint equilibrium boxes and exceptional-point coalescence." },
+      { name: "Chemistry", meta: "11 Lean theorems", desc: "Minimal chemical reaction network exhibiting a certified Bautin bifurcation with strict sign flip." },
+      { name: "Orbits", meta: "23 Lean theorems", desc: "Albouy–Cabral–Santos Problem 14: 11 distinct coorbital configurations for N=6, 7, 8 with certified stability inertia." },
+      { name: "Power Grids", meta: "5 Lean theorems", desc: "5-bus lossy power-flow network: 10 distinct operating equilibria and Lyapunov stability certificate." }
+    ];
+    const pg = document.getElementById("proof-grid");
+    const ps = document.getElementById("p-summary");
+    proofs.forEach((p, idx) => {
+      const el = document.createElement("div");
+      el.className = "p-tile" + (idx === 0 ? " active" : "");
+      el.innerHTML = `<div class="p-name">${p.name}</div><div class="p-meta">${p.meta}</div>`;
+      el.addEventListener("click", () => {
+        document.querySelectorAll(".p-tile").forEach(x => x.classList.remove("active"));
+        el.classList.add("active");
+        ps.textContent = p.desc;
+      });
+      pg.appendChild(el);
+    });
   </script>
 </body>
 </html>
