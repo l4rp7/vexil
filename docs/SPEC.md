@@ -65,17 +65,22 @@ Functions are **pure by default**. Side effects must be declared before `->` (or
 | `@[async]` | `chan_new`, `chan_send`, `chan_recv`, `chan_len`, `chan_close`, `spawn_task`, `join_task` | `VXL-C001` / `VXL-C002` |
 | `@[dom]` | Spatial UI interactive callbacks (`on_click`, `on_input`) | `VXL-E001` |
 
+### Closure Effect Soundness
+- Lambdas (`|x| expr`) are **not** arbitrary escaping first-class closures: the typechecker restricts them strictly to inline arguments of `list_map`, `list_filter`, and `list_reduce` (`crates/vexil_typeck/src/lib.rs`).
+- Each inline lambda body is checked against the enclosing function's `allowed_effects` set, so calling an effectful builtin (e.g. `@[io]`) inside a lambda within a pure function is statically rejected.
+
 Pure string & parsing builtins include `str_len`, `str_concat`, `str_eq`, `str_contains`, `str_slice`, `str_split`, `str_join`, `str_replace`, `str_trim`, `str_starts_with`, `str_ends_with`, `str_to_int`, `str_to_float`, `int_to_str`, `int_to_float`, `float_to_int`, `float_to_str`, `json_escape`, `json_kv_str`, and `json_kv_int`.
 
 ---
 
-## 4. Formal Verification (`pre` / `post` & `vexil verify`)
+## 4. Static Checks, Fuzzing & Proof-Witness Kernel (`vexil verify` & `vexil kernel-check`)
 
 - Functions may declare `pre(<bool_expr>)` and `post(<bool_expr>)` contracts (with `result` bound in `post`).
 - `vexil verify` runs:
   1. **Tier 1 (Static Interval / Sign Abstract Interpretation)**: Proves division/modulo safety (`b != 0`) and flags potential division-by-zero (`VXL-V001`).
   2. **Tier 2 (Contract Extraction)**: Checks `pre`/`post` clauses over bounded arithmetic.
-  3. **Tier 3 (Boundary Fuzzing)**: Tests `i64::MIN`, `i64::MAX`, `0`, `-1`, `1`, and `pre`-filtered inputs using overflow-safe arithmetic (`saturating_neg`, `checked_div`/`checked_rem`), emitting concrete JSON counterexamples when a contract fails.
+  3. **Tier 3 (Boundary Fuzzing — testing, not proof)**: Tests `i64::MIN`, `i64::MAX`, `0`, `-1`, `1`, and `pre`-filtered inputs using overflow-safe arithmetic (`saturating_neg`, `checked_div`/`checked_rem`), emitting concrete JSON counterexamples when a contract fails.
+  4. **Narrow Proof-Witness Checker (`vexil kernel-check`, `vexil-kernel-1.2`)**: Independently verifies cryptographic `vexil.proof_witness.v1` JSON witnesses for `ExactLinearConservation`, `KrawczykRootWitness`, and `ExactIntegerSylvesterPSD` (not a general SMT solver).
 
 ---
 
@@ -92,7 +97,7 @@ Pure string & parsing builtins include `str_len`, `str_concat`, `str_eq`, `str_c
 ## 6. Backends & Tooling
 
 ### 6.1 Native C11 Backend (`vexil_ir` + `vexil_codegen_c`)
-- Lowered through `vexil_ir` (with 1.58-bit ternary JEPA-IR + Q10 GBDT heuristic scheduling).
+- Lowered through `vexil_ir` (with `--opt-policy deterministic` as default and `--opt-policy learned` as an experimental heuristic).
 - `vexil build <file> --target c [-o out.c]` emits standalone portable C11 (`-std=gnu11 -Wall -Wextra -Werror` clean under GCC and Clang, ASan/UBSan/LSan clean with tracked allocator cleanup), with `--native` opt-in for `-march=native` and `-pthread` for `@[async]`.
 
 ### 6.2 WebAssembly & WASI Preview 1 (`vexil_codegen_wasm`)

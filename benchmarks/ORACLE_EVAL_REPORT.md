@@ -1,5 +1,7 @@
 # Vexil 60-Case AI Self-Repair Oracle & Auto-Patch Eval Report
 
+> **Methodology Note (v4.3.0):** This 60-case corpus is an author-written regression suite covering the compiler's own repair categories (not an independent held-out benchmark). Per-diagnostic JSON (`983 B` / `350` tokens) is larger than raw `rustc` stderr (`655 B` / `198` tokens); its advantage is machine-readable structure and verified auto-fix patches, not smaller per-error byte count.
+
 - **Generated (UTC)**: `2026-12-11T19:11:04Z`
 - **Platform**: `Linux 6.12.105+ (x86_64)`
 - **Binary**: `Vexil v1.0.0 — The Systems Language Built for AI Coding Agents` (`target/release/vexil`)

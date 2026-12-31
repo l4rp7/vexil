@@ -10,6 +10,7 @@ pub mod sci_tools;
 pub mod sci_kernels_p3a;
 pub mod sci_kernels_p3b;
 pub mod sci_kernels_p4;
+pub mod sci_kernels_math;
 pub mod sci_tools_ext;
 pub mod viz_ext;
 pub mod viz_ir;

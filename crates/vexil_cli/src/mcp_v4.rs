@@ -17,6 +17,9 @@ use vexil_verify::sci_tools::{
     exec_stat_fdr_bh, exec_stat_ols, find_tools,
 };
 use vexil_verify::sha256_hex;
+use vexil_verify::sci_kernels_math::{
+    exec_math_iv_krawczyk, exec_math_lin_eig_sym, exec_math_lin_solve, exec_math_ode_hopf_l1,
+};
 use vexil_verify::sci_kernels_p4::{
     exec_bio_align_sw, exec_bio_phylo_nj, exec_clim_idx_enso, exec_mat_dos_smear,
     exec_sig_welch_psd, exec_stat_anova_oneway, render_heatmap_svg, render_violin_svg,
@@ -92,6 +95,11 @@ const TOOLS: &[(&str, usize)] = &[
     ("mat.md.lammps", 1),
     ("viz.geo.choropleth", 2),
     ("viz.mol.render", 1),
+    // General math.* native Rust kernels (4) -> 51 native + 12 sidecar = 63 unique tools
+    ("math.lin.solve", 2),
+    ("math.lin.eig_sym", 1),
+    ("math.iv.krawczyk", 6),
+    ("math.ode.hopf_l1", 4),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -426,6 +434,48 @@ fn parse_vec(arg: &str, store: &mut SessionStore) -> Result<Vec<f64>, String> {
     body.split(',')
         .map(|t| parse_finite_f64(t, "number"))
         .collect()
+}
+
+fn parse_matrix(arg: &str) -> Result<Vec<Vec<f64>>, String> {
+    let inner = arg.trim();
+    if !inner.starts_with('[') || !inner.ends_with(']') {
+        return Err(format!("expected nested matrix `[[...],[...]]`, got `{}`", arg));
+    }
+    let body = &inner[1..inner.len() - 1].trim();
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes = body.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            b',' if depth == 0 => {
+                let row_str = body[start..i].trim();
+                let rb = strip_single_brackets(row_str)?;
+                let row: Result<Vec<f64>, String> = rb
+                    .split(',')
+                    .map(|t| parse_finite_f64(t, "matrix entry"))
+                    .collect();
+                rows.push(row?);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last_str = body[start..].trim();
+    if !last_str.is_empty() {
+        let rb = strip_single_brackets(last_str)?;
+        let row: Result<Vec<f64>, String> = rb
+            .split(',')
+            .map(|t| parse_finite_f64(t, "matrix entry"))
+            .collect();
+        rows.push(row?);
+    }
+    Ok(rows)
 }
 
 fn parse_i128_vec(arg: &str) -> Result<Vec<i128>, String> {
@@ -1036,11 +1086,61 @@ fn eval_node(
             let (out, ax) = run_sidecar("viz.mol.render", &payload)?;
             Ok((RefValue::Text(out), "svg", Some(ax)))
         }
+        "math.lin.solve" => {
+            let a = parse_matrix(&args[0])?;
+            let b = parse_vec(&args[1], store)?;
+            let x = exec_math_lin_solve(&a, &b)?;
+            Ok((RefValue::VecF64(x), "vec", None))
+        }
+        "math.lin.eig_sym" => {
+            let a = parse_matrix(&args[0])?;
+            let e = exec_math_lin_eig_sym(&a)?;
+            Ok((RefValue::VecF64(e), "eig", None))
+        }
+        "math.iv.krawczyk" => {
+            let x_lo = parse_finite_f64(&args[0], "x_lo")?;
+            let x_hi = parse_finite_f64(&args[1], "x_hi")?;
+            let fx_lo = parse_finite_f64(&args[2], "fx_lo")?;
+            let fx_hi = parse_finite_f64(&args[3], "fx_hi")?;
+            let j_lo = parse_finite_f64(&args[4], "j_lo")?;
+            let j_hi = parse_finite_f64(&args[5], "j_hi")?;
+            let r = exec_math_iv_krawczyk(x_lo, x_hi, fx_lo, fx_hi, j_lo, j_hi)?;
+            Ok((
+                RefValue::Text(format!(
+                    "certified={},k=[{:.12},{:.12}],contraction={:.6e}",
+                    r.certified, r.k_lo, r.k_hi, r.contraction
+                )),
+                "cert",
+                None,
+            ))
+        }
+        "math.ode.hopf_l1" => {
+            let w0 = parse_finite_f64(&args[0], "omega0")?;
+            let g20 = parse_vec(&args[1], store)?;
+            let g11 = parse_vec(&args[2], store)?;
+            let g21 = parse_vec(&args[3], store)?;
+            let (l1, kind) = exec_math_ode_hopf_l1(w0, &g20, &g11, &g21)?;
+            Ok((
+                RefValue::Text(format!("l1={:.12e},kind={}", l1, kind)),
+                "l1",
+                None,
+            ))
+        }
         _ => Err(format!("unknown tool `{}`", tool)),
     }
 }
 
+#[allow(dead_code)]
 pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool) -> String {
+    handle_vexil_exec_with_mode(store, flat_ir, dry_run, false)
+}
+
+pub fn handle_vexil_exec_with_mode(
+    store: &mut SessionStore,
+    flat_ir: &str,
+    dry_run: bool,
+    compact: bool,
+) -> String {
     let mut nodes = Vec::new();
     for raw in flat_ir.lines() {
         let line = raw.trim();
@@ -1147,7 +1247,23 @@ pub fn handle_vexil_exec(store: &mut SessionStore, flat_ir: &str, dry_run: bool)
         sum.push(format!("\"{}\":\"{}\"", esc(lhs), esc(&s)));
     }
     let sha = sha256_hex(receipt_parts.join("|").as_bytes());
-    if axioms.is_empty() {
+    if compact {
+        let short_sha = &sha[..16.min(sha.len())];
+        if axioms.is_empty() {
+            format!(
+                "{{\"ok\":true,\"r\":{{{}}},\"h\":\"{}\"}}",
+                sum.join(","),
+                short_sha
+            )
+        } else {
+            format!(
+                "{{\"ok\":true,\"r\":{{{}}},\"ax\":[{}],\"h\":\"{}\"}}",
+                sum.join(","),
+                axioms.join(","),
+                short_sha
+            )
+        }
+    } else if axioms.is_empty() {
         format!(
             "{{\"ok\":true,\"refs\":[{}],\"summary\":{{{}}},\"receipt_sha256\":\"{}\"}}",
             refs.join(","),
@@ -1302,5 +1418,18 @@ mod tests {
         );
         let sc = handle_vexil_exec(&mut s, sidecar_ir, false);
         assert!(sc.contains("\"ok\":true") && sc.contains("\"opaque_axioms\":"), "sidecar p4 failed: {}", sc);
+    }
+
+    #[test]
+    fn test_math_kernels_and_compact_receipt() {
+        let mut s = SessionStore::default();
+        let ir = "r1 = math.lin.solve([[2.0,1.0],[1.0,3.0]], [5.0,10.0])\n                  r2 = math.lin.eig_sym([[2.0,1.0],[1.0,2.0]])\n                  r3 = math.iv.krawczyk(1.41, 1.42, 0.0022249, 0.0022251, 2.82, 2.84)\n                  r4 = math.ode.hopf_l1(1.0, [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0])";
+        let full = handle_vexil_exec_with_mode(&mut s, ir, false, false);
+        assert!(full.contains("\"ok\":true"), "math full failed: {}", full);
+        assert!(full.contains("certified=true"));
+        assert!(full.contains("supercritical"));
+        let compact = handle_vexil_exec_with_mode(&mut s, "r5 = math.lin.solve([[2,1],[1,3]], [5,10])", false, true);
+        assert!(compact.contains("\"ok\":true") && compact.contains("\"h\":\""));
+        assert!(compact.len() < full.len());
     }
 }

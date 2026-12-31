@@ -9,7 +9,7 @@ use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vexil_ir::{optimize_module, OptPolicyMode};
 use std::sync::Mutex;
-use crate::mcp_v4::{handle_vexil_exec, handle_vexil_find, SessionStore};
+use crate::mcp_v4::{handle_vexil_exec_with_mode, handle_vexil_find, SessionStore};
 
 static V4_STORE: Mutex<Option<SessionStore>> = Mutex::new(None);
 
@@ -344,11 +344,16 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> (bool, String) {
                 .and_then(|a| a.get("dry_run"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let compact = args
+                .and_then(|a| a.get("receipt_mode"))
+                .and_then(|v| v.as_str())
+                .map(|m| m.eq_ignore_ascii_case("compact"))
+                .unwrap_or(false);
             let mut guard = V4_STORE.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(SessionStore::default());
             }
-            let out = handle_vexil_exec(guard.as_mut().unwrap(), ir, dry_run);
+            let out = handle_vexil_exec_with_mode(guard.as_mut().unwrap(), ir, dry_run, compact);
             let ok = !out.contains("\"ok\":false");
             (ok, out)
         },

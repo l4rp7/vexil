@@ -21,7 +21,7 @@ Vexil v4 turns the zero-dependency `vexil` binary into a stateful scientific run
   - `vexil_find(query, k)` searches the 60-tool scientific catalog on demand and returns compact signatures, unit contracts, and negative scopes (`not`).
   - `vexil_exec(ir, dry_run)` runs flat SSA-style lines (`r1 = op(args...)`), passes intermediate results across calls via `ref:r1` handles, and emits a deterministic `receipt_sha256` JSON receipt with actionable repair patches on error.
 - **4-Axis `Evidence` Product**: Every result tracks four orthogonal verification axes—**Formal** (`none`/`checked`/`proven`), **Numeric** (`none`/`tol_banded`/`outward_bound`), **Empirical** (`none`/`sampled`/`controlled`/`blinded`), and **Repro** (`none`/`seeded`/`locked`/`bit_exact`)—so unverified external sidecars (`OpaqueAxiom`) or holdout re-entry (`BlindHoldoutGuard`) downgrade evidence explicitly rather than inflating confidence.
-- **100% Executable Scientific Catalog (47 Native Rust Tools + 12 Live Python Sidecars = 59 Unique / 60 Catalog Entries)**: Covers Statistics, Physics, Chemistry, Biology, Signal/FFT, Climate, Materials/XRD, and Pre-Pixel Visualization (`viz.check.prepixel` catches truncated bar axes, non-monotonic colormaps, and layout issues before rendering). Native Rust kernels execute in-process with zero external crates; `[S]`-tier sidecar tools (`stat.boot.ci`, `sig.stft.spec`, `chem.rdkit.desc`) run via `SidecarPool` with golden-input canary checks and `"opaque_axiom"` evidence tags.
+- **Executable Scientific Catalog (51 Native Zero-Dep Rust Tools + 12 Python Sidecars = 63 Unique Tools)**: Covers Math (`math.lin.solve`, `math.lin.eig_sym`, `math.iv.krawczyk`, `math.ode.hopf_l1`), Statistics, Physics, Chemistry, Biology, Signal/FFT, Climate, Materials/XRD, and Pre-Pixel Visualization. The 51 `[R]`-tier Rust kernels execute in-process with zero external crates; the 12 `[S]`-tier sidecar tools (`stat.boot.ci`, `chem.rdkit.desc`, `mat.md.lammps`, etc.) bridge external Python ecosystems via `SidecarPool` and explicitly tag outputs as `"opaque_axiom"`.
 - **Reproducible Bundles (`vexil wrap --bundle` / `vexil wrap-verify`)**: Package scientific runs, inputs, flat-IR DAGs, and SHA-256 receipts into portable, tamper-evident bundles.
 
 
@@ -52,14 +52,21 @@ Add Vexil to your MCP client config (`claude_desktop_config.json` or `.cursor/mc
 | Valid scientific tasks (8 domains) | **70 / 70** | 70 / 70 | Parity (`0` failures) |
 | Domain traps caught (0 unknown-tool) | **30 / 30** | 30 / 30 | Parity (domain-guarded) |
 | Agent-emitted code tokens | **1,978** | 2,789 | **1.41x fewer** (`-8.11`/task, 95% CI `[-11.81, -4.77]`) |
-| Round-trip tokens (incl. SHA-256 JSON receipt) | 7,581 | 4,153 | `+34.28`/task (95% CI `[+29.23, +39.63]`; receipt overhead) |
+| Round-trip tokens (full SHA-256 JSON receipt) | 7,584 | 4,160 | `+34.24`/task (full receipt overhead) |
+| Round-trip tokens (`--receipt-mode compact`) | **5,117** | 4,160 | **-32.5% vs full receipt** (`+9.57`/task for structured JSON + 64-bit SHA-256 prefix) |
 
 > Quick start: `vexil sci-find "ode"` · `vexil sci-exec 'r1 = phys.unit.convert(100, "C", "K")'` · `vexil wrap --bundle` · Release notes: [`docs/VEXIL_V4_RELEASE_NOTES.md`](docs/VEXIL_V4_RELEASE_NOTES.md) · Cheat-sheet: [`docs/VEXIL_AI_CARD.md`](docs/VEXIL_AI_CARD.md)
 
-## 10-Second Install
+## Verified Install (SHA-256 Checked Release Tarball)
+
+Download a release archive and its checksum from [GitHub Releases](https://github.com/l4rp7/vexil/releases/latest) (recommended over piping scripts to `sh`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh
+# Example for Linux x86_64 — verify SHA-256 before unpacking
+curl -fsSLO https://github.com/l4rp7/vexil/releases/latest/download/vexil-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/l4rp7/vexil/releases/latest/download/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf vexil-linux-x86_64.tar.gz
 ```
 
 Or build from source (requires only `rustc`/`cargo` + `gcc`/`clang`—zero external Rust crates):
@@ -124,7 +131,7 @@ Exposed MCP tools (8 tools over RFC 8259 JSON-RPC 2.0):
 - `vexil_check` — sub-millisecond causal self-repair JSON oracle with verified byte-span patches
 - `vexil_run` — compile to portable native C11 and execute
 - `vexil_test` — run Vexil `test` blocks
-- `vexil_verify` — formal `pre`/`post` contract & division-by-zero verification
+- `vexil_verify` — Tier 1 interval/sign div-by-zero checks, Tier 3 boundary fuzzing, and `vexil-kernel-1.2` proof-witness checker
 - `vexil_fmt` — canonical formatter (`--wire` supported, preserves `import "..."`)
 - `vexil_build_wasm` — emit standalone `.wasm` or WASI Preview 1 binary metrics
 - `vexil_ui` — compile dual-theme spatial UI & WCAG 2.2 AA contrast audit
@@ -141,7 +148,7 @@ Exposed MCP tools (8 tools over RFC 8259 JSON-RPC 2.0):
 | **Direct Pure-Rust WebAssembly & WASI Emitter** (`--target wasm` / `--target wasi`) | `int` (`i64`), `float` (`f64`), `bool`, `str`, flat & nested structs, unit enums, linear-memory **`List[T]`** (bounds-checked OOB trap, `list_push`/`list_pop`/`list_sum`/`list_min`/`list_max`, `for in`), **`Option[T]` & `Result[T, E]`** (`match`, `?`, `unwrap_or`), `break`/`continue`, `if`-expr, `str_trim`/`str_starts_with`/`str_ends_with`/`str_to_int`, `__vexil_alloc` + `memory.grow`, and WASI Preview 1 (`fd_write` stdout/stderr, `proc_exit`, `_start`) + `vexil run --target wasi` | Live Node.js V8 WASM + `node:wasi` Preview 1 E2E (`wasm_e2e.mjs`, `wasi_e2e.mjs --rc1`, `wasi_e2e.mjs --v1`: `4,366 B` standalone [0 imports], `6,724 B` WASI, OOB trap verified, exact C11 stdout/stderr/exit parity) |
 | **Empirical `tiktoken` Benchmarks** (`benchmarks/REPORT.md`) | Measured with real **`tiktoken` (`o200k_base` & `cl100k_base`)** across 5 real tasks: Vexil canonical uses **21.2%** fewer tokens than Python, **30.2%** fewer than TypeScript, and **18.5%** fewer than Rust (`o200k_base`); `--wire` reaches **30.9%–38.8%** savings. Native C11 beats `rustc -O3` (`0.962x` runtime, **20.6x smaller** binary). | Reproducible via `python3 benchmarks/run_benchmarks.py --require-tiktoken` |
 | **Self-Hosting Prototype** | Vexil-in-Vexil lexer, recursive-descent parser, and mini C11 codegen (`examples/v07–v09_selfhost_*.vxl`) | 13/13 self-host E2E tests |
-| **Tooling, Manifest & Fuzzing** | `vexil.toml` manifest auto-discovery, `vexild` LSP 3.17 daemon (7/7 E2E), `vexil repl`, `vexil_pkg` DAG bundler + FNV-1a lockfile, `vexil_ui` WCAG 2.2 AA spatial UI compiler, VS Code extension (`editors/vscode-vexil/`), [Language Spec](docs/SPEC.md), [Tour](docs/TOUR.md), [MCP Guide](docs/MCP_GUIDE.md) | **159/159** Rust workspace tests (`RUSTFLAGS="-D warnings"`) + **17,000-input** mutation fuzzer (**0** panics/hangs/crashes) |
+| **Tooling, Manifest & Fuzzing** | `vexil.toml` manifest auto-discovery, `vexild` LSP 3.17 daemon (7/7 E2E), `vexil repl`, `vexil_pkg` DAG bundler + SHA-256 lockfile, `vexil_ui` WCAG 2.2 AA spatial UI compiler, VS Code extension (`editors/vscode-vexil/`), [Language Spec](docs/SPEC.md), [Tour](docs/TOUR.md), [MCP Guide](docs/MCP_GUIDE.md) | **237/237** Rust workspace tests (`RUSTFLAGS="-D warnings"`) + **17,000-input** mutation fuzzer (**0** panics/hangs/crashes) |
 
 ---
 
@@ -196,3 +203,11 @@ python3 benchmarks/run_benchmarks.py --require-tiktoken
   - `vexilreel_native.vxl` -> **Native C11 `-O3`** rendering 30 binary PPM P6 frames in **93 ms (322.6 FPS)** + 1.0s 22.05 kHz PCM WAV in **2 ms**, ASan+UBSan clean, bit-identical Frame-0 center pixel (`4294868385`).
   - `reel_kernel.vxl` -> **8/8 pure-`int` safety contracts statically proven** (`vexil.proof_cert.v1`, `cert_hash: 22aa7e364e726f02`). Float shader/WAV loops are runtime-checked.
   - See `docs/LAUNCH_PLAYBOOK.md` for Show HN, X, and MCP distribution steps.
+
+## Scope, Limitations & Eval Caveats
+
+- **Self-authored regression suites vs. independent benchmarks**: The 60-case oracle repair suite and 5-task token comparison are author-written regression tests, not third-party benchmarks. See `examples/v4_heldout_eval.py` for live adversarial kernel, closure-effect, SHA-256 lockfile, and compact-receipt checks.
+- **Verification scope**: `vexil verify` combines Tier 1 interval/sign abstract interpretation (div-by-zero) with Tier 3 boundary fuzzing (testing, not general formal proof). `vexil kernel-check` (`vexil-kernel-1.2`) is a narrow, zero-trust witness checker for three specific rules (`ExactLinearConservation`, `KrawczykRootWitness`, `ExactIntegerSylvesterPSD`), not a general SMT solver.
+- **Zero-dependency boundary**: The compiler, CLI, MCP/LSP servers, SHA-256 lockfile engine, and 51 `[R]`-tier scientific kernels use zero external Rust crates. The 12 `[S]`-tier sidecar tools (`examples/vexil_sidecar_worker.py`) require external Python packages when full library backends are used.
+- **Experimental optimizer**: `--opt-policy learned` is an experimental heuristic (~2% delta on `count_primes` vs. `--opt-policy deterministic`), not a peer-reviewed ML compiler pass.
+- **LLM familiarity tax**: Frontier models have far more training data in Python/Rust than raw `.vxl` syntax. For day-to-day scientific workflows, prefer the 2-tool MCP `vexil_find` + `vexil_exec` path (`--receipt-mode compact` for lower round-trip tokens) paired with [`docs/VEXIL_AI_CARD.md`](docs/VEXIL_AI_CARD.md).

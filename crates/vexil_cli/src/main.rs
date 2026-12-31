@@ -31,8 +31,8 @@ USAGE:
   vexil run     [file.vxl] [--target native|wasi] [--native] [--opt-policy deterministic|learned] [-- <args...>]
   vexil test    [file.vxl] [--native] [--opt-policy deterministic|learned]
   vexil verify  [file.vxl]
-  vexil sci-find <query> [--k <n>]          (Search 59/59 executable scientific catalog)
-  vexil sci-exec <ir> [--dry-run]           (Execute scientific IR with SHA-256 receipt)
+  vexil sci-find <query> [--k <n>]          (Search 63/63 executable scientific catalog)
+  vexil sci-exec <ir> [--dry-run] [--receipt-mode full|compact]
   vexil wrap     [--bundle <dir>] [--domain <d>] [--name <n>] [--apptainer]
   vexil wrap-verify <bundle_dir>            (Verify SHA-256 integrity of a wrapped bundle)
   vexil kernel-check <witness.json> [--source <file.vxl>]
@@ -75,7 +75,7 @@ fn find_positional_file(args: &[String]) -> Option<String> {
             skip_next = false;
             continue;
         }
-        if matches!(arg.as_str(), "--target" | "--opt-policy" | "-o" | "--out" | "--svg-out" | "--lock" | "--format" | "--source") {
+        if matches!(arg.as_str(), "--target" | "--opt-policy" | "-o" | "--out" | "--svg-out" | "--lock" | "--format" | "--source" | "--receipt-mode") {
             skip_next = true;
             continue;
         }
@@ -407,9 +407,11 @@ fn main() {
         }
         "sci-exec" => {
             let dry_run = args.iter().any(|a| a == "--dry-run");
-            let ir = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let compact = args.iter().any(|a| a == "--compact")
+                || flag_value(&args, "--receipt-mode").map(|m| m.eq_ignore_ascii_case("compact")).unwrap_or(false);
+            let ir = find_positional_file(&args).unwrap_or_default();
             let mut store = mcp_v4::SessionStore::default();
-            let out = mcp_v4::handle_vexil_exec(&mut store, ir, dry_run);
+            let out = mcp_v4::handle_vexil_exec_with_mode(&mut store, &ir, dry_run, compact);
             println!("{}", out);
             if out.contains("\"ok\":false") {
                 process::exit(1);

@@ -1,5 +1,7 @@
 # Vexil Empirical Benchmark & Eval Report
 
+> **Methodology Note (v4.3.0):** The token comparison (5 tasks) and single-workload `count_primes` timing/binary-size numbers below are small, author-authored single-machine measurements. Binary size primarily reflects Rust `std` vs. minimal C11 linkage, and `--opt-policy learned` (~2% delta vs. `deterministic`) is an experimental heuristic.
+
 - **Generated (UTC)**: `2026-12-11T19:11:40Z`
 - **Platform**: `Linux 6.12.105+ (x86_64)` (`x86_64`)
 - **Compiler**: `Vexil v1.0.0 — The Systems Language Built for AI Coding Agents` | **Rust**: `rustc 1.63.0` | **Node.js**: `v18.20.4`
