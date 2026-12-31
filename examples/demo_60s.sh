@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 60-second reproducible showcase of Vexil v4.3.0
+# 60-second reproducible showcase of Vexil v4.3.1
 set -euo pipefail
 
 VEXIL_BIN="${VEXIL_BIN:-$(command -v vexil || true)}"

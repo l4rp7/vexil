@@ -1,4 +1,4 @@
-# Vexil (`.vxl`) — v4.3.0
+# Vexil (`.vxl`) — v4.3.1
 
 > **Disambiguation:** This is **Vexil (`.vxl`)**, a zero-dependency Rust compiler & scientific verification MCP server (`l4rp7/vexil`)—not to be confused with `vexil-lang/vexil`, the binary schema definition language.
 
@@ -100,7 +100,7 @@ Underneath the scientific MCP runtime sits a complete, **zero-dependency** pure-
 | **LSP 3.17 Daemon (`vexild`)** | `crates/vexil_lsp` supports **completion, hover, go-to-definition, formatting, document symbols, diagnostics, and quick-fix code actions** |
 | **Speed Profile** | 10k-step RK4: `1.29 ms` vs Python 3 `15.73 ms` (`12.2x` faster); 1M-step RK4: `11.49 ms` vs standalone `rustc -O` `8.16 ms` |
 
-### Published Crates (`v4.3.0`)
+### Published Crates (`v4.3.1`)
 
 `vexil_cli` · `vexil_lexer` · `vexil_parser` · `vexil_ast` · `vexil_typeck` · `vexil_ir` · `vexil_verify` · `vexil_codegen_c` · `vexil_codegen_wasm` · `vexil_pkg` · `vexil_lsp` · `vexil_repl` · `vexil_ui`
 

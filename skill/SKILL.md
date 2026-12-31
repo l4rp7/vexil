@@ -1,8 +1,8 @@
 ---
 name: vexil
-description: Use Vexil v4.3.0 (`vexil mcp`, `vexil sci-find`, `vexil sci-exec`, `vexil kernel-check`, and `.vxl` compiler CLI) for verified scientific execution with SHA-256 receipts and zero-dependency Rust/C11/WASI compilation.
+description: Use Vexil v4.3.1 (`vexil mcp`, `vexil sci-find`, `vexil sci-exec`, `vexil kernel-check`, and `.vxl` compiler CLI) for verified scientific execution with SHA-256 receipts and zero-dependency Rust/C11/WASI compilation.
 ---
-# Vexil (`v4.3.0`) Agent Workflow
+# Vexil (`v4.3.1`) Agent Workflow
 
 ## Core Scientific Loop (MCP or CLI)
 1. **Discover tools on demand:** Call `vexil_find(query, k)` (or `vexil sci-find "<query>" --k 4`) before writing IR; inspect unit contracts and negative scopes (`not`).
