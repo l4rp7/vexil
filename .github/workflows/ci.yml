@@ -1,4 +1,4 @@
-name: Vexil CI (v1.0.0)
+name: Vexil CI (v4.3.0)
 
 on:
   push:
@@ -56,3 +56,9 @@ jobs:
           python3 benchmarks/lsp_e2e.py ./target/release/vexild
       - name: Run 60-Case AI Self-Repair Oracle Eval
         run: python3 benchmarks/oracle_eval.py ./target/release/vexil
+      - name: Verify installer syntax, MCP config output & 60s scientific demo
+        run: |
+          sh -n install.sh
+          bash -n examples/demo_60s.sh
+          ./target/release/vexil mcp --print-config | python3 -m json.tool > /dev/null
+          VEXIL_BIN=./target/release/vexil bash examples/demo_60s.sh

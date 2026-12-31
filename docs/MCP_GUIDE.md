@@ -1,20 +1,22 @@
-# Vexil MCP & AI Agent Integration Guide
+# Vexil MCP Server Guide (`v4.3.0`)
 
-**Author:** Shlok Bendkule · **Release:** `v1.0.0` · **Protocol:** JSON-RPC 2.0 (NDJSON & `Content-Length` stdio)
+`vexil mcp` runs a zero-dependency Model Context Protocol (MCP) stdio server supporting both `Content-Length` framed and newline-delimited JSON-RPC 2.0 (negotiating `protocolVersion` `2025-03-26` or `2024-11-05`).
 
-Vexil ships a zero-dependency **Model Context Protocol (MCP)** server (`vexil mcp`) and a sub-millisecond **Self-Repair Oracle** (`vexil check --json`) built specifically for AI coding agents.
+## Quick Setup
 
----
+Print the ready-to-paste config JSON:
 
-## 1. Starting the MCP Server
-
-```bash
-vexil mcp
+```sh
+vexil mcp --print-config
 ```
 
-The server accepts both newline-delimited JSON-RPC (`\n`) and LSP-style `Content-Length: N\r\n\r\n` frames on `stdin` and writes responses to `stdout`.
+### Claude Code
 
-### Claude Code / Cursor / Windsurf / Codex Config
+```sh
+claude mcp add vexil -- vexil mcp
+```
+
+Or in `.mcp.json`:
 
 ```json
 {
@@ -27,27 +29,44 @@ The server accepts both newline-delimited JSON-RPC (`\n`) and LSP-style `Content
 }
 ```
 
----
+### Cursor (`.cursor/mcp.json`)
 
-## 2. Available MCP Tools (8 Tools)
+```json
+{
+  "mcpServers": {
+    "vexil": {
+      "command": "vexil",
+      "args": ["mcp"],
+      "env": {
+        "VEXIL_SIDECAR_PY": "python3"
+      }
+    }
+  }
+}
+```
 
-| Tool | Inputs | Purpose |
-| :--- | :--- | :--- |
-| `vexil_check` | `code` (or `path`) | Sub-millisecond parse, type/effect check, cascade suppression, and speculatively verified byte-span self-repair patches (`vexil.oracle.v1`). |
-| `vexil_run` | `code` (or `path`) | Compiles Vexil to portable native C11 and executes it, returning exit code, stdout, and stderr. |
-| `vexil_test` | `code` (or `path`) | Compiles and executes all `test "..."` blocks natively and returns pass/fail output. |
-| `vexil_verify` | `code` (or `path`) | Runs static interval abstract interpretation + boundary/shrinking property fuzzer on `pre`/`post` contracts. |
-| `vexil_fmt` | `code`, `wire` (optional) | Formats Vexil source into canonical LL(1) style (or compact `--wire` representation). |
-| `vexil_build_wasm` | `code`, `target` (`wasm` \| `wasi`) | Compiles Vexil to a validated WebAssembly / WASI Preview 1 binary and reports byte size and exports. |
-| `vexil_ui` | `code` | Compiles `tokens`/`ui` blocks, runs WCAG 2.2 AA contrast + 3-viewport spatial layout checks, and returns HTML/CSS/render-diff JSON. |
-| `vexil_grammar` | `format` (`gbnf` \| `lark`) | Exports deterministic constrained-decoding grammars for `llama.cpp` (`gbnf`) or `vLLM`/`Outlines` (`lark`). |
+> `VEXIL_SIDECAR_PY` is optional; it is only needed if you invoke the 12 Python-backed catalog tools (the other 51 tools execute natively in pure Rust).
 
----
+## Core Scientific Workflow (2-Tool Interface)
 
-## 3. Self-Repair Oracle Loop
+1. **`vexil_find`** (`required: ["query"]`, optional `k: integer`): Searches the 63-tool scientific catalog by keyword/domain and returns compact signatures, unit contracts, and negative scopes.
+2. **`vexil_exec`** (`required: ["ir"]`, optional `dry_run: boolean`, optional `receipt_mode: "full" | "compact"`): Executes flat SSA-style lines (`r1 = op(args...)`), passes values across calls via `ref:r1` handles, and emits tamper-evident SHA-256 receipts (`receipt_mode: "compact"` minimizes token usage).
 
-1. Agent calls `vexil_check` (or `vexil check file.vxl --json`).
-2. Oracle returns root causes (`roots`), suppressed cascades (`cascades_suppressed`), and verified byte-span patches (`patch: { start, end, replacement, verified: true }`).
-3. Agent applies the patch cleanly in 1 shot and re-checks.
+## All Exposed MCP Tools
 
-See `benchmarks/ORACLE_EVAL_REPORT.md` for live 60-case Pass@1 and latency metrics.
+In addition to the two primary v4 scientific tools, `vexil mcp` exposes legacy `.vxl` language tooling on the same server (12 tools total):
+
+| Tool | Purpose |
+| :--- | :--- |
+| `vexil_find` | Search the 63-tool scientific catalog (`51` native Rust + `12` optional Python sidecar) |
+| `vexil_exec` | Execute scientific line IR with stateful `ref:` handles and SHA-256 receipts |
+| `vexil_check` | Type-check & effect-check `.vxl` source, returning structured causal JSON diagnostics |
+| `vexil_repair` | Compute and optionally apply verified byte-span patches for `.vxl` errors |
+| `vexil_verify` | Run `vexil_verify` static interval contract checks on `.vxl` |
+| `vexil_run` | Compile and run `.vxl` source (native C11 or WASI) |
+| `vexil_test` | Execute `.vxl` `test` blocks |
+| `vexil_fmt` | Format `.vxl` source canonically |
+| `vexil_build_wasm` | Emit standalone `.wasm` or WASI binary |
+| `vexil_ui` | Compile declarative UI layout to HTML/SVG |
+| `vexil_doc` | Emit structured JSON documentation for a `.vxl` module |
+| `vexil_grammar` | Export GBNF or Lark grammar for constrained decoding |

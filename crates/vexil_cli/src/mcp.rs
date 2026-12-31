@@ -607,6 +607,7 @@ fn tools_list_json() -> JsonValue {
                     ("query", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
                     ("k", JsonValue::object(vec![("type", JsonValue::Str("integer".to_string()))])),
                 ])),
+                ("required", JsonValue::Array(vec![JsonValue::Str("query".to_string())])),
             ])),
         ]),
         JsonValue::object(vec![
@@ -617,7 +618,15 @@ fn tools_list_json() -> JsonValue {
                 ("properties", JsonValue::object(vec![
                     ("ir", JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))])),
                     ("dry_run", JsonValue::object(vec![("type", JsonValue::Str("boolean".to_string()))])),
+                    ("receipt_mode", JsonValue::object(vec![
+                        ("type", JsonValue::Str("string".to_string())),
+                        ("enum", JsonValue::Array(vec![
+                            JsonValue::Str("full".to_string()),
+                            JsonValue::Str("compact".to_string()),
+                        ])),
+                    ])),
                 ])),
+                ("required", JsonValue::Array(vec![JsonValue::Str("ir".to_string())])),
             ])),
         ]),
     ];
@@ -644,20 +653,30 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
     let params = req.get("params");
 
     let resp = match method {
-        "initialize" => jsonrpc_result(
-            req_id,
-            JsonValue::object(vec![
-                ("protocolVersion", JsonValue::Str("2024-11-05".to_string())),
-                ("capabilities", JsonValue::object(vec![("tools", JsonValue::object(vec![]))])),
-                (
-                    "serverInfo",
-                    JsonValue::object(vec![
-                        ("name", JsonValue::Str("vexil".to_string())),
-                        ("version", JsonValue::Str(VERSION.to_string())),
-                    ]),
-                ),
-            ]),
-        ),
+        "initialize" => {
+            let requested = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("2024-11-05");
+            let negotiated = match requested {
+                "2025-03-26" | "2024-11-05" => requested,
+                _ => "2024-11-05",
+            };
+            jsonrpc_result(
+                req_id,
+                JsonValue::object(vec![
+                    ("protocolVersion", JsonValue::Str(negotiated.to_string())),
+                    ("capabilities", JsonValue::object(vec![("tools", JsonValue::object(vec![]))])),
+                    (
+                        "serverInfo",
+                        JsonValue::object(vec![
+                            ("name", JsonValue::Str("vexil".to_string())),
+                            ("version", JsonValue::Str(VERSION.to_string())),
+                        ]),
+                    ),
+                ]),
+            )
+        }
         "ping" => jsonrpc_result(req_id, JsonValue::object(vec![])),
         "tools/list" => jsonrpc_result(req_id, tools_list_json()),
         "tools/call" => {
@@ -1557,5 +1576,17 @@ console.log([c0, c15, c29].map(String).join(','));
         assert!(out.status.success(), "node vexilreel test failed: {}", String::from_utf8_lossy(&out.stderr));
         let parts: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().trim().split(',').collect();
         assert_eq!(parts.len(), 3);
+    }
+
+    #[test]
+    fn test_mcp_initialize_negotiates_protocol_version_and_schemas() {
+        let r1 = handle_mcp_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).unwrap();
+        assert!(r1.contains(r#""protocolVersion":"2025-03-26""#));
+        let r2 = handle_mcp_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#).unwrap();
+        assert!(r2.contains(r#""protocolVersion":"2024-11-05""#));
+        let list = handle_mcp_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
+        assert!(list.contains(r#""receipt_mode""#));
+        assert!(list.contains(r#""required":["ir"]"#));
+        assert!(list.contains(r#""required":["query"]"#));
     }
 }

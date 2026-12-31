@@ -1,8 +1,8 @@
 {
-  "title": "Vexil (.vxl): AI-Native, Tokenizer-Aligned, Effect-Verified Systems, WASM/WASI & Spatial-UI Language",
+  "title": "Vexil (.vxl): Zero-Dependency Rust Scientific Verification & Systems Toolchain",
   "upload_type": "software",
-  "version": "1.0.0",
-  "description": "Vexil v1.0.0 — AI-native, tokenizer-aligned, effect-verified systems, WebAssembly/WASI, and spatial-UI programming language implemented in 13 zero-dependency pure-Rust crates with a 100% Pass@1 verified self-repair oracle, RFC 8259 MCP server, and LSP 3.17 daemon.",
+  "version": "4.3.0",
+  "description": "Vexil v4.3.0 \u2014 Zero-dependency pure-Rust scientific verification runtime, MCP server (vexil_find + vexil_exec, 63-tool catalog, SHA-256 receipts), and systems compiler (13 crates on crates.io, C11/WASI backends, LSP 3.17 daemon).",
   "creators": [
     {
       "name": "Bendkule, Shlok",
@@ -13,9 +13,11 @@
   "keywords": [
     "programming-language",
     "compiler",
+    "formal-verification",
+    "interval-arithmetic",
+    "mcp",
     "WebAssembly",
     "WASI",
-    "effect-system",
     "Rust"
   ]
 }

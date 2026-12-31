@@ -1,20 +1,20 @@
 cff-version: 1.2.0
 message: "If you use Vexil (.vxl) in your research or tooling, please cite it using these metadata."
 type: software
-title: "Vexil (.vxl): AI-Native, Tokenizer-Aligned, Effect-Verified Systems, WASM/WASI & Spatial-UI Language"
-version: "1.0.0"
-date-released: "2026-12-13"
+title: "Vexil (.vxl): Zero-Dependency Rust Scientific Verification & Systems Toolchain"
+version: "4.3.0"
+date-released: "2026-12-31"
 license: MIT
 doi: "10.6084/m9.figshare.35306329"
 identifiers:
   - type: doi
     value: "10.6084/m9.figshare.35306329"
-    description: "Figshare Preprint v1.0.0"
+    description: "Figshare Systems Paper"
   - type: doi
     value: "10.5281/zenodo.25121139"
-    description: "Zenodo Archive v1.0.0"
+    description: "Zenodo Archive"
 repository-code: "https://github.com/l4rp7/vexil"
-url: "https://l4rp7.github.io/"
+url: "https://l4rp7.github.io/vexil/"
 authors:
   - family-names: "Bendkule"
     given-names: "Shlok"
@@ -24,8 +24,9 @@ authors:
 keywords:
   - programming-language
   - compiler
+  - formal-verification
+  - interval-arithmetic
+  - mcp
   - WebAssembly
   - WASI
-  - effect-system
-  - AI-assisted-coding
   - Rust

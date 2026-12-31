@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vexil (.vxl) v1.0.0 — The Systems Language Built for AI Coding Agents</title>
+<title>Vexil (.vxl) v4.3.0 — Zero-Dependency Scientific Verification &amp; Systems Toolchain</title>
 <style>
   :root { --bg:#0b0e14; --panel:#131823; --border:#232c3d; --text:#e6edf3; --muted:#8b9bb4; --accent:#58a6ff; --green:#3fb950; --amber:#d29922; --red:#f85149; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   * { box-sizing:border-box; }
@@ -38,13 +38,14 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="badge">VEXIL v1.0.0 · ZERO-DEP RUST COMPILER · FULL WASM/WASI LISTS &amp; RESULT · RFC 8259 MCP &amp; LSP 3.17</div>
-    <h1>The systems language built for AI coding agents.</h1>
-    <p class="lead">Vexil (<code>.vxl</code>) pairs a 13-crate zero-dependency Rust compiler with a <strong>100% Pass@1 causal self-repair JSON oracle</strong>, explicit algebraic effects, portable native C11 + full WebAssembly/WASI compilation, and a built-in <code>vexil mcp</code> server for Claude Code, Cursor, and Codex.</p>
+    <div class="badge">VEXIL v4.3.0 · 13 ZERO-DEP RUST CRATES · 63-TOOL SCIENTIFIC MCP · SHA-256 RECEIPTS · C11 &amp; WASI</div>
+    <h1>Verified scientific execution &amp; zero-dependency systems toolchain.</h1>
+    <p class="lead">Vexil (<code>.vxl</code>, <code>l4rp7/vexil</code> — not <code>vexil-lang/vexil</code>) pairs a drop-in 2-tool scientific MCP server (<code>vexil_find</code> + <code>vexil_exec</code>, 63-tool catalog, compact SHA-256 receipts) with a 13-crate zero-dependency pure-Rust compiler, <code>vexil-kernel-1.2</code> interval verifier, portable C11/WASI backends, and full <code>vexild</code> LSP 3.17 support.</p>
     <div class="cta-row">
       <a class="btn primary" href="https://github.com/l4rp7/vexil">GitHub Repository</a>
       <a class="btn" href="https://github.com/l4rp7/vexil/releases/latest">Download Binaries</a>
-      <a class="btn" href="https://doi.org/10.5281/zenodo.25083221">Zenodo DOI</a>
+      <a class="btn" href="https://github.com/l4rp7/verified-science-proofs">Verified Science Proofs</a>
+      <a class="btn" href="https://doi.org/10.5281/zenodo.25121139">Zenodo DOI</a>
     </div>
     <div class="cmd-box">
       <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh</code>
@@ -53,10 +54,10 @@
   </header>
 
   <div class="grid">
-    <div class="card"><div class="metric">100.0%</div><div class="label">60/60 JSON &amp; CLI oracle hit rate · 21/21 Pass@1 auto-repair (1.11 ms)</div></div>
-    <div class="card"><div class="metric">17,000</div><div class="label">Adversarial fuzz inputs (0 panics/hangs) · 159/159 Rust tests · 0 ASan/LSan leaks</div></div>
-    <div class="card"><div class="metric">4.3 KB</div><div class="label">Full v1.0.0 <code>.wasm</code> (<code>List[T]</code>, <code>Option</code>, <code>Result</code>, structs, WASI parity)</div></div>
-    <div class="card"><div class="metric">0 deps</div><div class="label">13 pure-Rust crates, <code>vexil mcp</code> (8 tools) &amp; <code>vexild</code> LSP 3.17</div></div>
+    <div class="card"><div class="metric">63 / 63</div><div class="label">Executable scientific catalog (51 native Rust + 12 optional Python sidecar) with SHA-256 receipts</div></div>
+    <div class="card"><div class="metric">238+</div><div class="label">Zero-warning Rust workspace tests (<code>-D warnings</code>) · 25,000 fuzz inputs (0 panics)</div></div>
+    <div class="card"><div class="metric">6 Domains</div><div class="label">Triple-oracle proof bundles in <code>l4rp7/verified-science-proofs</code> (76 kernel rules)</div></div>
+    <div class="card"><div class="metric">0 deps</div><div class="label">13 pure-Rust crates on <code>crates.io</code>, prebuilt Linux/macOS/Windows binaries &amp; <code>vexild</code> LSP</div></div>
   </div>
 
   <h2>Interactive Self-Repair Oracle Walkthrough</h2>

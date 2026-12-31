@@ -2,7 +2,11 @@
 # 60-second reproducible showcase of Vexil v4.3.0
 set -euo pipefail
 
-VEXIL_BIN="${VEXIL_BIN:-$(command -v vexil || echo /tmp/vexil_v3_target/release/vexil)}"
+VEXIL_BIN="${VEXIL_BIN:-$(command -v vexil || true)}"
+if [ -z "$VEXIL_BIN" ] || [ ! -x "$VEXIL_BIN" ]; then
+  echo "Error: vexil binary not found on PATH. Install via ./install.sh or set VEXIL_BIN=/path/to/vexil." >&2
+  exit 1
+fi
 TMPDIR_DEMO="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_DEMO"' EXIT
 

@@ -22,22 +22,23 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() {
     eprintln!(
-"Vexil v{ver} — The Systems Language Built for AI Coding Agents
+"Vexil v{ver} — Zero-Dependency Scientific Verification & Systems Toolchain
 
 USAGE:
-  vexil new     <project_name>
-  vexil check   [file.vxl] [--json] [--no-color]
-  vexil build   [file.vxl] [--target native|c|wasm|wasi] [--native] [--opt-policy deterministic|learned] [-o <out>]
-  vexil run     [file.vxl] [--target native|wasi] [--native] [--opt-policy deterministic|learned] [-- <args...>]
-  vexil test    [file.vxl] [--native] [--opt-policy deterministic|learned]
-  vexil verify  [file.vxl]
-  vexil sci-find <query> [--k <n>]          (Search 63/63 executable scientific catalog)
-  vexil sci-exec <ir> [--dry-run] [--receipt-mode full|compact]
+  vexil mcp     [--print-config]            (Start MCP stdio server or print client JSON config)
+  vexil sci-find <query> [--k <n>]          (Search 63-tool scientific catalog)
+  vexil sci-exec <ir> [--dry-run] [--compact | --receipt-mode full|compact]
   vexil wrap     [--bundle <dir>] [--domain <d>] [--name <n>] [--apptainer]
   vexil wrap-verify <bundle_dir>            (Verify SHA-256 integrity of a wrapped bundle)
   vexil kernel-check <witness.json> [--source <file.vxl>]
-  vexil paper-export <witness.json> [--source <file.vxl>] [--lean] [--out <dir>]
-  vexil mcp                                 (Start zero-dep MCP stdio server)
+  vexil cert-verify <cert.json> [--source <file.vxl>]
+  vexil paper-export <file.vxl> --witness <witness.json> [-o <out.md>] [--lean <out.lean>]
+  vexil new     <project_name>
+  vexil check   [file.vxl] [--json] [--no-color]
+  vexil build   [file.vxl] [--target native|c|cdylib|wasm|wasi] [--native] [--opt-policy deterministic|learned] [-o <out>]
+  vexil run     [file.vxl] [--target native|wasi] [--native] [--opt-policy deterministic|learned] [-- <args...>]
+  vexil test    [file.vxl] [--native] [--opt-policy deterministic|learned]
+  vexil verify  [file.vxl] [--cert-v2 | --cert-json]
   vexil lsp                                 (Start zero-dep LSP 3.17 stdio daemon)
   vexil ui      <file.vxl> [--out <dir>] [--svg-out <dir>] [--diff-json]
   vexil bundle  <entry.vxl> [--out <bundled.vxl>] [--lock <vexil.lock>]
@@ -396,7 +397,20 @@ fn main() {
             }
         }
         "mcp" => {
-            mcp::run_mcp_stdio();
+            if args.iter().any(|a| a == "--print-config") {
+                println!(
+                    "{{
+  \"mcpServers\": {{
+    \"vexil\": {{
+      \"command\": \"vexil\",
+      \"args\": [\"mcp\"]
+    }}
+  }}
+}}"
+                );
+            } else {
+                mcp::run_mcp_stdio();
+            }
         }
         "sci-find" => {
             let query = args.get(2).map(|s| s.as_str()).unwrap_or("");

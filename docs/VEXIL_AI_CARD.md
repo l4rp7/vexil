@@ -1,4 +1,4 @@
-# Vexil v4 AI Card (2-Tool Stateful MCP)
+# Vexil v4.3.0 AI Card (2-Tool Stateful MCP)
 
 Use **two** MCP tools only:
 - `vexil_find(q, k=4)` — discover ops, unit specs, and `not` scope exclusions; never guess signatures.
