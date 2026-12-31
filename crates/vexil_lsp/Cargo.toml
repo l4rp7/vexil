@@ -1,6 +1,6 @@
 [package]
 name = "vexil_lsp"
-version = "2.1.0"
+version = "4.3.0"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "vexild — Vexil's AI-First Language Server Protocol (LSP 3.17) daemon"
@@ -21,7 +21,7 @@ name = "vexild"
 path = "src/main.rs"
 
 [dependencies]
-vexil_lexer = { version = "2.1.0", path = "../vexil_lexer" }
-vexil_ast = { version = "2.1.0", path = "../vexil_ast" }
-vexil_parser = { version = "2.1.0", path = "../vexil_parser" }
-vexil_typeck = { version = "2.1.0", path = "../vexil_typeck" }
+vexil_lexer = { version = "4.3.0", path = "../vexil_lexer" }
+vexil_ast = { version = "4.3.0", path = "../vexil_ast" }
+vexil_parser = { version = "4.3.0", path = "../vexil_parser" }
+vexil_typeck = { version = "4.3.0", path = "../vexil_typeck" }

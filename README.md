@@ -204,6 +204,31 @@ python3 benchmarks/run_benchmarks.py --require-tiktoken
   - `reel_kernel.vxl` -> **8/8 pure-`int` safety contracts statically proven** (`vexil.proof_cert.v1`, `cert_hash: 22aa7e364e726f02`). Float shader/WAV loops are runtime-checked.
   - See `docs/LAUNCH_PLAYBOOK.md` for Show HN, X, and MCP distribution steps.
 
+## Verified Case Studies (`l4rp7/verified-science-proofs`)
+
+Real scientific proofs certified with Vexil's frozen witness kernel (`vexil-kernel-1.2`) alongside independent 60-digit `mpmath.iv` interval arithmetic and Lean 4 (`0 sorry`, `0` custom axioms) live in [`l4rp7/verified-science-proofs`](https://github.com/l4rp7/verified-science-proofs):
+
+- **Class 3 Minimal Zero-One CRN Bautin Bifurcation (`crnt/crnt_class3_bautin`)**: Certifies a codimension-2 supercritical order-2 Bautin (generalized Hopf) bifurcation ($l_1 = 0$, $l_1' > 0$, $l_2 < 0$, $\det J_T > 0$, $\lambda_{3,4} < 0$) proving local coexistence of two positive limit cycles.
+  - **Stage 1 (`vexil-kernel-1.2`)**: 13/13 steps (`4 ExactLinearConservation`, `6 KrawczykRootWitness`, `3 ExactIntegerSylvesterPSD`), `witness_sha256: 3157f4fbb7b13266eda8db82ef0ed0ff674561ae337de740cec4191bcc688a4f`.
+  - **Stage 2 (`independent_verify.py`)**: 60-digit `mpmath.iv` + interval forward-mode AD (zero float64 casts).
+  - **Stage 3 (`crnt_class3_bautin.lean`)**: Lean 4 (`0 sorry`, `0` custom axioms).
+
+Reproduce locally in under a minute:
+
+```bash
+# 60-second Vexil showcase (63/63 catalog, math.*, SHA-256 lockfile, wrap-verify)
+bash examples/demo_60s.sh
+
+# Verify the CRNT Bautin proof bundle directly
+git clone https://github.com/l4rp7/verified-science-proofs
+cd verified-science-proofs/crnt/crnt_class3_bautin
+sha256sum -c SHA256SUMS.txt
+```
+
+### Open End-to-End LLM Eval Harness & Roadmap
+- **Unseen 24-task LLM harness**: [`examples/e2e_llm_eval.py`](examples/e2e_llm_eval.py) ([protocol](benchmarks/E2E_EVAL_PROTOCOL.md)) — run any OpenAI-compatible or Gemini model head-to-head on Vexil (`--receipt-mode compact`) vs. raw Python and inspect raw JSONL transcripts.
+- **Governance & Release**: [`docs/ROADMAP.md`](docs/ROADMAP.md) (`v4.4+` feature-freeze policy) · [`scripts/publish_crates.sh`](scripts/publish_crates.sh) (topological `crates.io` publisher for all 13 crates).
+
 ## Scope, Limitations & Eval Caveats
 
 - **Self-authored regression suites vs. independent benchmarks**: The 60-case oracle repair suite and 5-task token comparison are author-written regression tests, not third-party benchmarks. See `examples/v4_heldout_eval.py` for live adversarial kernel, closure-effect, SHA-256 lockfile, and compact-receipt checks.

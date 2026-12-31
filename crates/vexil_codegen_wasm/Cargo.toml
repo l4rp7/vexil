@@ -1,6 +1,6 @@
 [package]
 name = "vexil_codegen_wasm"
-version = "2.1.0"
+version = "4.3.0"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Direct pure-Rust WebAssembly 2.0 binary emitter for Vexil (.vxl)"
@@ -13,4 +13,4 @@ keywords = ["vexil", "wasm", "wasi", "webassembly", "compiler"]
 categories = ["compilers", "wasm"]
 
 [dependencies]
-vexil_ast = { version = "2.1.0", path = "../vexil_ast" }
+vexil_ast = { version = "4.3.0", path = "../vexil_ast" }
