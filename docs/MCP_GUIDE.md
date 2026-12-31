@@ -70,6 +70,27 @@ After drafting prose outside `% BEGIN VEXIL-VERIFIED` / `<!-- BEGIN VEXIL-VERIFI
 vexil preprint --check paper.tex --witness proof.witness.v1.json --source proof.vxl --lean proof.lean
 ```
 
+## Pairing with `vexil-evo` (Optional Empirical Bio/Chem Companion)
+
+To combine Vexil's verification, `@[blind]` holdouts, and `vexil preprint` with empirical hypothesis search and live arXiv/bioRxiv/OpenAlex contradiction feeds, run [`l4rp7/vexil-evo`](https://github.com/l4rp7/vexil-evo) alongside `vexil mcp`:
+
+```json
+{
+  "mcpServers": {
+    "vexil": {
+      "command": "vexil",
+      "args": ["mcp"]
+    },
+    "vexil-evo": {
+      "command": "vexil-evo-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+Surrogate receipts exported by `vexil-evo` are tagged `formal: "none"` and `"opaque_axiom": ["vexil-evo-surrogate"]` so empirical search results are never confused with formal kernel proofs.
+
 ## Opt-In Full Mode (`vexil mcp --full-tools`)
 
 To also expose the 10 legacy `.vxl` compiler/IDE tools (12 tools total), start the server with `--full-tools` (note that `vexil_run` and `vexil_test` compile and execute `.vxl` programs locally):

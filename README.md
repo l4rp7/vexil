@@ -84,6 +84,10 @@ vexil mcp --print-config
 
 By default, `vexil mcp` exposes **only** `vexil_find` and `vexil_exec`. To also expose the 10 legacy `.vxl` compiler/IDE tools (`vexil_check`, `vexil_run`, `vexil_test`, etc.), opt in explicitly with `vexil mcp --full-tools`. See [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md) for Claude Code, Cursor, and optional Python sidecar (`VEXIL_SIDECAR_PY`) setup.
 
+#### Optional Empirical Companion Plugin (`vexil-evo`)
+
+For noisy empirical biology, chemistry, or black-box optimization problems where pure formal proofs do not apply, pair `vexil mcp` with the optional [`l4rp7/vexil-evo`](https://github.com/l4rp7/vexil-evo) MCP companion (`vexil-evo-mcp`). `vexil-evo` runs K-Oracle Randomized Prior Networks, active falsification, and live arXiv/bioRxiv/OpenAlex contradiction feeds, exporting SHA-256 `vexil.empirical_evidence.v1` receipts honestly tagged `"opaque_axiom": ["vexil-evo-surrogate"]` (`formal: "none"`).
+
 ---
 
 ### 5. What Vexil (`.vxl`) Code Looks Like
