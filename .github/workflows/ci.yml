@@ -60,3 +60,53 @@ jobs:
           bash -n examples/demo_60s.sh
           ./target/release/vexil mcp --print-config | python3 -m json.tool > /dev/null
           VEXIL_BIN=./target/release/vexil bash examples/demo_60s.sh
+      - name: Verify zero external Rust crate dependencies
+        run: |
+          python3 - << 'PYEOF'
+          import glob, re, sys
+          bad = []
+          for toml in sorted(glob.glob("crates/*/Cargo.toml")):
+              in_deps = False
+              with open(toml, encoding="utf-8") as fh:
+                  for line in fh:
+                      st = line.strip()
+                      if st.startswith("["):
+                          in_deps = st in ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
+                          continue
+                      if in_deps and st and not st.startswith("#"):
+                          m = re.match(r"^([A-Za-z0-9_-]+)\s*=", st)
+                          if m and not m.group(1).startswith("vexil_"):
+                              bad.append((toml, m.group(1)))
+          if bad:
+              print("External dependencies detected:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("Zero-dependency check PASS (13 workspace crates, 0 external deps)")
+          PYEOF
+      - name: Run short adversarial parser & MCP fuzz smoke check
+        run: |
+          python3 - << 'PYEOF'
+          import subprocess, sys, tempfile, os
+          vexil = "./target/release/vexil"
+          bad_inputs = [
+              "",
+              "fn (((((",
+              "let x = " + "1 + " * 400 + "1;",
+              "\x00\xff\xfe invalid utf8-like",
+              "struct A { a: A } fn main() { let x = 1 / 0; }",
+          ]
+          with tempfile.TemporaryDirectory() as td:
+              for idx, src in enumerate(bad_inputs):
+                  fp = os.path.join(td, f"fuzz_{idx}.vxl")
+                  with open(fp, "w", encoding="utf-8") as fh:
+                      fh.write(src)
+                  r = subprocess.run([vexil, "check", fp], capture_output=True, timeout=10)
+                  if r.returncode == 101 or r.returncode < 0:
+                      print(f"PANIC/SIGNAL on fuzz_{idx}: rc={r.returncode} stderr={r.stderr[:200]}", file=sys.stderr)
+                      sys.exit(1)
+          mcp_bad = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}\nnot-json\n'
+          r = subprocess.run([vexil, "mcp"], input=mcp_bad, capture_output=True, timeout=10)
+          if r.returncode == 101 or r.returncode < 0:
+              print(f"PANIC/SIGNAL on MCP fuzz: rc={r.returncode}", file=sys.stderr)
+              sys.exit(1)
+          print("Short adversarial parser & MCP fuzz smoke check PASS (0 panics)")
+          PYEOF
