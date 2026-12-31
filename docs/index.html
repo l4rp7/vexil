@@ -476,15 +476,28 @@
       flex-wrap: wrap;
       gap: 16px;
     }
+    .install-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      max-width: 100%;
+      min-width: 0;
+      flex: 1 1 320px;
+      justify-content: flex-end;
+    }
     .install-cmd {
       font-family: "JetBrains Mono", monospace;
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--ink);
       background: var(--card-soft);
       padding: 10px 14px;
       border-radius: 12px;
+      display: block;
       overflow-x: auto;
+      white-space: nowrap;
       max-width: 100%;
+      min-width: 0;
+      -webkit-overflow-scrolling: touch;
     }
     .copy-pill {
       padding: 9px 18px;
@@ -653,9 +666,9 @@
           <div style="font-weight:500; font-size:15px;">Try it in one line</div>
           <div style="font-size:13.5px; color:var(--ink-3);">Verifies SHA-256 checksums automatically, or use <code class="mono">cargo install vexil_cli</code>.</div>
         </div>
-        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <div class="install-controls">
           <code class="install-cmd" id="inst-cmd">curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh</code>
-          <button class="copy-pill" onclick="copyInst(this)">Copy</button>
+          <button type="button" class="copy-pill" style="flex-shrink:0;" onclick="copyInst(this)">Copy</button>
         </div>
       </div>
 
@@ -681,10 +694,27 @@
       localStorage.setItem("l4rp7_theme", next);
     });
 
-    function copyInst(btn) {
-      navigator.clipboard.writeText(document.getElementById("inst-cmd").textContent);
-      btn.textContent = "Copied";
-      setTimeout(() => btn.textContent = "Copy", 1200);
+    async function copyInst(btn) {
+      const txt = document.getElementById("inst-cmd").textContent.trim();
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(txt);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = txt;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        btn.textContent = "Copied";
+        setTimeout(() => btn.textContent = "Copy", 1400);
+      } catch (e) {
+        btn.textContent = "Select & copy";
+        setTimeout(() => btn.textContent = "Copy", 1600);
+      }
     }
 
     // Gentle, Slow-Breathing Interactive ASCII Art
