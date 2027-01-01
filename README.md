@@ -109,7 +109,7 @@ fn main() @[io] -> void {
 
 ## Verified Proof-of-Work (`verified-science-proofs`)
 
-Every scientific workflow shipped in [`l4rp7/verified-science-proofs`](https://github.com/l4rp7/verified-science-proofs) is cross-checked across three independent stages (`vexil-kernel-1.2` + 60–65-digit `mpmath.iv` + Lean 4.33.1, 114 kernel rules across **9 domains**):
+Every scientific workflow shipped in [`l4rp7/verified-science-proofs`](https://github.com/l4rp7/verified-science-proofs) is cross-checked across three independent stages (`vexil-kernel-1.2` + 60–65-digit `mpmath.iv` + Lean 4.33.1, 151 kernel rules across **12 domains**):
 
 1. **Saltzman–Maasch 3D Cubic-Feedback Paleoclimate Model** (`arXiv:2508.15206v2`) — Bautin bifurcation surface
 2. **Low-Noise Depolarizing Channel Capacity** (`arXiv:2612.27233v1`) — thresholds & 5-qubit superadditivity
@@ -120,6 +120,9 @@ Every scientific workflow shipped in [`l4rp7/verified-science-proofs`](https://g
 7. **SIRS Cubic Codimension-3 Hopf Bifurcation** — epidemic endemic equilibrium & Hopf criticality (17 Lean 4 theorems)
 8. **Continuous-Time Carrasco Conjecture Counterexample** (`arXiv:2612.40107v1`) — nonlinear Lur'e control & BigInt 4×4 Lyapunov PSD (15 Lean 4 theorems)
 9. **Open Anisotropic Quantum Rabi Model + TRK $A^2$ Tricritical Point** (`arXiv:2601.09414v3`) — quantum optics & exact silver-ratio tricriticality (10 Lean 4 theorems)
+10. **Odd-Elastic von Mises Truss Critical Exceptional Point** (`arXiv:2508.16107v2`) — mechanical metamaterials, codim-3 CEP & dual-regime Lyapunov PSD (17 Lean 4 theorems)
+11. **FitzHugh–Nagumo Codim-3 Hopf–Bautin Bifurcation** — computational neuroscience, focal values $l_1, l_2$ & Lyapunov stability (14 Lean 4 theorems)
+12. **Non-Reciprocal Swift–Hohenberg $O(2)$ Tricritical Bistability** — active matter patterns, traveling-wave Hopf & Lyapunov stability (15 Lean 4 theorems)
 
 See [`REPRODUCE.md`](https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md) for zero-trust third-party reproduction commands and tamper tests.
 

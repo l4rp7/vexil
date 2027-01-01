@@ -439,7 +439,7 @@
     .blk-num { font-size: 26px; font-weight: 500; letter-spacing: -0.02em; }
     .blk-lbl { font-size: 13px; opacity: 0.9; line-height: 1.3; }
 
-    /* 9 Proof Domain Pills (Interactive, clean, human) */
+    /* 12 Proof Domain Pills (Interactive, clean, human) */
     .proof-grid {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -564,7 +564,7 @@
       </p>
       <div class="hero-actions">
         <a class="btn-primary" href="https://github.com/l4rp7/vexil">View on GitHub ↗</a>
-        <a class="btn-secondary" href="https://github.com/l4rp7/verified-science-proofs">Explore 9 Proof Bundles</a>
+        <a class="btn-secondary" href="https://github.com/l4rp7/verified-science-proofs">Explore 12 Proof Bundles</a>
       </div>
     </section>
 
@@ -792,7 +792,7 @@
       {
         label: "Reproducible check",
         tag: "03 / 03",
-        code: `$ sha256sum -c SHA256SUMS.txt\n154/154 files: OK\n\n$ vexil kernel-check witness.json --source model.vxl\n{"valid": true, "rules_checked": 12}`,
+        code: `$ sha256sum -c SHA256SUMS.txt\n217/217 files: OK\n\n$ vexil kernel-check witness.json --source model.vxl\n{"valid": true, "rules_checked": 12}`,
         foot: "Every published bundle includes its source, interval check, and standalone Lean 4 proof."
       }
     ];
@@ -822,8 +822,11 @@
       setStep(p < 0.34 ? 0 : (p < 0.68 ? 1 : 2));
     }, { passive: true });
 
-    // Clean 9-Domain Proof Tiles
+    // Clean 12-Domain Proof Tiles
     const proofs = [
+      { name: "Metamaterials", meta: "17 Lean theorems", desc: "Odd-elastic von Mises truss: codimension-3 critical exceptional point (CEP) manifold and dual-regime Lyapunov PSD certificates." },
+      { name: "Neuroscience", meta: "14 Lean theorems", desc: "FitzHugh–Nagumo excitable neuron model: codimension-3 Hopf–Bautin focal-value sign flip and Lyapunov stability certificates." },
+      { name: "Active Matter", meta: "15 Lean theorems", desc: "Non-reciprocal Swift–Hohenberg O(2) pattern formation: tricritical hysteretic bistability wedge and traveling-wave Hopf spectra." },
       { name: "Quantum Optics", meta: "10 Lean theorems", desc: "Open anisotropic quantum Rabi model with TRK A^2 term: universal perfect-square tangency and exact silver-ratio tricritical point." },
       { name: "Control", meta: "15 Lean theorems", desc: "Continuous-time Carrasco Conjecture counterexample: Z[i] interpolation, harmonic duality, and BigInt 4x4 Lyapunov PSD matrices." },
       { name: "Epidemiology", meta: "17 Lean theorems", desc: "Cubic psychological SIRS model: codimension-3 degenerate Hopf (3 limit cycles), Bautin, and Bogdanov–Takens certificates." },
