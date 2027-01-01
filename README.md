@@ -5,6 +5,8 @@
 > **Status (Alpha / Early-Stage):** Vexil is independent, solo-authored, early-stage software. The `.vxl` language syntax, standard library, CLI flags, and MCP schemas are still evolving and **may introduce breaking changes** across minor versions. See [Limitations & What Vexil Is Not](#alpha-status-limitations--trusted-computing-base) below before adopting.
 
 [![Crates.io](https://img.shields.io/crates/v/vexil_cli.svg)](https://crates.io/crates/vexil_cli) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25121139.svg)](https://doi.org/10.5281/zenodo.25121139) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-l4rp7-vexil-ee72a0a5/badge.svg)](https://www.tensorblock.co/mcp/servers/github-l4rp7-vexil-ee72a0a5)
+
 
 **Drop-in verified scientific & numerical execution for AI coding agents, backed by a zero-dependency pure-Rust compiler (13 crates on `crates.io`).**
 
