@@ -901,15 +901,18 @@ pub fn verify_preprint_against_witness(
         PreprintFormat::Tex => "<preprint.tex>",
         PreprintFormat::Md => "<preprint.md>",
     };
+    let mut diff_expected = expected_block;
+    let legacy_expected_owned;
     if let Some(legacy_name) = extract_legacy_check_filename(&actual_block) {
-        let legacy_expected = expected_block.replacen(placeholder, &legacy_name, 1);
-        let legacy_sha = sha256_hex(legacy_expected.as_bytes());
+        legacy_expected_owned = expected_block.replacen(placeholder, &legacy_name, 1);
+        let legacy_sha = sha256_hex(legacy_expected_owned.as_bytes());
         if actual_sha == legacy_sha {
             return Ok(legacy_sha);
         }
+        diff_expected = legacy_expected_owned.as_str();
     }
 
-    let diff_note = first_byte_diff_summary(&expected_block, &actual_block);
+    let diff_note = first_byte_diff_summary(diff_expected, &actual_block);
     Err(format!(
         "VEXIL-VERIFIED block does not match witness! expected SHA-256 {} from kernel re-check, found {} ({})",
         expected_sha, actual_sha, diff_note
@@ -937,14 +940,24 @@ fn extract_legacy_check_filename(block: &str) -> Option<String> {
     }
 }
 
-fn truncate_preview(line: &str, max_chars: usize) -> String {
+fn truncate_preview_around(line: &str, col_1based: usize, max_chars: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max_chars {
+        return line.to_string();
+    }
+    let focus = col_1based.saturating_sub(1).min(chars.len());
+    let half = max_chars / 2;
+    let start = focus.saturating_sub(half).min(chars.len().saturating_sub(max_chars));
+    let end = (start + max_chars).min(chars.len());
     let mut out = String::new();
-    for (i, ch) in line.chars().enumerate() {
-        if i >= max_chars {
-            out.push_str("...");
-            break;
-        }
+    if start > 0 {
+        out.push_str("...");
+    }
+    for &ch in &chars[start..end] {
         out.push(ch);
+    }
+    if end < chars.len() {
+        out.push_str("...");
     }
     out
 }
@@ -975,12 +988,12 @@ fn first_byte_diff_summary(expected: &str, actual: &str) -> String {
     let exp_line = expected
         .lines()
         .nth(line - 1)
-        .map(|l| truncate_preview(l, 80))
+        .map(|l| truncate_preview_around(l, col, 80))
         .unwrap_or_else(|| "<EOF>".to_string());
     let act_line = actual
         .lines()
         .nth(line - 1)
-        .map(|l| truncate_preview(l, 80))
+        .map(|l| truncate_preview_around(l, col, 80))
         .unwrap_or_else(|| "<EOF>".to_string());
     format!(
         "first diff at byte {} (block line {}, col {}): expected {:?}, found {:?}",
@@ -1634,6 +1647,22 @@ unsafe def bad_u : Nat := 0
             let tampered = doc.replace("(2 terms)", "(9 terms)");
             assert_ne!(tampered, doc);
             assert!(verify_preprint_against_witness(&tampered, &witness_path, None, None, Some(copy_name.to_string())).is_err());
+
+            // Tampering a legacy v4.4.2-v4.4.4 block (even after re-hashing inline marker) must point at the tampered content, not the placeholder
+            let tampered_legacy_body = legacy_doc.replace("(2 terms)", "(9 terms)");
+            let (tampered_legacy_block, _) = match fmt {
+                PreprintFormat::Tex => extract_sealed_block(&tampered_legacy_body, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "", true).unwrap().unwrap(),
+                PreprintFormat::Md => extract_sealed_block(&tampered_legacy_body, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD, false).unwrap().unwrap(),
+            };
+            let tampered_legacy_sha = sha256_hex(tampered_legacy_block.as_bytes());
+            let tampered_hash_line = match fmt {
+                PreprintFormat::Tex => format!("{}{}", HASH_PREFIX_TEX, tampered_legacy_sha),
+                PreprintFormat::Md => format!("{}{}{}", HASH_PREFIX_MD, tampered_legacy_sha, HASH_SUFFIX_MD),
+            };
+            let tampered_legacy = tampered_legacy_body.replace(&new_hash_line, &tampered_hash_line);
+            let err_legacy = verify_preprint_against_witness(&tampered_legacy, &witness_path, None, None, Some(copy_name.to_string())).unwrap_err();
+            assert!(err_legacy.contains("(9 terms)"), "err_legacy={}", err_legacy);
+            assert!(!err_legacy.contains(placeholder), "err_legacy should diff against legacy expected: {}", err_legacy);
         }
 
         let _ = fs::remove_dir_all(&dir);
