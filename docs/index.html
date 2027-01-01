@@ -391,6 +391,10 @@
       grid-template-columns: 1.2fr 0.8fr;
       gap: 18px;
     }
+    .bento-even {
+      margin-top: 18px;
+      grid-template-columns: 1fr 1fr;
+    }
     .tile {
       background: var(--card);
       border: 1px solid var(--border);
@@ -557,7 +561,7 @@
 
   <main class="wrap" id="top">
     <section class="hero">
-      <div class="eyebrow"><span></span> Vexil v4.4.3 · Open-source Rust toolchain</div>
+      <div class="eyebrow"><span></span> Vexil v4.4.4 · Open-source Rust toolchain</div>
       <h1>A small, fast language for math you can actually check.</h1>
       <p class="lead">
         Vexil compiles to native C and WebAssembly with zero dependencies, connects directly to AI coding agents, and pairs every scientific result with a checkable receipt.
@@ -618,7 +622,7 @@
     <section class="section" id="work">
       <div class="sec-head">
         <h2>What's inside</h2>
-        <p class="sec-note">Built as a solo open-source project—cleanly packaged on crates.io with seven reproducible proof bundles.</p>
+        <p class="sec-note">Built as a solo open-source project—packaged on crates.io and the Official MCP Registry with 12 reproducible proof bundles.</p>
       </div>
 
       <div class="bento">
@@ -632,7 +636,7 @@
           </div>
           <div class="blocks">
             <div class="blk blk-pine">
-              <div class="blk-num">51</div>
+              <div class="blk-num">52</div>
               <div class="blk-lbl">Native Rust math &amp; physics tools</div>
             </div>
             <div class="blk blk-sage">
@@ -640,7 +644,7 @@
               <div class="blk-lbl">Zero-dep crates</div>
             </div>
             <div class="blk blk-lime">
-              <div class="blk-num">6</div>
+              <div class="blk-num">12</div>
               <div class="blk-lbl">Proof bundles</div>
             </div>
           </div>
@@ -656,7 +660,63 @@
           </div>
           <div class="proof-grid" id="proof-grid"></div>
           <div class="p-summary" id="p-summary">
-            Saltzman–Maasch 3D climate model: closed-form bifurcation surface checked across Rust, interval Python, and 17 Lean 4 theorems.
+            Odd-elastic von Mises truss: codimension-3 critical exceptional point (CEP) manifold and dual-regime Lyapunov PSD certificates.
+          </div>
+        </div>
+      </div>
+
+      <div class="bento bento-even">
+        <div class="tile">
+          <div class="tile-top">
+            <div>
+              <h3 class="tile-title">Real-world Lean 4 audit</h3>
+              <p class="tile-sub"><code>vexil lean-audit</code> across 4 public repos · zero external crates</p>
+            </div>
+            <a class="circle-arrow" href="https://github.com/l4rp7/vexil/tree/main/benchmarks/real_world_lean_audit" aria-label="Real-world Lean 4 audit benchmark">↗</a>
+          </div>
+          <div class="blocks">
+            <div class="blk blk-pine">
+              <div class="blk-num">3,776</div>
+              <div class="blk-lbl">Real .lean files (16,169 theorems)</div>
+            </div>
+            <div class="blk blk-sage">
+              <div class="blk-num">204 ms</div>
+              <div class="blk-lbl">Median total scan</div>
+            </div>
+            <div class="blk blk-lime">
+              <div class="blk-num">90</div>
+              <div class="blk-lbl">Escapes caught</div>
+            </div>
+          </div>
+          <div class="p-summary">
+            Audited DeepMind&#39;s <code>formal-conjectures</code>, Terence Tao&#39;s <code>pfr</code>, Kontorovich/Tao&#39;s <code>PrimeNumberTheoremAnd</code>, and <code>miniF2F-lean4</code>—cutting 11 naive grep false alarms.
+          </div>
+        </div>
+
+        <div class="tile">
+          <div class="tile-top">
+            <div>
+              <h3 class="tile-title">Vexil-Audit-Hard-10</h3>
+              <p class="tile-sub">Adversarial verification benchmark · 17.3 ms total</p>
+            </div>
+            <a class="circle-arrow" href="https://github.com/l4rp7/vexil/tree/main/benchmarks/vexil_audit_hard_10" aria-label="Vexil-Audit-Hard-10 benchmark">↗</a>
+          </div>
+          <div class="blocks">
+            <div class="blk blk-pine">
+              <div class="blk-num">10 / 10</div>
+              <div class="blk-lbl">Vexil exact kernel (1.73 ms/task)</div>
+            </div>
+            <div class="blk blk-sage">
+              <div class="blk-num">8 / 10</div>
+              <div class="blk-lbl">Blind frontier LLM (2 silent FP)</div>
+            </div>
+            <div class="blk blk-lime">
+              <div class="blk-num">6 / 10</div>
+              <div class="blk-lbl">Naive float64 CI</div>
+            </div>
+          </div>
+          <div class="p-summary">
+            Catches 21st-digit non-PSD flips, 1-digit preprint tampering, and disguised Lean escapes that pass float64 CI and blind frontier LLMs.
           </div>
         </div>
       </div>
@@ -679,7 +739,7 @@
 
     <footer>
       <span>Vexil · MIT License</span>
-      <span><a href="https://github.com/l4rp7/vexil">GitHub</a> · <a href="https://crates.io/crates/vexil_cli">crates.io</a> · <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md">Reproduce</a></span>
+      <span><a href="https://github.com/l4rp7/vexil">GitHub</a> · <a href="https://crates.io/crates/vexil_cli">crates.io</a> · <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=vexil">MCP Registry</a> · <a href="https://github.com/l4rp7/verified-science-proofs/blob/main/REPRODUCE.md">Reproduce</a></span>
     </footer>
   </main>
 
