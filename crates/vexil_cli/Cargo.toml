@@ -1,6 +1,6 @@
 [package]
 name = "vexil_cli"
-version = "4.4.3"
+version = "4.4.4"
 edition = "2021"
 authors = ["Shlok Bendkule"]
 description = "Vexil (.vxl) compiler CLI, zero-dependency MCP server, scientific execution runtime, and REPL"
@@ -17,15 +17,15 @@ name = "vexil"
 path = "src/main.rs"
 
 [dependencies]
-vexil_lexer = { version = "4.4.3", path = "../vexil_lexer" }
-vexil_ast = { version = "4.4.3", path = "../vexil_ast" }
-vexil_parser = { version = "4.4.3", path = "../vexil_parser" }
-vexil_typeck = { version = "4.4.3", path = "../vexil_typeck" }
-vexil_verify = { version = "4.4.3", path = "../vexil_verify" }
-vexil_ir = { version = "4.4.3", path = "../vexil_ir" }
-vexil_codegen_c = { version = "4.4.3", path = "../vexil_codegen_c" }
-vexil_codegen_wasm = { version = "4.4.3", path = "../vexil_codegen_wasm" }
-vexil_ui = { version = "4.4.3", path = "../vexil_ui" }
-vexil_repl = { version = "4.4.3", path = "../vexil_repl" }
-vexil_pkg = { version = "4.4.3", path = "../vexil_pkg" }
-vexil_lsp = { version = "4.4.3", path = "../vexil_lsp" }
+vexil_lexer = { version = "4.4.4", path = "../vexil_lexer" }
+vexil_ast = { version = "4.4.4", path = "../vexil_ast" }
+vexil_parser = { version = "4.4.4", path = "../vexil_parser" }
+vexil_typeck = { version = "4.4.4", path = "../vexil_typeck" }
+vexil_verify = { version = "4.4.4", path = "../vexil_verify" }
+vexil_ir = { version = "4.4.4", path = "../vexil_ir" }
+vexil_codegen_c = { version = "4.4.4", path = "../vexil_codegen_c" }
+vexil_codegen_wasm = { version = "4.4.4", path = "../vexil_codegen_wasm" }
+vexil_ui = { version = "4.4.4", path = "../vexil_ui" }
+vexil_repl = { version = "4.4.4", path = "../vexil_repl" }
+vexil_pkg = { version = "4.4.4", path = "../vexil_pkg" }
+vexil_lsp = { version = "4.4.4", path = "../vexil_lsp" }
