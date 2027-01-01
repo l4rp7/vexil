@@ -63,7 +63,7 @@ def main():
         rows.append(("T2", "205-bit Cancel", "NO", naive_spd(M2), "YES" if rc == 0 else "NO", ms))
 
         val_f64 = (100000000000000000003.0 * 200000000000000000007.0) - (200000000000000000013.0 * 100000000000000000000.0) - 20.0
-        w3 = seal("t3", {"schema":"vexil.proof_witness.v1","module_sha256":"","title":"T3","axioms":[],"steps":[{"id":"s3","rule":"ExactLinearConservation","name":"c","terms":[["100000000000000000003","200000000000000000007"],["-200000000000000000013","100000000000000000000"],["-20","1"]],"expected":"0"}]})
+        w3 = seal("t3", {"schema":"vexil.proof_witness.v1","module_sha256":"","title":"T3","axioms":[],"steps":[{"id":"s3","rule":"ExactLinearConservation","name":"c","coeffs":["100000000000000000003","-200000000000000000013","-20"],"qty":["200000000000000000007","100000000000000000000","1"]}]})
         rc, _, _, ms = run_cmd([VEXIL_BIN, "kernel-check", w3])
         rows.append(("T3", "BigInt Conserv", "NO", "YES" if val_f64 == 0.0 else "NO", "YES" if rc == 0 else "NO", ms))
 
