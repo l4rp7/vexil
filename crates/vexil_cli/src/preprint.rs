@@ -890,12 +890,64 @@ pub fn verify_preprint_against_witness(
     let expected_sha = sha256_hex(expected_block.as_bytes());
     let actual_sha = sha256_hex(actual_block.as_bytes());
     if actual_sha != expected_sha {
+        let diff_note = first_byte_diff_summary(&expected_block, &actual_block);
         return Err(format!(
-            "VEXIL-VERIFIED block does not match witness! expected SHA-256 {} from kernel re-check, found {}",
-            expected_sha, actual_sha
+            "VEXIL-VERIFIED block does not match witness! expected SHA-256 {} from kernel re-check, found {} ({})",
+            expected_sha, actual_sha, diff_note
         ));
     }
     Ok(expected_sha)
+}
+
+fn truncate_preview(line: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in line.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn first_byte_diff_summary(expected: &str, actual: &str) -> String {
+    let eb = expected.as_bytes();
+    let ab = actual.as_bytes();
+    let min_len = eb.len().min(ab.len());
+    let mut byte_idx = min_len;
+    for i in 0..min_len {
+        if eb[i] != ab[i] {
+            byte_idx = i;
+            break;
+        }
+    }
+    let mut line: usize = 1;
+    let mut last_nl: Option<usize> = None;
+    for (i, &b) in eb.iter().take(byte_idx).enumerate() {
+        if b == b'\n' {
+            line += 1;
+            last_nl = Some(i);
+        }
+    }
+    let col = match last_nl {
+        Some(nl) => byte_idx - nl,
+        None => byte_idx + 1,
+    };
+    let exp_line = expected
+        .lines()
+        .nth(line - 1)
+        .map(|l| truncate_preview(l, 80))
+        .unwrap_or_else(|| "<EOF>".to_string());
+    let act_line = actual
+        .lines()
+        .nth(line - 1)
+        .map(|l| truncate_preview(l, 80))
+        .unwrap_or_else(|| "<EOF>".to_string());
+    format!(
+        "first diff at byte {} (block line {}, col {}): expected {:?}, found {:?}",
+        byte_idx, line, col, exp_line, act_line
+    )
 }
 
 fn has_unclosed_tex_hiding(prefix: &str) -> bool {
@@ -1461,5 +1513,22 @@ unsafe def bad_u : Nat := 0
         assert!(err_tamper.contains("tampered"), "err_tamper={}", err_tamper);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_byte_diff_reports_exact_line_col_and_byte() {
+        let expected = "rule_1: 12345\nbound: 0.9912\nstatus: OK\n";
+        let actual = "rule_1: 12345\nbound: 0.9913\nstatus: OK\n";
+        let msg = first_byte_diff_summary(expected, actual);
+        assert!(msg.contains("byte 26"), "msg={}", msg);
+        assert!(msg.contains("block line 2, col 13"), "msg={}", msg);
+        assert!(msg.contains("bound: 0.9912"), "msg={}", msg);
+        assert!(msg.contains("bound: 0.9913"), "msg={}", msg);
+
+        let truncated = "rule_1: 12345\n";
+        let msg_eof = first_byte_diff_summary(expected, truncated);
+        assert!(msg_eof.contains("byte 14"), "msg_eof={}", msg_eof);
+        assert!(msg_eof.contains("block line 2, col 1"), "msg_eof={}", msg_eof);
+        assert!(msg_eof.contains("<EOF>"), "msg_eof={}", msg_eof);
     }
 }
