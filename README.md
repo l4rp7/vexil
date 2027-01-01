@@ -1,4 +1,4 @@
-# Vexil (`.vxl`) — v4.4.3
+# Vexil (`.vxl`) — v4.4.4
 
 **Zero-dependency Rust compiler & scientific verification MCP server for AI agents (13 crates on `crates.io`, C11 + WASI backends, exact `BigInt` kernel).**
 
