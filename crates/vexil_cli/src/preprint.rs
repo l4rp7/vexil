@@ -470,7 +470,7 @@ fn build_verified_tex_block(
     lean: Option<&LeanAudit>,
     opts: &PreprintOptions,
 ) -> String {
-    let out_name = effective_output_filename(opts);
+    let out_name = "<preprint.tex>";
     let mut verified_block = String::new();
     verified_block.push_str("\\section{Verified Certificates \\& Kernel Audit}\n");
     verified_block.push_str(&format!(
@@ -665,7 +665,7 @@ fn build_verified_md_block(
     lean: Option<&LeanAudit>,
     opts: &PreprintOptions,
 ) -> String {
-    let out_name = effective_output_filename(opts);
+    let out_name = "<preprint.md>";
     let mut verified_block = String::new();
     verified_block.push_str("## Verified Certificates & Kernel Audit\n\n");
     verified_block.push_str(&format!(
@@ -889,14 +889,52 @@ pub fn verify_preprint_against_witness(
 
     let expected_sha = sha256_hex(expected_block.as_bytes());
     let actual_sha = sha256_hex(actual_block.as_bytes());
-    if actual_sha != expected_sha {
-        let diff_note = first_byte_diff_summary(&expected_block, &actual_block);
-        return Err(format!(
-            "VEXIL-VERIFIED block does not match witness! expected SHA-256 {} from kernel re-check, found {} ({})",
-            expected_sha, actual_sha, diff_note
-        ));
+    if actual_sha == expected_sha {
+        return Ok(expected_sha);
     }
-    Ok(expected_sha)
+
+    // Backward compatibility for v4.4.2-v4.4.4 sealed blocks that embedded the
+    // output filename on the single `vexil preprint --check <file>` command line:
+    // accept ONLY if substituting that single safe filename token into the canonical
+    // placeholder yields an exact byte-for-byte SHA-256 match.
+    let placeholder = match fmt {
+        PreprintFormat::Tex => "<preprint.tex>",
+        PreprintFormat::Md => "<preprint.md>",
+    };
+    if let Some(legacy_name) = extract_legacy_check_filename(&actual_block) {
+        let legacy_expected = expected_block.replacen(placeholder, &legacy_name, 1);
+        let legacy_sha = sha256_hex(legacy_expected.as_bytes());
+        if actual_sha == legacy_sha {
+            return Ok(legacy_sha);
+        }
+    }
+
+    let diff_note = first_byte_diff_summary(&expected_block, &actual_block);
+    Err(format!(
+        "VEXIL-VERIFIED block does not match witness! expected SHA-256 {} from kernel re-check, found {} ({})",
+        expected_sha, actual_sha, diff_note
+    ))
+}
+
+fn extract_legacy_check_filename(block: &str) -> Option<String> {
+    let marker = "vexil preprint --check ";
+    let idx = block.find(marker)?;
+    let rest = &block[idx + marker.len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .collect();
+    if token.is_empty() || token.len() > 256 {
+        return None;
+    }
+    if token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        Some(token)
+    } else {
+        None
+    }
 }
 
 fn truncate_preview(line: &str, max_chars: usize) -> String {
@@ -1530,5 +1568,74 @@ unsafe def bad_u : Nat := 0
         assert!(msg_eof.contains("byte 14"), "msg_eof={}", msg_eof);
         assert!(msg_eof.contains("block line 2, col 1"), "msg_eof={}", msg_eof);
         assert!(msg_eof.contains("<EOF>"), "msg_eof={}", msg_eof);
+    }
+
+    #[test]
+    fn preprint_rename_and_copy_remain_witness_verified() {
+        let dir = std::env::temp_dir().join(format!("vexil_q024_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let witness_path = dir.join("sample.witness.v1.json");
+        let unsealed = r#"{"schema":"vexil.proof_witness.v1","module_sha256":"","title":"Q024 Rename Test","axioms":[],"steps":[{"id":"lin_1","rule":"ExactLinearConservation","name":"bal_1","coeffs":["1","-1"],"qty":["3","3"]}]}"#;
+        let witness_json = vexil_verify::kernel::seal_witness_json(unsealed).unwrap();
+        fs::write(&witness_path, witness_json).unwrap();
+
+        for (fmt, orig_name, copy_name, placeholder) in [
+            (PreprintFormat::Md, "gen_paper.md", "renamed_copy.md", "<preprint.md>"),
+            (PreprintFormat::Tex, "gen_paper.tex", "renamed_copy.tex", "<preprint.tex>"),
+        ] {
+            let opts = PreprintOptions {
+                title: Some("Q024 Rename Test".to_string()),
+                author: "Shlok Bendkule".to_string(),
+                orcid: Some("0009-0004-8376-4387".to_string()),
+                format: fmt,
+                witness_filename: "sample.witness.v1.json".to_string(),
+                source_filename: None,
+                lean_filename: None,
+                output_filename: Some(orig_name.to_string()),
+            };
+            let (doc, _rep) = generate_preprint_from_files(&witness_path, None, None, &opts).unwrap();
+            assert!(doc.contains(placeholder), "verified block should use canonical placeholder");
+
+            // Verify against the renamed filename
+            let sha = verify_preprint_against_witness(
+                &doc,
+                &witness_path,
+                None,
+                None,
+                Some(copy_name.to_string()),
+            )
+            .expect("renamed preprint must still verify against witness");
+            assert_eq!(sha.len(), 64);
+
+            // Simulate a legacy v4.4.2-v4.4.4 block that embedded orig_name inside VEXIL-VERIFIED
+            let legacy_doc_body = doc.replacen(placeholder, orig_name, 1);
+            let (legacy_block, _) = match fmt {
+                PreprintFormat::Tex => extract_sealed_block(&legacy_doc_body, BEGIN_TEX, END_TEX, HASH_PREFIX_TEX, "", true).unwrap().unwrap(),
+                PreprintFormat::Md => extract_sealed_block(&legacy_doc_body, BEGIN_MD, END_MD, HASH_PREFIX_MD, HASH_SUFFIX_MD, false).unwrap().unwrap(),
+            };
+            let legacy_sha = sha256_hex(legacy_block.as_bytes());
+            let old_hash_line = match fmt {
+                PreprintFormat::Tex => format!("{}{}", HASH_PREFIX_TEX, sha),
+                PreprintFormat::Md => format!("{}{}{}", HASH_PREFIX_MD, sha, HASH_SUFFIX_MD),
+            };
+            let new_hash_line = match fmt {
+                PreprintFormat::Tex => format!("{}{}", HASH_PREFIX_TEX, legacy_sha),
+                PreprintFormat::Md => format!("{}{}{}", HASH_PREFIX_MD, legacy_sha, HASH_SUFFIX_MD),
+            };
+            let legacy_doc = legacy_doc_body.replace(&old_hash_line, &new_hash_line);
+            assert!(
+                verify_preprint_against_witness(&legacy_doc, &witness_path, None, None, Some(copy_name.to_string())).is_ok(),
+                "legacy v4.4.2-v4.4.4 block must remain backward-compatible even after rename"
+            );
+
+            // Tampering any numerical/rule content in the renamed doc must still fail
+            let tampered = doc.replace("(2 terms)", "(9 terms)");
+            assert_ne!(tampered, doc);
+            assert!(verify_preprint_against_witness(&tampered, &witness_path, None, None, Some(copy_name.to_string())).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
