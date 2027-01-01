@@ -22,6 +22,21 @@ note: 8 cascading error(s) suppressed by CEG
 ```
 ---
 
+## Real-World Lean 4 Audit & Benchmarks
+
+`vexil lean-audit` scans **3,776 real `.lean` files (16,169 theorems)** across `google-deepmind/formal-conjectures`, Terence Tao's `teorth/pfr`, Kontorovich & Tao's `PrimeNumberTheoremAnd`, and `yangky11/miniF2F-lean4` in **204 ms** (zero dependencies, no Lean/Lake install required)—catching **90 `native_decide` escapes** and eliminating **11 naive `grep` false alarms**.
+
+```sh
+vexil lean-audit path/to/lean-repo --json --strict
+```
+
+![Real-World Lean 4 Audit](benchmarks/real_world_lean_audit/vexil_real_lean_audit.png)
+
+- **Lab notebook & honest limits (including 2 real bugs caught & fixed in our own scanner):** [benchmarks/real_world_lean_audit/README.md](benchmarks/real_world_lean_audit/README.md)
+- **Adversarial verification benchmark (`Vexil-Audit-Hard-10`):** Naive CI **6/10**, Blind Frontier LLM **8/10** (2 silent false positives), Vexil **10/10** in **17.3 ms** — [benchmarks/vexil_audit_hard_10/README.md](benchmarks/vexil_audit_hard_10/README.md)
+
+---
+
 ## 30-Second Quickstart
 
 ### 1. Install (Prebuilt Binary or `cargo`)
