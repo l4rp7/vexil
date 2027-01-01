@@ -941,6 +941,52 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
+/// RFC 2104 HMAC-SHA256 with zero external crate dependencies.
+pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &k_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = k_block[i] ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+/// Lowercase hex-encoded RFC 2104 HMAC-SHA256.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let bytes = hmac_sha256_bytes(key, data);
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+/// Constant-time byte-slice equality for MAC / digest verification.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 /// Span-stripped canonical module hash so whitespace/comment edits preserve cert integrity.
 pub fn ast_canonical_hash(m: &Module) -> String {
     let mut buf = String::new();
@@ -2132,5 +2178,36 @@ mod tests {
         let sealed = kernel::seal_witness_json(body).unwrap();
         let rep = kernel::kernel_check_witness(&sealed, None).expect("zero-libm transcendental bounds must pass");
         assert_eq!(rep.steps.len(), 5);
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231_vectors() {
+        // RFC 4231 Test Case 1
+        let k1 = [0x0bu8; 20];
+        assert_eq!(
+            hmac_sha256_hex(&k1, b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 3
+        let k3 = [0xaau8; 20];
+        let d3 = [0xddu8; 50];
+        assert_eq!(
+            hmac_sha256_hex(&k3, &d3),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // RFC 4231 Test Case 6 (key longer than 64-byte SHA-256 block size)
+        let k6 = [0xaau8; 131];
+        assert_eq!(
+            hmac_sha256_hex(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First"),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }

@@ -620,13 +620,25 @@ fn main() {
         "preprint" => {
             if args.iter().any(|a| a == "--help" || a == "-h") {
                 println!("Usage:");
-                println!("  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--title <t>] [--author <a>] [--orcid <id>] [--format tex|md] [-o <out>]");
-                println!("  vexil preprint --check <paper.tex|paper.md> [--witness <witness.json> [--source <file.vxl>] [--lean <file.lean>]]");
+                println!("  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--title <t>] [--author <a>] [--orcid <id>] [--format tex|md] [-o <out>] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR>]");
+                println!("  vexil preprint --check <paper.tex|paper.md> [--witness <witness.json> [--source <file.vxl>] [--lean <file.lean>]] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR>]");
                 println!("");
                 println!("Note: Standalone `--check` checks accidental edits against the inline SHA-256 marker.");
                 println!("      Pass `--witness` to re-verify against vexil-kernel-1.2 and catch forged hashes.");
+                println!("      Pass `--receipt-log` (and optional `--sign-key-env`) to bind provenance to an external append-only hash-chained ledger.");
                 process::exit(0);
             }
+            let receipt_log_flag = flag_value(&args, "--receipt-log");
+            let sign_key_bytes: Option<Vec<u8>> = match flag_value(&args, "--sign-key-env") {
+                Some(var_name) => match std::env::var(var_name) {
+                    Ok(v) if !v.is_empty() => Some(v.into_bytes()),
+                    _ => {
+                        eprintln!("error: --sign-key-env `{}` is not set or empty", var_name);
+                        process::exit(1);
+                    }
+                },
+                None => None,
+            };
             if let Some(check_path) = flag_value(&args, "--check") {
                 let text = match fs::read_to_string(&check_path) {
                     Ok(t) => t,
@@ -647,6 +659,38 @@ fn main() {
                         out_base,
                     ) {
                         Ok(sha) => {
+                            if let Some(log_str) = receipt_log_flag {
+                                let w_raw = match fs::read_to_string(&wp_str) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        eprintln!("{{\"valid\":false,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"error\":\"failed reading witness: {}\"}}", check_path, e);
+                                        process::exit(1);
+                                    }
+                                };
+                                let rep = match vexil_verify::kernel::kernel_check_witness(&w_raw, None) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        eprintln!("{{\"valid\":false,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"error\":\"{}\"}}", check_path, e.replace('"', "'"));
+                                        process::exit(1);
+                                    }
+                                };
+                                match preprint::verify_provenance_receipt(
+                                    Path::new(log_str),
+                                    &rep.witness_sha256,
+                                    &sha,
+                                    sign_key_bytes.as_deref(),
+                                ) {
+                                    Ok(seq) => {
+                                        let signed = sign_key_bytes.is_some();
+                                        println!("{{\"valid\":true,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_verified\":{}}}", check_path, sha, seq, signed);
+                                        process::exit(0);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("{{\"valid\":false,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"error\":\"{}\"}}", check_path, e.replace('"', "'"));
+                                        process::exit(1);
+                                    }
+                                }
+                            }
                             println!("{{\"valid\":true,\"mode\":\"witness_verified\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\"}}", check_path, sha);
                             process::exit(0);
                         }
@@ -671,7 +715,7 @@ fn main() {
             let witness_path = match find_positional_file(&args) {
                 Some(p) => p,
                 None => {
-                    eprintln!("error: usage: vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--format tex|md] [-o <out>]");
+                    eprintln!("error: usage: vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--format tex|md] [-o <out>] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR>]");
                     process::exit(1);
                 }
             };
@@ -700,15 +744,46 @@ fn main() {
                 &opts,
             ) {
                 Ok((doc, rep)) => {
+                    let receipt_seq = if let Some(log_str) = receipt_log_flag {
+                        let (block_sha, _) = match preprint::verify_preprint_integrity(&doc) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("error computing sealed block hash: {}", e);
+                                process::exit(1);
+                            }
+                        };
+                        match preprint::append_provenance_receipt(
+                            Path::new(log_str),
+                            &rep.witness_sha256,
+                            &block_sha,
+                            &rep.module_sha256,
+                            sign_key_bytes.as_deref(),
+                        ) {
+                            Ok(r) => Some(r.seq),
+                            Err(e) => {
+                                eprintln!("error appending provenance receipt: {}", e);
+                                process::exit(1);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(out_path) = out_flag {
                         if let Err(e) = fs::write(&out_path, &doc) {
                             eprintln!("error writing {}: {}", out_path, e);
                             process::exit(1);
                         }
-                        println!(
-                            "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\"}}",
-                            out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256
-                        );
+                        if let Some(seq) = receipt_seq {
+                            println!(
+                                "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_signed\":{}}}",
+                                out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256, seq, sign_key_bytes.is_some()
+                            );
+                        } else {
+                            println!(
+                                "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\"}}",
+                                out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256
+                            );
+                        }
                     } else {
                         print!("{}", doc);
                     }

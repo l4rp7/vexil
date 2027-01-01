@@ -1828,4 +1828,89 @@ mod bigint_kernel_tests {
         assert_eq!(sanitize_lean_ident("123bad"), "_123bad");
         assert_eq!(sanitize_lean_ident("good_name"), "good_name");
     }
+
+    /// Independent known-value 265-bit+ BigInt reference vectors generated with
+    /// Python 3 arbitrary-precision `int`:
+    ///   a = (1 << 265) + 0x123456789ABCDEF0123456789ABCDEF
+    ///   b = (1 << 266) - 0xFEDCBA9876543210FEDCBA987654321
+    #[test]
+    fn test_bigint_265bit_reference_vectors() {
+        let a = BigInt::parse("59285549689505892056868344324448208820874233661174043992373212061633876782206447").unwrap();
+        let b = BigInt::parse("118571099379011784113736688648896417641748443124490884718011282628788977416191199").unwrap();
+
+        assert_eq!(
+            a.add(&b).to_string(),
+            "177856649068517676170605032973344626462622676785664928710384494690422854198397646"
+        );
+        assert_eq!(
+            a.sub(&b).to_string(),
+            "-59285549689505892056868344324448208820874209463316840725638070567155100633984752"
+        );
+        // 532-bit exact product
+        assert_eq!(
+            a.mul(&b).to_string(),
+            "7029552803973744348141466418259346654483900671409295536341349152930543957231135222977292208822012949072539325226403763175112871854614112975362688939482042459953"
+        );
+        assert_eq!(
+            a.negate().mul(&b).to_string(),
+            "-7029552803973744348141466418259346654483900671409295536341349152930543957231135222977292208822012949072539325226403763175112871854614112975362688939482042459953"
+        );
+        assert!(a.sub(&a).is_zero());
+    }
+
+    /// Independent reference-verified 4x4 ExactIntegerSylvesterPSD tests with a
+    /// 273-bit 4th leading principal minor (constructed via L * D * L^T and
+    /// cross-checked against Python arbitrary-precision `int`):
+    ///   - Case 1 (SPD): delta_4 = 7588550360256754188369927797741851923169383322531437992345680831020383562877929375 (273 bits) -> PASS
+    ///   - Case 2 (Barely indefinite after 205-bit cancellation): delta_4 = -25711008708143844418689306359611030005899653999369608283333125 -> REJECT
+    #[test]
+    fn test_sylvester_psd_273bit_reference_vectors() {
+        let w_spd = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "273-bit Reference SPD Matrix",
+            "axioms": [],
+            "steps": [{
+                "id": "psd_273",
+                "rule": "ExactIntegerSylvesterPSD",
+                "name": "LDLt_273bit_spd",
+                "M": [
+                    ["295147905179352825875", "885443715538058477625", "-1475739525896764129375", "3246626956972881084625"],
+                    ["885443715538058477625", "2951479051793528258768", "-2361183241434822606874", "5902958103587056517266"],
+                    ["-1475739525896764129375", "-2361183241434822606874", "22136092888451461941547", "-38074079768136514538833"],
+                    ["3246626956972881084625", "5902958103587056517266", "-38074079768136514538833", "171185785004024639022166"]
+                ]
+            }]
+        }"#);
+        let rep = kernel_check_witness(&w_spd, None).expect("273-bit SPD reference matrix must pass");
+        assert!(
+            rep.steps[0].summary.contains("7588550360256754188369927797741851923169383322531437992345680831020383562877929375"),
+            "unexpected detail: {}",
+            rep.steps[0].summary
+        );
+
+        let w_indef = sign_witness(r#"{
+            "schema": "vexil.proof_witness.v1",
+            "module_sha256": "",
+            "title": "205-bit Cancellation Indefinite Matrix",
+            "axioms": [],
+            "steps": [{
+                "id": "psd_indef",
+                "rule": "ExactIntegerSylvesterPSD",
+                "name": "LDLt_205bit_indef",
+                "M": [
+                    ["295147905179352825875", "885443715538058477625", "-1475739525896764129375", "3246626956972881084625"],
+                    ["885443715538058477625", "2951479051793528258768", "-2361183241434822606874", "5902958103587056517266"],
+                    ["-1475739525896764129375", "-2361183241434822606874", "22136092888451461941547", "-38074079768136514538833"],
+                    ["3246626956972881084625", "5902958103587056517266", "-38074079768136514538833", "170890637098845286196226"]
+                ]
+            }]
+        }"#);
+        let err = kernel_check_witness(&w_indef, None).unwrap_err();
+        assert!(
+            err.contains("-25711008708143844418689306359611030005899653999369608283333125"),
+            "expected exact negative delta_4, got: {}",
+            err
+        );
+    }
 }

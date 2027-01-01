@@ -35,3 +35,7 @@ This document states the explicit security assumptions, trust boundaries, and no
 - `vexil` is **not** a multi-tenant OS sandbox for arbitrary untrusted native binaries or C11 output compiled with a host C compiler.
 - `vexil-kernel-1.2` is **not** a substitute for a formally verified proof assistant kernel (such as Lean 4) when formal peer-reviewed proof certificates are required.
 - Solo-authored alpha status: `l4rp7/vexil` has not undergone an independent third-party cryptographic or formal security audit.
+
+### External Provenance Receipt Ledger (`--receipt-log` & `--sign-key-env`)
+- **Why:** `vexil preprint --check --witness` proves *consistency* between a manuscript and its witness, not *provenance* if the same agent has write access to both the `.tex` and `.json` files and re-runs the generator.
+- **Mitigation:** Pass `--receipt-log <ledger.jsonl>` (stored outside the agent's write scope, e.g., CI artifact or read-only mount) and optionally `--sign-key-env <ENV_VAR>` (RFC 2104 HMAC-SHA256 verified in constant time). `vexil preprint --check ... --receipt-log <ledger.jsonl> --sign-key-env <ENV_VAR>` validates the full hash chain from `seq=1..N`, verifies every HMAC signature, and confirms the manuscript's `(witness_sha256, block_sha256)` pair was recorded by the key holder.

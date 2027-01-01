@@ -18,7 +18,7 @@
 use std::fs;
 use std::path::Path;
 use vexil_verify::kernel::{kernel_check_witness_with_source, KernelReport};
-use vexil_verify::sha256_hex;
+use vexil_verify::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 
 pub const BEGIN_TEX: &str = "% BEGIN VEXIL-VERIFIED";
 pub const END_TEX: &str = "% END VEXIL-VERIFIED";
@@ -995,6 +995,229 @@ fn extract_sealed_block<'a>(
     }
 }
 
+
+// =============================================================================
+// Append-Only Hash-Chained Provenance Receipt Ledger + Optional HMAC-SHA256
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ProvenanceReceipt {
+    pub seq: usize,
+    pub prev_chain_sha256: String,
+    pub witness_sha256: String,
+    pub block_sha256: String,
+    pub module_sha256: String,
+    pub chain_sha256: String,
+    pub hmac_sha256: Option<String>,
+}
+
+fn json_extract_str_field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":\"", key);
+    let idx = line.find(&needle)?;
+    let rest = &line[idx + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn json_extract_usize_field(line: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{}\":", key);
+    let idx = line.find(&needle)?;
+    let rest = line[idx + needle.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+fn compute_chain_sha256(
+    seq: usize,
+    prev_chain_sha256: &str,
+    witness_sha256: &str,
+    block_sha256: &str,
+    module_sha256: &str,
+) -> String {
+    let payload = format!(
+        "{}|{}|{}|{}|{}",
+        seq, prev_chain_sha256, witness_sha256, block_sha256, module_sha256
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+fn parse_and_verify_ledger(
+    log_path: &Path,
+    sign_key: Option<&[u8]>,
+) -> Result<Vec<ProvenanceReceipt>, String> {
+    if !log_path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(log_path)
+        .map_err(|e| format!("failed to read receipt log `{}`: {}", log_path.display(), e))?;
+    let mut entries = Vec::new();
+    let mut expected_prev = "0".repeat(64);
+
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let expected_seq = entries.len() + 1;
+        let seq = json_extract_usize_field(line, "seq")
+            .ok_or_else(|| format!("receipt log line {} missing valid `seq`", idx + 1))?;
+        if seq != expected_seq {
+            return Err(format!(
+                "receipt log chain broken at line {}: expected seq {}, found {}",
+                idx + 1,
+                expected_seq,
+                seq
+            ));
+        }
+        let prev = json_extract_str_field(line, "prev_chain_sha256")
+            .ok_or_else(|| format!("receipt log line {} missing `prev_chain_sha256`", idx + 1))?;
+        if prev != expected_prev {
+            return Err(format!(
+                "receipt log chain broken at seq {}: expected prev_chain_sha256 {}, found {}",
+                seq, expected_prev, prev
+            ));
+        }
+        let witness_sha256 = json_extract_str_field(line, "witness_sha256")
+            .ok_or_else(|| format!("receipt log line {} missing `witness_sha256`", idx + 1))?;
+        let block_sha256 = json_extract_str_field(line, "block_sha256")
+            .ok_or_else(|| format!("receipt log line {} missing `block_sha256`", idx + 1))?;
+        let module_sha256 = json_extract_str_field(line, "module_sha256").unwrap_or_default();
+        let chain_sha256 = json_extract_str_field(line, "chain_sha256")
+            .ok_or_else(|| format!("receipt log line {} missing `chain_sha256`", idx + 1))?;
+        let recomputed =
+            compute_chain_sha256(seq, &prev, &witness_sha256, &block_sha256, &module_sha256);
+        if !constant_time_eq(chain_sha256.as_bytes(), recomputed.as_bytes()) {
+            return Err(format!(
+                "receipt log tampered at seq {}: chain_sha256 mismatch",
+                seq
+            ));
+        }
+        let hmac_sha256 = json_extract_str_field(line, "hmac_sha256");
+        if let Some(key) = sign_key {
+            let sig = hmac_sha256.as_deref().ok_or_else(|| {
+                format!(
+                    "receipt log seq {} is unsigned (missing `hmac_sha256`, required by --sign-key-env)",
+                    seq
+                )
+            })?;
+            let expected_sig = hmac_sha256_hex(key, chain_sha256.as_bytes());
+            if !constant_time_eq(sig.as_bytes(), expected_sig.as_bytes()) {
+                return Err(format!(
+                    "receipt log seq {} failed HMAC-SHA256 signature verification",
+                    seq
+                ));
+            }
+        }
+        expected_prev = chain_sha256.clone();
+        entries.push(ProvenanceReceipt {
+            seq,
+            prev_chain_sha256: prev,
+            witness_sha256,
+            block_sha256,
+            module_sha256,
+            chain_sha256,
+            hmac_sha256,
+        });
+    }
+    Ok(entries)
+}
+
+/// Append a hash-chained provenance receipt (with optional HMAC-SHA256 signature)
+/// to an external JSONL ledger, verifying any existing chain before appending.
+pub fn append_provenance_receipt(
+    log_path: &Path,
+    witness_sha256: &str,
+    block_sha256: &str,
+    module_sha256: &str,
+    sign_key: Option<&[u8]>,
+) -> Result<ProvenanceReceipt, String> {
+    use std::io::Write;
+    let existing = parse_and_verify_ledger(log_path, sign_key)?;
+    let seq = existing.len() + 1;
+    let prev_chain_sha256 = existing
+        .last()
+        .map(|e| e.chain_sha256.clone())
+        .unwrap_or_else(|| "0".repeat(64));
+    let chain_sha256 = compute_chain_sha256(
+        seq,
+        &prev_chain_sha256,
+        witness_sha256,
+        block_sha256,
+        module_sha256,
+    );
+    let hmac_sha256 = sign_key.map(|k| hmac_sha256_hex(k, chain_sha256.as_bytes()));
+
+    let line = match &hmac_sha256 {
+        Some(sig) => format!(
+            "{{\"schema\":\"vexil.provenance_receipt.v1\",\"seq\":{},\"prev_chain_sha256\":\"{}\",\"witness_sha256\":\"{}\",\"block_sha256\":\"{}\",\"module_sha256\":\"{}\",\"chain_sha256\":\"{}\",\"hmac_sha256\":\"{}\"}}\n",
+            seq, prev_chain_sha256, witness_sha256, block_sha256, module_sha256, chain_sha256, sig
+        ),
+        None => format!(
+            "{{\"schema\":\"vexil.provenance_receipt.v1\",\"seq\":{},\"prev_chain_sha256\":\"{}\",\"witness_sha256\":\"{}\",\"block_sha256\":\"{}\",\"module_sha256\":\"{}\",\"chain_sha256\":\"{}\"}}\n",
+            seq, prev_chain_sha256, witness_sha256, block_sha256, module_sha256, chain_sha256
+        ),
+    };
+
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory for receipt log `{}`: {}",
+                    log_path.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| format!("failed to open receipt log `{}`: {}", log_path.display(), e))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("failed to append receipt log `{}`: {}", log_path.display(), e))?;
+
+    Ok(ProvenanceReceipt {
+        seq,
+        prev_chain_sha256,
+        witness_sha256: witness_sha256.to_string(),
+        block_sha256: block_sha256.to_string(),
+        module_sha256: module_sha256.to_string(),
+        chain_sha256,
+        hmac_sha256,
+    })
+}
+
+/// Verify the entire append-only provenance ledger (hash chain + optional HMAC-SHA256)
+/// and confirm a matching `(witness_sha256, block_sha256)` entry exists.
+pub fn verify_provenance_receipt(
+    log_path: &Path,
+    witness_sha256: &str,
+    block_sha256: &str,
+    sign_key: Option<&[u8]>,
+) -> Result<usize, String> {
+    if !log_path.exists() {
+        return Err(format!(
+            "provenance receipt log `{}` does not exist",
+            log_path.display()
+        ));
+    }
+    let entries = parse_and_verify_ledger(log_path, sign_key)?;
+    for e in entries.iter().rev() {
+        if constant_time_eq(e.witness_sha256.as_bytes(), witness_sha256.as_bytes())
+            && constant_time_eq(e.block_sha256.as_bytes(), block_sha256.as_bytes())
+        {
+            return Ok(e.seq);
+        }
+    }
+    Err(format!(
+        "no verified provenance receipt in `{}` matches witness_sha256={} and block_sha256={}",
+        log_path.display(),
+        witness_sha256,
+        block_sha256
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1164,5 +1387,52 @@ unsafe def bad_u : Nat := 0
         );
         let err2 = verify_preprint_integrity(&hidden).unwrap_err();
         assert!(err2.contains("\\iffalse"), "err2={}", err2);
+    }
+
+    #[test]
+    fn test_provenance_receipt_chain_and_hmac_signing() {
+        let dir = std::env::temp_dir().join(format!(
+            "vexil_prov_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("provenance.jsonl");
+        let key = b"ci-signing-key-outside-agent-scope";
+
+        let w1 = "1".repeat(64);
+        let b1 = "2".repeat(64);
+        let m1 = "3".repeat(64);
+        let r1 = append_provenance_receipt(&log, &w1, &b1, &m1, Some(key)).unwrap();
+        assert_eq!(r1.seq, 1);
+        assert_eq!(r1.prev_chain_sha256, "0".repeat(64));
+        assert!(r1.hmac_sha256.is_some());
+
+        let w2 = "4".repeat(64);
+        let b2 = "5".repeat(64);
+        let r2 = append_provenance_receipt(&log, &w2, &b2, "", Some(key)).unwrap();
+        assert_eq!(r2.seq, 2);
+        assert_eq!(r2.prev_chain_sha256, r1.chain_sha256);
+
+        // Both entries verify with the real key
+        assert_eq!(verify_provenance_receipt(&log, &w1, &b1, Some(key)).unwrap(), 1);
+        assert_eq!(verify_provenance_receipt(&log, &w2, &b2, Some(key)).unwrap(), 2);
+
+        // Wrong signing key must fail
+        let err_key = verify_provenance_receipt(&log, &w2, &b2, Some(b"wrong-key")).unwrap_err();
+        assert!(err_key.contains("HMAC-SHA256"), "err_key={}", err_key);
+
+        // Agent re-hashing a different witness/block without ledger entry must fail
+        let err_miss = verify_provenance_receipt(&log, &"9".repeat(64), &b2, Some(key)).unwrap_err();
+        assert!(err_miss.contains("no verified provenance receipt"), "err_miss={}", err_miss);
+
+        // Tampering with historical line 1 must break chain verification for seq 2
+        let raw = fs::read_to_string(&log).unwrap();
+        let tampered = raw.replacen(&w1, &"f".repeat(64), 1);
+        fs::write(&log, tampered).unwrap();
+        let err_tamper = verify_provenance_receipt(&log, &w2, &b2, Some(key)).unwrap_err();
+        assert!(err_tamper.contains("tampered"), "err_tamper={}", err_tamper);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
