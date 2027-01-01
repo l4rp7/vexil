@@ -1,17 +1,25 @@
 # Vexil (`.vxl`) — v4.4.3
 
-> **Disambiguation:** This is **Vexil (`.vxl`)**, a zero-dependency Rust compiler & scientific verification MCP server (`l4rp7/vexil`)—not to be confused with `vexil-lang/vexil`, the binary schema definition language.
->
-> **Status (Alpha / Early-Stage):** Vexil is independent, solo-authored, early-stage software. The `.vxl` language syntax, standard library, CLI flags, and MCP schemas are still evolving and **may introduce breaking changes** across minor versions. See [Limitations & What Vexil Is Not](#alpha-status-limitations--trusted-computing-base) below before adopting.
+**Zero-dependency Rust compiler & scientific verification MCP server for AI agents (13 crates on `crates.io`, C11 + WASI backends, exact `BigInt` kernel).**
 
-[![Crates.io](https://img.shields.io/crates/v/vexil_cli.svg)](https://crates.io/crates/vexil_cli) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25121139.svg)](https://doi.org/10.5281/zenodo.25121139) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/)
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-l4rp7-vexil-ee72a0a5/badge.svg)](https://www.tensorblock.co/mcp/servers/github-l4rp7-vexil-ee72a0a5)
+[![Crates.io](https://img.shields.io/crates/v/vexil_cli.svg)](https://crates.io/crates/vexil_cli) [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-io.github.l4rp7%2Fvexil-2563eb.svg)](https://registry.modelcontextprotocol.io/v0.1/servers?search=vexil) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25121139.svg)](https://doi.org/10.5281/zenodo.25121139) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Website](https://img.shields.io/badge/Showcase-GitHub%20Pages-58a6ff.svg)](https://l4rp7.github.io/vexil/) [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-l4rp7-vexil-ee72a0a5/badge.svg)](https://www.tensorblock.co/mcp/servers/github-l4rp7-vexil-ee72a0a5)
 
-
-**Drop-in verified scientific & numerical execution for AI coding agents, backed by a zero-dependency pure-Rust compiler (13 crates on `crates.io`).**
+*Not to be confused with `vexil-lang/vexil` (the binary schema language). See [Stability, Limitations & Trusted Computing Base](#stability-limitations--trusted-computing-base) for scope and trust boundaries.*
 
 Instead of loading dozens of fragile tool schemas into an LLM context window or trusting unverified Python snippets, `vexil mcp` exposes **two bounded scientific tools by default** (`vexil_find` + `vexil_exec`) over a **64-tool catalog** (`52` native Rust kernels + `12` optional Python sidecar tools), returning compact, tamper-evident **SHA-256 execution receipts**.
 
+```sh
+# 1. Verify an outward-rounded Krawczyk root enclosure with a compact SHA-256 receipt
+$ vexil sci-exec --receipt-mode compact 'r = math.iv.krawczyk(1.41, 1.42, 0.0022249, 0.0022251, 2.82, 2.84)'
+{"ok":true,"r":{"r":"text[72]:certified=true,k=[1.414196077739,1.414231484099],contraction=3.533569e-3"},"h":"03fb65b1c4c15058"}
+
+# 2. Catch mutability, typo, and undeclared @[io] effect errors with zero-cascade diagnostics
+$ vexil check examples/broken_oracle_test.vxl
+error[VXL-O001]: cannot assign to immutable binding `total` (declared at L4:2 with `let`; use `mut total`)
+error[VXL-N001]: undefined variable `totl` (help: replace `totl` with `total`)
+error[VXL-E001]: function `print` requires effect `@[io]` which is not declared in caller
+note: 8 cascading error(s) suppressed by CEG
+```
 ---
 
 ## 30-Second Quickstart
@@ -128,10 +136,16 @@ See [`REPRODUCE.md`](https://github.com/l4rp7/verified-science-proofs/blob/main/
 
 ---
 
-## Alpha Status, Limitations & Trusted Computing Base
+## Stability, Limitations & Trusted Computing Base
 
-### Where Vexil Is Lacking Today (Alpha Constraints)
-- **Early-stage & subject to breaking changes:** Vexil is in active alpha. `.vxl` syntax, stdlib modules, CLI flags, and MCP tool signatures may change between minor releases.
+### Component Stability
+| Surface | Status | Guarantee |
+| :--- | :--- | :--- |
+| **`vexil-kernel-1.2` witness schema & 5 deterministic rules** | **Stable** | Backward-compatible across `v4.4.x` (verified on all 12 domains in `verified-science-proofs`) |
+| **`vexil mcp` default 2-tool stdio protocol (`vexil_find`, `vexil_exec`) & `vexil preprint --check --witness`** | **Stable** | Wire format & cryptographic seal verification preserved across `v4.4.x` |
+| **`.vxl` language syntax, stdlib modules & `--full-tools` IDE flags** | **Evolving** | Active development; minor versions may refine syntax and stdlib APIs |
+
+### Known Limitations
 - **Not a dependent-type theorem prover (not a Lean 4 replacement):** Vexil has **no dependent types**, **no interactive tactic engine**, **no totality/termination checker**, and **no Mathlib-scale math library**. For formal, peer-reviewed mathematical proofs, pair Vexil with Lean 4 (as in `l4rp7/verified-science-proofs`).
 - **Narrow verification kernel, not a general SMT solver:** `vexil-kernel-1.2` checks 5 narrow deterministic witness rules (`ExactLinearConservation`, `LyapunovContractionWitness`, `IntervalEnclosureWitness`, `ExactIntegerSylvesterPSD`, `KrawczykRootWitness`). `ExactIntegerSylvesterPSD` supports `1×1`–`4×4` symmetric integer matrices (with arbitrary-precision `BigInt` arithmetic as of `v4.4.2`).
 - **Small ecosystem & host requirements:** The `.vxl` standard library is intentionally compact, there is no package registry yet, and `--target native` requires a local C11 compiler (`cc`/`gcc`/`clang`).
@@ -172,7 +186,7 @@ Underneath the scientific MCP runtime sits a **zero-dependency** pure-Rust compi
 - **MCP Integration Guide:** [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md)
 - **Threat Model & Trust Boundaries:** [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
 - **Language Specification & Tour:** [`docs/SPEC.md`](docs/SPEC.md) · [`docs/TOUR.md`](docs/TOUR.md)
-- **Roadmap & Alpha Governance:** [`docs/ROADMAP.md`](docs/ROADMAP.md)
+- **Roadmap & Governance:** [`docs/ROADMAP.md`](docs/ROADMAP.md)
 - **AI Agent Reference Card:** [`docs/VEXIL_AI_CARD.md`](docs/VEXIL_AI_CARD.md)
 - **Citation & Permanent Archives:** [`CITATION.cff`](CITATION.cff) · [Zenodo DOI `10.5281/zenodo.25121139`](https://doi.org/10.5281/zenodo.25121139) · [Figshare Paper](https://doi.org/10.6084/m9.figshare.35306329)
 - **License:** MIT ([`LICENSE`](LICENSE))
