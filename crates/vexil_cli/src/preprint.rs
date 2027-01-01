@@ -254,19 +254,32 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
         {
             theorem_count += 1;
         }
-        let tokens: Vec<&str> = line
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
+        // Keep `.` attached during initial tokenization so qualified identifiers like
+        // `Lean.Parser.Command.axiom` do not trigger false `axiom` hits, while still
+        // catching qualified trust escapes like `Lean.ofReduceBool` or `Lean.trustCompiler`.
+        let qtokens: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
             .filter(|t| !t.is_empty())
             .collect();
-        for tok in tokens {
+        for (idx, qtok) in qtokens.iter().enumerate() {
+            let tok = *qtok;
+            let leaf = tok.rsplit('.').next().unwrap_or(tok);
+            let prev = if idx > 0 { Some(qtokens[idx - 1]) } else { None };
             if tok == "axiom" {
+                // Only flag standalone `axiom` declarations/modifiers, not `Foo.axiom`
                 custom_axiom_count += 1;
-            } else if tok == "sorry" || tok == "admit" || tok == "sorryAx" {
+            } else if leaf == "sorry" || leaf == "admit" || leaf == "sorryAx" {
                 sorry_count += 1;
+            } else if tok == "unsafe" {
+                // Ignore `aesop (add unsafe ...)` / `(erase unsafe ...)` tactic rule priorities;
+                // flag Lean declaration-level `unsafe` modifiers.
+                let is_tactic_priority = matches!(prev, Some("add") | Some("erase") | Some("unsafe"));
+                if !is_tactic_priority {
+                    unsound_escape_count += 1;
+                }
             } else if matches!(
-                tok,
+                leaf,
                 "native_decide"
-                    | "unsafe"
                     | "implemented_by"
                     | "extern"
                     | "ofReduceBool"
@@ -1220,6 +1233,20 @@ pub fn verify_provenance_receipt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lean_audit_ignores_aesop_unsafe_and_qualified_axiom_names() {
+        let src = r#"
+/-! The axiom checks live here; no sorry allowed. -/
+theorem pfr_example : True := by
+  aesop (add unsafe Set.sub_mem_sub, simp not_or)
+def check (kind : Name) : Bool := kind == ``Lean.Parser.Command.axiom
+"#;
+        let a = audit_lean_source("RealWorld.lean", src);
+        assert_eq!(a.sorry_count, 0);
+        assert_eq!(a.custom_axiom_count, 0);
+        assert_eq!(a.unsound_escape_count, 0);
+    }
+
     use super::*;
     use vexil_verify::kernel::{CheckedStep, KERNEL_VERSION};
 
