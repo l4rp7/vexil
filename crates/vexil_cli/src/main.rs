@@ -794,6 +794,89 @@ fn main() {
                 }
             }
         }
+        "lean-audit" => {
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                println!("Usage: vexil lean-audit <file-or-dir>... [--json] [--strict]");
+                println!("Zero-dependency, comment/string-aware Lean 4 trust-escape auditor.");
+                println!("Detects sorry/admit/sorryAx, custom axioms, and compiler escapes (native_decide, unsafe, implemented_by, extern, ofReduceBool, trustCompiler).");
+                process::exit(0);
+            }
+            let json_out = args.iter().any(|a| a == "--json");
+            let strict = args.iter().any(|a| a == "--strict");
+            let targets: Vec<&String> = args[2..].iter().filter(|a| !a.starts_with('-')).collect();
+            if targets.is_empty() {
+                eprintln!("error: usage: vexil lean-audit <file-or-dir>... [--json] [--strict]");
+                process::exit(1);
+            }
+            fn collect_lean_files(p: &Path, out: &mut Vec<std::path::PathBuf>) {
+                if p.is_file() {
+                    if p.extension().and_then(|e| e.to_str()) == Some("lean") {
+                        out.push(p.to_path_buf());
+                    }
+                } else if p.is_dir() {
+                    if let Ok(rd) = fs::read_dir(p) {
+                        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                        entries.sort();
+                        for sub in entries {
+                            let name = sub.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                            if name == ".git" || name == ".lake" || name == "target" {
+                                continue;
+                            }
+                            collect_lean_files(&sub, out);
+                        }
+                    }
+                }
+            }
+            let t0 = std::time::Instant::now();
+            let mut files = Vec::new();
+            for t in targets {
+                collect_lean_files(Path::new(t), &mut files);
+            }
+            let mut total_theorems = 0usize;
+            let mut total_sorry = 0usize;
+            let mut total_axioms = 0usize;
+            let mut total_escapes = 0usize;
+            let mut files_with_sorry = 0usize;
+            let mut files_with_axioms = 0usize;
+            let mut files_with_escapes = 0usize;
+            let mut flagged_files: Vec<(String, usize, usize, usize)> = Vec::new();
+            for f in &files {
+                if let Ok(text) = fs::read_to_string(f) {
+                    let fname = f.to_string_lossy().to_string();
+                    let a = preprint::audit_lean_source(&fname, &text);
+                    total_theorems += a.theorem_count;
+                    total_sorry += a.sorry_count;
+                    total_axioms += a.custom_axiom_count;
+                    total_escapes += a.unsound_escape_count;
+                    if a.sorry_count > 0 { files_with_sorry += 1; }
+                    if a.custom_axiom_count > 0 { files_with_axioms += 1; }
+                    if a.unsound_escape_count > 0 { files_with_escapes += 1; }
+                    if a.sorry_count > 0 || a.custom_axiom_count > 0 || a.unsound_escape_count > 0 {
+                        flagged_files.push((fname, a.sorry_count, a.custom_axiom_count, a.unsound_escape_count));
+                    }
+                }
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let clean_files = files.len().saturating_sub(flagged_files.len());
+            if json_out {
+                println!(
+                    "{{\"files_scanned\":{},\"clean_files\":{},\"flagged_files\":{},\"theorems\":{},\"sorry_hits\":{},\"files_with_sorry\":{},\"custom_axioms\":{},\"files_with_axioms\":{},\"unsound_escapes\":{},\"files_with_escapes\":{},\"elapsed_ms\":{:.2}}}",
+                    files.len(), clean_files, flagged_files.len(), total_theorems,
+                    total_sorry, files_with_sorry, total_axioms, files_with_axioms,
+                    total_escapes, files_with_escapes, elapsed_ms
+                );
+            } else {
+                println!(
+                    "vexil lean-audit: {} files ({} clean, {} flagged) | {} theorems | {} sorry ({} files) | {} axioms ({} files) | {} escapes ({} files) | {:.2} ms",
+                    files.len(), clean_files, flagged_files.len(), total_theorems,
+                    total_sorry, files_with_sorry, total_axioms, files_with_axioms,
+                    total_escapes, files_with_escapes, elapsed_ms
+                );
+            }
+            if strict && !flagged_files.is_empty() {
+                process::exit(1);
+            }
+        }
         "kernel-check" => {
             let witness_path = match find_positional_file(&args) {
                 Some(p) => p,
