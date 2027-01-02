@@ -125,34 +125,51 @@ pub fn generate_bundle(out_dir: &Path, cfg: &BundleConfig) -> Result<BundleSumma
             )
         })
         .collect();
-    let dom_json = match cfg.domain_filter {
-        Some(ref d) => format!("\"{}\"", esc(d)),
-        None => "null".to_string(),
-    };
-    let body = format!(
-        "\"schema\":\"vexil-bundle.v1\",\"name\":\"{}\",\"domain_filter\":{},\"env\":{{{}}},\"tools\":[{}],\"packs\":[{}]",
-        esc(&cfg.name),
-        dom_json,
-        env_json.join(","),
-        tools_json.join(","),
-        packs_json.join(",")
-    );
-    let bundle_sha256 = sha256_hex(body.as_bytes());
-    let manifest = format!("{{{body},\"bundle_sha256\":\"{bundle_sha256}\"}}\n");
-
     fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {}", e))?;
     let mut files_written = Vec::new();
     let json_name = "vexil-bundle.v1.json";
-    fs::write(out_dir.join(json_name), manifest.as_bytes())
-        .map_err(|e| format!("write {} failed: {}", json_name, e))?;
-    files_written.push(json_name.to_string());
 
     if cfg.include_apptainer {
         let def_name = "vexil.def";
         let def = render_apptainer_def(&cfg.name);
         fs::write(out_dir.join(def_name), def.as_bytes())
             .map_err(|e| format!("write {} failed: {}", def_name, e))?;
-        files_written.push(def_name.to_string());
+    }
+
+    let bundle_files = collect_bundle_files(out_dir)?;
+    let files_json: Vec<String> = bundle_files
+        .iter()
+        .map(|(rel, bytes, digest)| {
+            format!(
+                "{{\"path\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}",
+                esc(rel),
+                bytes,
+                digest
+            )
+        })
+        .collect();
+
+    let dom_json = match cfg.domain_filter {
+        Some(ref d) => format!("\"{}\"", esc(d)),
+        None => "null".to_string(),
+    };
+    let body = format!(
+        "\"schema\":\"vexil-bundle.v1\",\"name\":\"{}\",\"domain_filter\":{},\"env\":{{{}}},\"tools\":[{}],\"packs\":[{}],\"files\":[{}]",
+        esc(&cfg.name),
+        dom_json,
+        env_json.join(","),
+        tools_json.join(","),
+        packs_json.join(","),
+        files_json.join(",")
+    );
+    let bundle_sha256 = sha256_hex(body.as_bytes());
+    let manifest = format!("{{{body},\"bundle_sha256\":\"{bundle_sha256}\"}}\n");
+
+    fs::write(out_dir.join(json_name), manifest.as_bytes())
+        .map_err(|e| format!("write {} failed: {}", json_name, e))?;
+    files_written.push(json_name.to_string());
+    for (rel, _, _) in &bundle_files {
+        files_written.push(rel.clone());
     }
 
     Ok(BundleSummary {
@@ -161,6 +178,164 @@ pub fn generate_bundle(out_dir: &Path, cfg: &BundleConfig) -> Result<BundleSumma
         pack_count: packs.len(),
         files_written,
     })
+}
+
+fn collect_bundle_files_rec(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, u64, String)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("read_dir {} failed: {}", dir.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry failed: {}", e))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("metadata {} failed: {}", path.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlinks are not allowed in bundle: {}", path.display()));
+        }
+        if meta.is_dir() {
+            collect_bundle_files_rec(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("strip_prefix failed: {}", e))?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_str == "vexil-bundle.v1.json" {
+                continue;
+            }
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("read {} failed: {}", path.display(), e))?;
+            let digest = sha256_hex(&bytes);
+            out.push((rel_str, bytes.len() as u64, digest));
+        }
+    }
+    Ok(())
+}
+
+fn collect_bundle_files(root: &Path) -> Result<Vec<(String, u64, String)>, String> {
+    let mut out = Vec::new();
+    collect_bundle_files_rec(root, root, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn unescape_json_str(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('/') => out.push('/'),
+                _ => return Err("unsupported escape in bundle files manifest".into()),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_manifest_files(body: &str) -> Result<Vec<(String, u64, String)>, String> {
+    let marker = ",\"files\":[";
+    let start = match body.rfind(marker) {
+        Some(i) => i + marker.len(),
+        None => {
+            return Err(
+                "bundle manifest missing required 'files' integrity table (refusing fail-open verify)"
+                    .into(),
+            )
+        }
+    };
+    let rest = &body[start..];
+    let inner = match rest.strip_suffix(']') {
+        Some(s) => s,
+        None => return Err("malformed 'files' array in bundle manifest".into()),
+    };
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut result = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'{' {
+            return Err("malformed entry in bundle 'files' array".into());
+        }
+        // Find matching '}' respecting quotes
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut end = None;
+        for j in (pos + 1)..bytes.len() {
+            let b = bytes[j];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'}' {
+                end = Some(j);
+                break;
+            }
+        }
+        let end_idx = end.ok_or_else(|| "unterminated object in bundle 'files' array".to_string())?;
+        let obj = &inner[pos + 1..end_idx];
+
+        let p_key = "\"path\":\"";
+        let b_key = "\",\"bytes\":";
+        let s_key = ",\"sha256\":\"";
+        let p_pos = obj.find(p_key).ok_or_else(|| "missing 'path' in files entry".to_string())?;
+        let b_pos = obj.find(b_key).ok_or_else(|| "missing 'bytes' in files entry".to_string())?;
+        let s_pos = obj.find(s_key).ok_or_else(|| "missing 'sha256' in files entry".to_string())?;
+        if !(p_pos < b_pos && b_pos < s_pos) {
+            return Err("malformed field order in bundle files entry".into());
+        }
+        let raw_path = &obj[p_pos + p_key.len()..b_pos];
+        let rel_path = unescape_json_str(raw_path)?;
+        let size_str = &obj[b_pos + b_key.len()..s_pos];
+        let size_val: u64 = size_str
+            .parse()
+            .map_err(|_| format!("invalid byte count '{}' in bundle files entry", size_str))?;
+        let sha_rest = &obj[s_pos + s_key.len()..];
+        let sha = sha_rest
+            .strip_suffix('"')
+            .ok_or_else(|| "malformed sha256 in bundle files entry".to_string())?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(format!("invalid sha256 '{}' for '{}'", sha, rel_path));
+        }
+        if rel_path.is_empty()
+            || rel_path.starts_with('/')
+            || Path::new(&rel_path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            return Err(format!("unsafe path '{}' in bundle manifest", rel_path));
+        }
+        result.push((rel_path, size_val, sha.to_string()));
+        pos = end_idx + 1;
+        if pos < bytes.len() {
+            if bytes[pos] != b',' {
+                return Err("expected ',' between bundle 'files' entries".into());
+            }
+            pos += 1;
+        }
+    }
+    Ok(result)
 }
 
 pub fn verify_bundle_dir(bundle_dir: &Path) -> Result<String, String> {
@@ -192,6 +367,41 @@ pub fn verify_bundle_dir(bundle_dir: &Path) -> Result<String, String> {
     if actual != sha {
         return Err(format!("bundle_sha256 mismatch: expected {}, got {}", actual, sha));
     }
+
+    // Fail-closed verification of every file in the bundle directory
+    let expected_files = parse_manifest_files(body)?;
+    let actual_files = collect_bundle_files(bundle_dir)?;
+
+    let mut expected_map = std::collections::BTreeMap::new();
+    for (rel, sz, digest) in &expected_files {
+        if expected_map.insert(rel.as_str(), (*sz, digest.as_str())).is_some() {
+            return Err(format!("duplicate file entry '{}' in bundle manifest", rel));
+        }
+    }
+    let mut actual_map = std::collections::BTreeMap::new();
+    for (rel, sz, digest) in &actual_files {
+        actual_map.insert(rel.as_str(), (*sz, digest.as_str()));
+    }
+
+    for (rel, (exp_sz, exp_sha)) in &expected_map {
+        match actual_map.get(rel) {
+            None => return Err(format!("missing bundle file '{}'", rel)),
+            Some((act_sz, act_sha)) => {
+                if act_sz != exp_sz || act_sha != exp_sha {
+                    return Err(format!(
+                        "tampered bundle file '{}': expected sha256 {} ({} bytes), found {} ({} bytes)",
+                        rel, exp_sha, exp_sz, act_sha, act_sz
+                    ));
+                }
+            }
+        }
+    }
+    for rel in actual_map.keys() {
+        if !expected_map.contains_key(rel) {
+            return Err(format!("unexpected unmanifested file '{}' in bundle", rel));
+        }
+    }
+
     Ok(sha.to_string())
 }
 
@@ -225,5 +435,53 @@ mod tests {
     #[test]
     fn verify_rejects_missing_dir() {
         assert!(verify_bundle_dir(&tmp_dir("missing_xyz")).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_tampered_deleted_and_injected_bundle_files() {
+        let dir = tmp_dir("fail_closed");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proofs")).unwrap();
+        fs::write(dir.join("model.vxl"), "fn main() -> int { return 0; }\n").unwrap();
+        fs::write(dir.join("proofs").join("Main.lean"), "theorem ok : True := by trivial\n").unwrap();
+
+        let cfg = BundleConfig {
+            name: "sci-audit".into(),
+            domain_filter: Some("stats".into()),
+            include_apptainer: true,
+        };
+        let s = generate_bundle(&dir, &cfg).unwrap();
+        assert!(s.files_written.contains(&"model.vxl".to_string()));
+        assert!(s.files_written.contains(&"proofs/Main.lean".to_string()));
+        assert!(s.files_written.contains(&"vexil.def".to_string()));
+        assert_eq!(verify_bundle_dir(&dir).unwrap(), s.bundle_sha256);
+
+        // 1. Tampering a staged .vxl file must fail closed
+        fs::write(dir.join("model.vxl"), "fn main() -> int { return 1; }\n").unwrap();
+        let err_tamper = verify_bundle_dir(&dir).unwrap_err();
+        assert!(err_tamper.contains("tampered bundle file 'model.vxl'"), "err={}", err_tamper);
+        fs::write(dir.join("model.vxl"), "fn main() -> int { return 0; }\n").unwrap();
+        assert!(verify_bundle_dir(&dir).is_ok());
+
+        // 2. Deleting a staged .lean file must fail closed
+        fs::remove_file(dir.join("proofs").join("Main.lean")).unwrap();
+        let err_del = verify_bundle_dir(&dir).unwrap_err();
+        assert!(err_del.contains("missing bundle file 'proofs/Main.lean'"), "err={}", err_del);
+        fs::write(dir.join("proofs").join("Main.lean"), "theorem ok : True := by trivial\n").unwrap();
+        assert!(verify_bundle_dir(&dir).is_ok());
+
+        // 3. Injecting an unexpected file must fail closed
+        fs::write(dir.join("rogue.txt"), "injected").unwrap();
+        let err_inj = verify_bundle_dir(&dir).unwrap_err();
+        assert!(err_inj.contains("unexpected unmanifested file 'rogue.txt'"), "err={}", err_inj);
+        fs::remove_file(dir.join("rogue.txt")).unwrap();
+        assert!(verify_bundle_dir(&dir).is_ok());
+
+        // 4. Tampering vexil.def must fail closed
+        fs::write(dir.join("vexil.def"), "Bootstrap: docker\n# tampered\n").unwrap();
+        let err_def = verify_bundle_dir(&dir).unwrap_err();
+        assert!(err_def.contains("tampered bundle file 'vexil.def'"), "err={}", err_def);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

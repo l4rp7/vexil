@@ -99,6 +99,36 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
+fn validate_cli_flags(
+    args: &[String],
+    allowed_val_flags: &[&str],
+    allowed_bool_flags: &[&str],
+) -> Result<(), String> {
+    let mut i = 2usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') && a != "-" {
+            if allowed_val_flags.contains(&a) {
+                if i + 1 >= args.len() {
+                    return Err(format!("flag `{}` requires a value", a));
+                }
+                i += 2;
+                continue;
+            }
+            if allowed_bool_flags.contains(&a) {
+                i += 1;
+                continue;
+            }
+            return Err(format!("unknown flag `{}`", a));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn try_load_cwd_manifest() -> Option<ProjectManifest> {
     let cwd = env::current_dir().ok()?;
     let mpath = find_manifest(&cwd)?;
@@ -541,6 +571,10 @@ fn main() {
             }
         }
         "check" => {
+            if let Err(e) = validate_cli_flags(&args, &[], &["--json", "--no-color"]) {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
             let json_mode = args.iter().any(|a| a == "--json");
             let (path, _) = match resolve_input_file(&args, true) {
                 Ok(v) => v,
@@ -917,6 +951,10 @@ fn main() {
             }
         }
         "paper-export" => {
+            if let Err(e) = validate_cli_flags(&args, &["--witness", "-o", "--lean"], &["--no-color"]) {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
             let vxl_path = match find_positional_file(&args) {
                 Some(p) => p,
                 None => { eprintln!("error: usage: vexil paper-export <file.vxl> --witness <witness.json> -o <out.md> [--lean <out.lean>]"); process::exit(1); }
@@ -926,6 +964,13 @@ fn main() {
                 None => { eprintln!("error: --witness <witness.json> is required"); process::exit(1); }
             };
             let out_md = flag_value(&args, "-o").unwrap_or("proof_appendix.md").to_string();
+            if out_md.to_ascii_lowercase().ends_with(".tex") {
+                eprintln!(
+                    "error: `vexil paper-export` emits Markdown only (refusing to write Markdown to `{}`); use `vexil preprint {} --format tex -o {}` for LaTeX output",
+                    out_md, witness_path, out_md
+                );
+                process::exit(1);
+            }
             let wtext = match fs::read_to_string(&witness_path) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("error reading {}: {}", witness_path, e); process::exit(1); }
@@ -1123,8 +1168,19 @@ fn main() {
         }
         "build" | "run" | "test" => {
             let subcmd = args[1].as_str();
+            if let Err(e) = validate_cli_flags(&args, &["--opt-policy", "--target", "-o"], &["--native", "--no-color"]) {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
             let policy_str = flag_value(&args, "--opt-policy").unwrap_or("learned");
-            let policy = if policy_str == "deterministic" { OptPolicyMode::Deterministic } else { OptPolicyMode::Learned };
+            let policy = match policy_str {
+                "deterministic" => OptPolicyMode::Deterministic,
+                "learned" => OptPolicyMode::Learned,
+                other => {
+                    eprintln!("error: unknown --opt-policy `{}` (expected `learned` or `deterministic`)", other);
+                    process::exit(1);
+                }
+            };
 
             if subcmd == "test" && find_positional_file(&args).is_none() {
                 if let Some(m) = try_load_cwd_manifest() {
@@ -1157,6 +1213,10 @@ fn main() {
                 .map(|s| s.to_string())
                 .or_else(|| manifest.as_ref().map(|m| m.target.clone()))
                 .unwrap_or_else(|| "native".to_string());
+            if !matches!(target.as_str(), "native" | "c" | "wasm" | "wasi" | "cdylib") {
+                eprintln!("error: unknown --target `{}` (expected one of: native, c, wasm, wasi, cdylib)", target);
+                process::exit(1);
+            }
             let march_native = args.iter().any(|a| a == "--native")
                 || manifest.as_ref().map(|m| m.native).unwrap_or(false);
 
