@@ -909,16 +909,56 @@ fn main() {
         }
         "lean-audit" => {
             if args.iter().any(|a| a == "--help" || a == "-h") {
-                println!("Usage: vexil lean-audit <file-or-dir>... [--json] [--strict]");
+                println!("Usage: vexil lean-audit <file-or-dir>... [--format text|json|sarif] [--json] [--sarif] [-o <out>] [--strict]");
                 println!("Zero-dependency, comment/string-aware Lean 4 trust-escape auditor.");
                 println!("Detects sorry/admit/sorryAx, custom axioms, and compiler escapes (native_decide, unsafe, implemented_by, extern, ofReduceBool, trustCompiler).");
+                println!("Pass `--format sarif` (optionally with `-o results.sarif`) to emit OASIS SARIF v2.1.0 for GitHub Code Scanning.");
                 process::exit(0);
             }
-            let json_out = args.iter().any(|a| a == "--json");
-            let strict = args.iter().any(|a| a == "--strict");
-            let targets: Vec<&String> = args[2..].iter().filter(|a| !a.starts_with('-')).collect();
+            let mut fmt_mode = "text";
+            let mut strict = false;
+            let mut out_path: Option<String> = None;
+            let mut targets: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => fmt_mode = "json",
+                    "--sarif" => fmt_mode = "sarif",
+                    "--strict" => strict = true,
+                    "--format" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("error: --format requires a value (text|json|sarif)");
+                            process::exit(1);
+                        }
+                        i += 1;
+                        match args[i].as_str() {
+                            "text" => fmt_mode = "text",
+                            "json" => fmt_mode = "json",
+                            "sarif" => fmt_mode = "sarif",
+                            other => {
+                                eprintln!("error: unsupported --format `{}` (expected text, json, or sarif)", other);
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    "-o" | "--out" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("error: {} requires an output file path", args[i]);
+                            process::exit(1);
+                        }
+                        i += 1;
+                        out_path = Some(args[i].clone());
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `vexil lean-audit`", other);
+                        process::exit(1);
+                    }
+                    path => targets.push(path.to_string()),
+                }
+                i += 1;
+            }
             if targets.is_empty() {
-                eprintln!("error: usage: vexil lean-audit <file-or-dir>... [--json] [--strict]");
+                eprintln!("error: usage: vexil lean-audit <file-or-dir>... [--format text|json|sarif] [--json] [--sarif] [-o <out>] [--strict]");
                 process::exit(1);
             }
             fn collect_lean_files(p: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -942,7 +982,7 @@ fn main() {
             }
             let t0 = std::time::Instant::now();
             let mut files = Vec::new();
-            for t in targets {
+            for t in &targets {
                 collect_lean_files(Path::new(t), &mut files);
             }
             let mut total_theorems = 0usize;
@@ -953,10 +993,11 @@ fn main() {
             let mut files_with_axioms = 0usize;
             let mut files_with_escapes = 0usize;
             let mut flagged_files: Vec<(String, usize, usize, usize)> = Vec::new();
+            let mut all_findings: Vec<preprint::LeanFinding> = Vec::new();
             for f in &files {
                 if let Ok(text) = fs::read_to_string(f) {
                     let fname = f.to_string_lossy().to_string();
-                    let a = preprint::audit_lean_source(&fname, &text);
+                    let (a, mut findings) = preprint::audit_lean_source_detailed(&fname, &text);
                     total_theorems += a.theorem_count;
                     total_sorry += a.sorry_count;
                     total_axioms += a.custom_axiom_count;
@@ -967,24 +1008,35 @@ fn main() {
                     if a.sorry_count > 0 || a.custom_axiom_count > 0 || a.unsound_escape_count > 0 {
                         flagged_files.push((fname, a.sorry_count, a.custom_axiom_count, a.unsound_escape_count));
                     }
+                    if fmt_mode == "sarif" {
+                        all_findings.append(&mut findings);
+                    }
                 }
             }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let clean_files = files.len().saturating_sub(flagged_files.len());
-            if json_out {
-                println!(
-                    "{{\"files_scanned\":{},\"clean_files\":{},\"flagged_files\":{},\"theorems\":{},\"sorry_hits\":{},\"files_with_sorry\":{},\"custom_axioms\":{},\"files_with_axioms\":{},\"unsound_escapes\":{},\"files_with_escapes\":{},\"elapsed_ms\":{:.2}}}",
+            let rendered = match fmt_mode {
+                "sarif" => preprint::format_lean_audit_sarif(&all_findings, env!("CARGO_PKG_VERSION")),
+                "json" => format!(
+                    "{{\"files_scanned\":{},\"clean_files\":{},\"flagged_files\":{},\"theorems\":{},\"sorry_hits\":{},\"files_with_sorry\":{},\"custom_axioms\":{},\"files_with_axioms\":{},\"unsound_escapes\":{},\"files_with_escapes\":{},\"elapsed_ms\":{:.2}}}\n",
                     files.len(), clean_files, flagged_files.len(), total_theorems,
                     total_sorry, files_with_sorry, total_axioms, files_with_axioms,
                     total_escapes, files_with_escapes, elapsed_ms
-                );
+                ),
+                _ => format!(
+                    "vexil lean-audit: {} files ({} clean, {} flagged) | {} theorems | {} sorry ({} files) | {} axioms ({} files) | {} escapes ({} files) | {:.2} ms\n",
+                    files.len(), clean_files, flagged_files.len(), total_theorems,
+                    total_sorry, files_with_sorry, total_axioms, files_with_axioms,
+                    total_escapes, files_with_escapes, elapsed_ms
+                ),
+            };
+            if let Some(ref op) = out_path {
+                if let Err(e) = fs::write(op, &rendered) {
+                    eprintln!("error writing {}: {}", op, e);
+                    process::exit(1);
+                }
             } else {
-                println!(
-                    "vexil lean-audit: {} files ({} clean, {} flagged) | {} theorems | {} sorry ({} files) | {} axioms ({} files) | {} escapes ({} files) | {:.2} ms",
-                    files.len(), clean_files, flagged_files.len(), total_theorems,
-                    total_sorry, files_with_sorry, total_axioms, files_with_axioms,
-                    total_escapes, files_with_escapes, elapsed_ms
-                );
+                print!("{}", rendered);
             }
             if strict && !flagged_files.is_empty() {
                 process::exit(1);

@@ -234,13 +234,24 @@ pub fn strip_lean_comments_and_strings(src: &str) -> String {
     out
 }
 
-pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanFinding {
+    pub file: String,
+    pub line: usize,
+    pub rule_id: &'static str,
+    pub token: String,
+    pub message: String,
+}
+
+pub fn audit_lean_source_detailed(filename: &str, text: &str) -> (LeanAudit, Vec<LeanFinding>) {
     let stripped = strip_lean_comments_and_strings(text);
     let mut theorem_count = 0usize;
     let mut sorry_count = 0usize;
     let mut custom_axiom_count = 0usize;
     let mut unsound_escape_count = 0usize;
-    for raw in stripped.lines() {
+    let mut findings = Vec::new();
+    for (line_idx, raw) in stripped.lines().enumerate() {
+        let line_no = line_idx + 1;
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -268,14 +279,40 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
             if tok == "axiom" {
                 // Only flag standalone `axiom` declarations/modifiers, not `Foo.axiom`
                 custom_axiom_count += 1;
+                findings.push(LeanFinding {
+                    file: filename.to_string(),
+                    line: line_no,
+                    rule_id: "VXL-LEAN-002",
+                    token: tok.to_string(),
+                    message: "Custom `axiom` declaration introduces an unverified assumption."
+                        .to_string(),
+                });
             } else if leaf == "sorry" || leaf == "admit" || leaf == "sorryAx" {
                 sorry_count += 1;
+                findings.push(LeanFinding {
+                    file: filename.to_string(),
+                    line: line_no,
+                    rule_id: "VXL-LEAN-001",
+                    token: tok.to_string(),
+                    message: format!(
+                        "Unproven proof placeholder `{}` bypasses Lean 4 verification.",
+                        tok
+                    ),
+                });
             } else if tok == "unsafe" {
                 // Ignore `aesop (add unsafe ...)` / `(erase unsafe ...)` tactic rule priorities;
                 // flag Lean declaration-level `unsafe` modifiers.
                 let is_tactic_priority = matches!(prev, Some("add") | Some("erase") | Some("unsafe"));
                 if !is_tactic_priority {
                     unsound_escape_count += 1;
+                    findings.push(LeanFinding {
+                        file: filename.to_string(),
+                        line: line_no,
+                        rule_id: "VXL-LEAN-003",
+                        token: tok.to_string(),
+                        message: "Trust/compiler escape `unsafe` bypasses the Lean 4 kernel."
+                            .to_string(),
+                    });
                 }
             } else if matches!(
                 leaf,
@@ -286,17 +323,137 @@ pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
                     | "trustCompiler"
             ) {
                 unsound_escape_count += 1;
+                findings.push(LeanFinding {
+                    file: filename.to_string(),
+                    line: line_no,
+                    rule_id: "VXL-LEAN-003",
+                    token: tok.to_string(),
+                    message: format!(
+                        "Trust/compiler escape `{}` bypasses the Lean 4 kernel.",
+                        tok
+                    ),
+                });
             }
         }
     }
-    LeanAudit {
+    let audit = LeanAudit {
         filename: filename.to_string(),
         sha256: sha256_hex(text.as_bytes()),
         theorem_count,
         sorry_count,
         custom_axiom_count,
         unsound_escape_count,
+    };
+    (audit, findings)
+}
+
+pub fn audit_lean_source(filename: &str, text: &str) -> LeanAudit {
+    audit_lean_source_detailed(filename, text).0
+}
+
+fn sarif_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
     }
+    out
+}
+
+fn normalize_sarif_uri(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    norm.strip_prefix("./").unwrap_or(&norm).to_string()
+}
+
+/// Format Lean 4 audit findings as OASIS SARIF v2.1.0 JSON for GitHub Code Scanning and CI.
+pub fn format_lean_audit_sarif(findings: &[LeanFinding], tool_version: &str) -> String {
+    let mut out = String::with_capacity(2048 + findings.len() * 256);
+    out.push_str("{\n");
+    out.push_str("  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n");
+    out.push_str("  \"version\": \"2.1.0\",\n");
+    out.push_str("  \"runs\": [\n");
+    out.push_str("    {\n");
+    out.push_str("      \"tool\": {\n");
+    out.push_str("        \"driver\": {\n");
+    out.push_str("          \"name\": \"vexil lean-audit\",\n");
+    out.push_str(&format!(
+        "          \"version\": \"{}\",\n",
+        sarif_json_escape(tool_version)
+    ));
+    out.push_str("          \"informationUri\": \"https://github.com/l4rp7/vexil\",\n");
+    out.push_str("          \"rules\": [\n");
+    out.push_str("            {\n");
+    out.push_str("              \"id\": \"VXL-LEAN-001\",\n");
+    out.push_str("              \"name\": \"LeanSorryPlaceholder\",\n");
+    out.push_str("              \"shortDescription\": { \"text\": \"Unproven sorry/admit/sorryAx placeholder\" },\n");
+    out.push_str("              \"defaultConfiguration\": { \"level\": \"error\" }\n");
+    out.push_str("            },\n");
+    out.push_str("            {\n");
+    out.push_str("              \"id\": \"VXL-LEAN-002\",\n");
+    out.push_str("              \"name\": \"LeanCustomAxiom\",\n");
+    out.push_str("              \"shortDescription\": { \"text\": \"Custom axiom declaration\" },\n");
+    out.push_str("              \"defaultConfiguration\": { \"level\": \"error\" }\n");
+    out.push_str("            },\n");
+    out.push_str("            {\n");
+    out.push_str("              \"id\": \"VXL-LEAN-003\",\n");
+    out.push_str("              \"name\": \"LeanUnsoundEscape\",\n");
+    out.push_str("              \"shortDescription\": { \"text\": \"Lean 4 kernel/compiler trust escape\" },\n");
+    out.push_str("              \"defaultConfiguration\": { \"level\": \"error\" }\n");
+    out.push_str("            }\n");
+    out.push_str("          ]\n");
+    out.push_str("        }\n");
+    out.push_str("      },\n");
+    if findings.is_empty() {
+        out.push_str("      \"results\": []\n");
+    } else {
+        out.push_str("      \"results\": [\n");
+        for (i, f) in findings.iter().enumerate() {
+            let uri = normalize_sarif_uri(&f.file);
+            out.push_str("        {\n");
+            out.push_str(&format!(
+                "          \"ruleId\": \"{}\",\n",
+                sarif_json_escape(f.rule_id)
+            ));
+            out.push_str("          \"level\": \"error\",\n");
+            out.push_str(&format!(
+                "          \"message\": {{ \"text\": \"{}\" }},\n",
+                sarif_json_escape(&f.message)
+            ));
+            out.push_str("          \"locations\": [\n");
+            out.push_str("            {\n");
+            out.push_str("              \"physicalLocation\": {\n");
+            out.push_str(&format!(
+                "                \"artifactLocation\": {{ \"uri\": \"{}\" }},\n",
+                sarif_json_escape(&uri)
+            ));
+            out.push_str(&format!(
+                "                \"region\": {{ \"startLine\": {} }}\n",
+                f.line
+            ));
+            out.push_str("              }\n");
+            out.push_str("            }\n");
+            out.push_str("          ]\n");
+            if i + 1 < findings.len() {
+                out.push_str("        },\n");
+            } else {
+                out.push_str("        }\n");
+            }
+        }
+        out.push_str("      ]\n");
+    }
+    out.push_str("    }\n");
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
 }
 
 fn latex_escape(s: &str) -> String {
@@ -1996,5 +2153,34 @@ unsafe def bad_u : Nat := 0
         assert!(validate_key_id("").is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lean_audit_detailed_line_numbers_and_sarif() {
+        let src = "/- multi-line comment\nsorry\n-/\n\naxiom magic : False\ntheorem t1 : True := by\n  sorry\ntheorem t2 : True := by\n  native_decide\n";
+        let (audit, findings) = audit_lean_source_detailed("./proofs/Demo.lean", src);
+        assert_eq!(audit.custom_axiom_count, 1);
+        assert_eq!(audit.sorry_count, 1);
+        assert_eq!(audit.unsound_escape_count, 1);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].rule_id, "VXL-LEAN-002");
+        assert_eq!(findings[0].line, 5);
+        assert_eq!(findings[1].rule_id, "VXL-LEAN-001");
+        assert_eq!(findings[1].line, 7);
+        assert_eq!(findings[2].rule_id, "VXL-LEAN-003");
+        assert_eq!(findings[2].line, 9);
+
+        let sarif = format_lean_audit_sarif(&findings, "4.4.5");
+        assert!(sarif.contains("\"version\": \"2.1.0\""));
+        assert!(sarif.contains("\"uri\": \"proofs/Demo.lean\""));
+        assert!(sarif.contains("\"startLine\": 5"));
+        assert!(sarif.contains("\"startLine\": 7"));
+        assert!(sarif.contains("\"startLine\": 9"));
+        assert!(sarif.contains("\"ruleId\": \"VXL-LEAN-001\""));
+        assert!(sarif.contains("\"ruleId\": \"VXL-LEAN-002\""));
+        assert!(sarif.contains("\"ruleId\": \"VXL-LEAN-003\""));
+
+        let empty_sarif = format_lean_audit_sarif(&[], "4.4.5");
+        assert!(empty_sarif.contains("\"results\": []"));
     }
 }
