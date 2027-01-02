@@ -673,15 +673,22 @@ fn main() {
         "preprint" => {
             if args.iter().any(|a| a == "--help" || a == "-h") {
                 println!("Usage:");
-                println!("  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--title <t>] [--author <a>] [--orcid <id>] [--format tex|md] [-o <out>] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR>]");
-                println!("  vexil preprint --check <paper.tex|paper.md> [--witness <witness.json> [--source <file.vxl>] [--lean <file.lean>]] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR>]");
+                println!("  vexil preprint <witness.json> [--source <file.vxl>] [--lean <file.lean>] [--title <t>] [--author <a>] [--orcid <id>] [--format tex|md] [-o <out>] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR> [--key-id <id>]] [--keyring-env <ENV_VAR>]");
+                println!("  vexil preprint --check <paper.tex|paper.md> [--witness <witness.json> [--source <file.vxl>] [--lean <file.lean>]] [--receipt-log <ledger.jsonl>] [--sign-key-env <ENV_VAR> [--key-id <id>]] [--keyring-env <ENV_VAR>]");
                 println!("");
                 println!("Note: Standalone `--check` checks accidental edits against the inline SHA-256 marker.");
                 println!("      Pass `--witness` to re-verify against vexil-kernel-1.2 and catch forged hashes.");
-                println!("      Pass `--receipt-log` (and optional `--sign-key-env`) to bind provenance to an external append-only hash-chained ledger.");
+                println!("      Pass `--receipt-log` (and optional `--sign-key-env` + `--key-id` / `--keyring-env` with `id=secret` pairs) to bind provenance to an external append-only hash-chained ledger with key rotation.");
                 process::exit(0);
             }
             let receipt_log_flag = flag_value(&args, "--receipt-log");
+            let key_id_flag = flag_value(&args, "--key-id");
+            if let Some(kid) = key_id_flag {
+                if let Err(e) = preprint::validate_key_id(kid) {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
             let sign_key_bytes: Option<Vec<u8>> = match flag_value(&args, "--sign-key-env") {
                 Some(var_name) => match std::env::var(var_name) {
                     Ok(v) if !v.is_empty() => Some(v.into_bytes()),
@@ -692,6 +699,42 @@ fn main() {
                 },
                 None => None,
             };
+            if key_id_flag.is_some() && sign_key_bytes.is_none() {
+                eprintln!("error: --key-id requires --sign-key-env");
+                process::exit(1);
+            }
+            let mut verify_keyring: Option<preprint::ProvenanceKeyring> = match flag_value(&args, "--keyring-env") {
+                Some(var_name) => match std::env::var(var_name) {
+                    Ok(v) if !v.trim().is_empty() => match preprint::ProvenanceKeyring::parse_env_str(&v) {
+                        Ok(kr) => Some(kr),
+                        Err(e) => {
+                            eprintln!("error: invalid --keyring-env `{}`: {}", var_name, e);
+                            process::exit(1);
+                        }
+                    },
+                    _ => {
+                        eprintln!("error: --keyring-env `{}` is not set or empty", var_name);
+                        process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            if let Some(ref k) = sign_key_bytes {
+                let kr = verify_keyring.get_or_insert_with(preprint::ProvenanceKeyring::default);
+                match key_id_flag {
+                    Some(kid) => {
+                        if let Err(e) = kr.add_named_key(kid, k) {
+                            eprintln!("error: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    None => {
+                        if kr.legacy_key.is_none() {
+                            kr.legacy_key = Some(k.clone());
+                        }
+                    }
+                }
+            }
             if let Some(check_path) = flag_value(&args, "--check") {
                 let text = match fs::read_to_string(&check_path) {
                     Ok(t) => t,
@@ -727,15 +770,24 @@ fn main() {
                                         process::exit(1);
                                     }
                                 };
-                                match preprint::verify_provenance_receipt(
+                                match preprint::verify_provenance_receipt_with_keyring(
                                     Path::new(log_str),
                                     &rep.witness_sha256,
                                     &sha,
-                                    sign_key_bytes.as_deref(),
+                                    verify_keyring.as_ref(),
                                 ) {
-                                    Ok(seq) => {
-                                        let signed = sign_key_bytes.is_some();
-                                        println!("{{\"valid\":true,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_verified\":{}}}", check_path, sha, seq, signed);
+                                    Ok(vr) => {
+                                        let signed = verify_keyring.as_ref().map(|kr| !kr.is_empty()).unwrap_or(false);
+                                        match vr.key_id {
+                                            Some(ref kid) => println!(
+                                                "{{\"valid\":true,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_verified\":{},\"key_id\":\"{}\"}}",
+                                                check_path, sha, vr.seq, signed, kid
+                                            ),
+                                            None => println!(
+                                                "{{\"valid\":true,\"mode\":\"provenance_verified\",\"file\":\"{}\",\"verified_block_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_verified\":{}}}",
+                                                check_path, sha, vr.seq, signed
+                                            ),
+                                        }
                                         process::exit(0);
                                     }
                                     Err(e) => {
@@ -797,7 +849,7 @@ fn main() {
                 &opts,
             ) {
                 Ok((doc, rep)) => {
-                    let receipt_seq = if let Some(log_str) = receipt_log_flag {
+                    let receipt_info = if let Some(log_str) = receipt_log_flag {
                         let (block_sha, _) = match preprint::verify_preprint_integrity(&doc) {
                             Ok(v) => v,
                             Err(e) => {
@@ -805,14 +857,16 @@ fn main() {
                                 process::exit(1);
                             }
                         };
-                        match preprint::append_provenance_receipt(
+                        match preprint::append_provenance_receipt_with_key_id(
                             Path::new(log_str),
                             &rep.witness_sha256,
                             &block_sha,
                             &rep.module_sha256,
                             sign_key_bytes.as_deref(),
+                            key_id_flag,
+                            verify_keyring.as_ref(),
                         ) {
-                            Ok(r) => Some(r.seq),
+                            Ok(r) => Some((r.seq, r.key_id)),
                             Err(e) => {
                                 eprintln!("error appending provenance receipt: {}", e);
                                 process::exit(1);
@@ -826,11 +880,17 @@ fn main() {
                             eprintln!("error writing {}: {}", out_path, e);
                             process::exit(1);
                         }
-                        if let Some(seq) = receipt_seq {
-                            println!(
-                                "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_signed\":{}}}",
-                                out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256, seq, sign_key_bytes.is_some()
-                            );
+                        if let Some((seq, kid)) = receipt_info {
+                            match kid {
+                                Some(ref k) => println!(
+                                    "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_signed\":{},\"key_id\":\"{}\"}}",
+                                    out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256, seq, sign_key_bytes.is_some(), k
+                                ),
+                                None => println!(
+                                    "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\",\"receipt_seq\":{},\"hmac_signed\":{}}}",
+                                    out_path, rep.kernel_version, rep.steps.len(), rep.witness_sha256, seq, sign_key_bytes.is_some()
+                                ),
+                            }
                         } else {
                             println!(
                                 "{{\"ok\":true,\"out\":\"{}\",\"kernel\":\"{}\",\"rules_checked\":{},\"witness_sha256\":\"{}\"}}",

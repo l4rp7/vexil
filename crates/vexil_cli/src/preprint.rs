@@ -1124,7 +1124,113 @@ pub struct ProvenanceReceipt {
     pub block_sha256: String,
     pub module_sha256: String,
     pub chain_sha256: String,
+    pub key_id: Option<String>,
     pub hmac_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReceipt {
+    pub seq: usize,
+    pub key_id: Option<String>,
+}
+
+/// Keyring for verifying rotated HMAC-SHA256 provenance receipts.
+/// Named keys match receipts carrying `"key_id":"<id>"`; `legacy_key` verifies
+/// pre-rotation receipts that omit `key_id` (v4.4.2-v4.4.5 compatibility).
+#[derive(Debug, Clone, Default)]
+pub struct ProvenanceKeyring {
+    pub named: Vec<(String, Vec<u8>)>,
+    pub legacy_key: Option<Vec<u8>>,
+}
+
+pub fn validate_key_id(key_id: &str) -> Result<(), String> {
+    if key_id.is_empty() || key_id.len() > 64 {
+        return Err("key_id must be 1..=64 ASCII characters".to_string());
+    }
+    if !key_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid key_id `{}`: allowed characters are [A-Za-z0-9._-]",
+            key_id
+        ));
+    }
+    Ok(())
+}
+
+impl ProvenanceKeyring {
+    pub fn is_empty(&self) -> bool {
+        self.named.is_empty() && self.legacy_key.is_none()
+    }
+
+    pub fn add_named_key(&mut self, key_id: &str, secret: &[u8]) -> Result<(), String> {
+        validate_key_id(key_id)?;
+        if secret.is_empty() {
+            return Err(format!("empty secret for key_id `{}`", key_id));
+        }
+        if let Some((_, existing)) = self.named.iter_mut().find(|(k, _)| k == key_id) {
+            if !constant_time_eq(existing.as_slice(), secret) {
+                return Err(format!(
+                    "conflicting secret provided for duplicate key_id `{}`",
+                    key_id
+                ));
+            }
+            return Ok(());
+        }
+        self.named.push((key_id.to_string(), secret.to_vec()));
+        Ok(())
+    }
+
+    /// Parse a keyring string containing `;`- or newline-separated `key_id=secret` entries.
+    pub fn parse_env_str(raw: &str) -> Result<Self, String> {
+        let mut kr = ProvenanceKeyring::default();
+        for segment in raw.split(|c| c == '\n' || c == ';') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (kid, secret) = trimmed.split_once('=').ok_or_else(|| {
+                "invalid keyring entry: expected `key_id=secret` separated by `;` or newlines"
+                    .to_string()
+            })?;
+            let kid = kid.trim();
+            validate_key_id(kid)?;
+            if secret.is_empty() {
+                return Err(format!("empty secret for key_id `{}` in keyring", kid));
+            }
+            if kr.named.iter().any(|(k, _)| k == kid) {
+                return Err(format!("duplicate key_id `{}` in keyring", kid));
+            }
+            kr.named.push((kid.to_string(), secret.as_bytes().to_vec()));
+        }
+        if kr.named.is_empty() {
+            return Err("keyring contains no `key_id=secret` entries".to_string());
+        }
+        Ok(kr)
+    }
+
+    fn lookup(&self, key_id: Option<&str>, seq: usize) -> Result<&[u8], String> {
+        match key_id {
+            Some(kid) => self
+                .named
+                .iter()
+                .find(|(k, _)| k == kid)
+                .map(|(_, v)| v.as_slice())
+                .ok_or_else(|| {
+                    format!(
+                        "receipt log seq {} signed with unknown key_id `{}` (not present in verification keyring)",
+                        seq, kid
+                    )
+                }),
+            None => self.legacy_key.as_deref().ok_or_else(|| {
+                format!(
+                    "receipt log seq {} has no `key_id` (legacy format) and no unnamed legacy key was provided via --sign-key-env",
+                    seq
+                )
+            }),
+        }
+    }
 }
 
 fn json_extract_str_field(line: &str, key: &str) -> Option<String> {
@@ -1157,9 +1263,19 @@ fn compute_chain_sha256(
     sha256_hex(payload.as_bytes())
 }
 
+fn compute_receipt_hmac(key: &[u8], chain_sha256: &str, key_id: Option<&str>) -> String {
+    match key_id {
+        Some(kid) => {
+            let msg = format!("{}|{}", kid, chain_sha256);
+            hmac_sha256_hex(key, msg.as_bytes())
+        }
+        None => hmac_sha256_hex(key, chain_sha256.as_bytes()),
+    }
+}
+
 fn parse_and_verify_ledger(
     log_path: &Path,
-    sign_key: Option<&[u8]>,
+    keyring: Option<&ProvenanceKeyring>,
 ) -> Result<Vec<ProvenanceReceipt>, String> {
     if !log_path.exists() {
         return Ok(Vec::new());
@@ -1168,6 +1284,7 @@ fn parse_and_verify_ledger(
         .map_err(|e| format!("failed to read receipt log `{}`: {}", log_path.display(), e))?;
     let mut entries = Vec::new();
     let mut expected_prev = "0".repeat(64);
+    let enforce_hmac = keyring.map(|kr| !kr.is_empty()).unwrap_or(false);
 
     for (idx, raw) in content.lines().enumerate() {
         let line = raw.trim();
@@ -1208,20 +1325,38 @@ fn parse_and_verify_ledger(
                 seq
             ));
         }
+        let key_id = json_extract_str_field(line, "key_id");
+        if let Some(ref kid) = key_id {
+            validate_key_id(kid).map_err(|e| format!("receipt log seq {}: {}", seq, e))?;
+        }
         let hmac_sha256 = json_extract_str_field(line, "hmac_sha256");
-        if let Some(key) = sign_key {
+        if key_id.is_some() && hmac_sha256.is_none() {
+            return Err(format!(
+                "receipt log seq {} declares `key_id` without `hmac_sha256`",
+                seq
+            ));
+        }
+        if enforce_hmac {
+            let kr = keyring.unwrap();
             let sig = hmac_sha256.as_deref().ok_or_else(|| {
                 format!(
-                    "receipt log seq {} is unsigned (missing `hmac_sha256`, required by --sign-key-env)",
+                    "receipt log seq {} is unsigned (missing `hmac_sha256`, required by verification key/keyring)",
                     seq
                 )
             })?;
-            let expected_sig = hmac_sha256_hex(key, chain_sha256.as_bytes());
+            let key = kr.lookup(key_id.as_deref(), seq)?;
+            let expected_sig = compute_receipt_hmac(key, &chain_sha256, key_id.as_deref());
             if !constant_time_eq(sig.as_bytes(), expected_sig.as_bytes()) {
-                return Err(format!(
-                    "receipt log seq {} failed HMAC-SHA256 signature verification",
-                    seq
-                ));
+                return Err(match key_id.as_deref() {
+                    Some(kid) => format!(
+                        "receipt log seq {} failed HMAC-SHA256 signature verification (key_id `{}`)",
+                        seq, kid
+                    ),
+                    None => format!(
+                        "receipt log seq {} failed HMAC-SHA256 signature verification",
+                        seq
+                    ),
+                });
             }
         }
         expected_prev = chain_sha256.clone();
@@ -1232,23 +1367,58 @@ fn parse_and_verify_ledger(
             block_sha256,
             module_sha256,
             chain_sha256,
+            key_id,
             hmac_sha256,
         });
     }
     Ok(entries)
 }
 
-/// Append a hash-chained provenance receipt (with optional HMAC-SHA256 signature)
-/// to an external JSONL ledger, verifying any existing chain before appending.
-pub fn append_provenance_receipt(
+/// Append a hash-chained provenance receipt (with optional HMAC-SHA256 signature
+/// and explicit `key_id` for rotated keyrings) to an external JSONL ledger,
+/// verifying any existing chain before appending.
+pub fn append_provenance_receipt_with_key_id(
     log_path: &Path,
     witness_sha256: &str,
     block_sha256: &str,
     module_sha256: &str,
     sign_key: Option<&[u8]>,
+    key_id: Option<&str>,
+    verify_keyring: Option<&ProvenanceKeyring>,
 ) -> Result<ProvenanceReceipt, String> {
     use std::io::Write;
-    let existing = parse_and_verify_ledger(log_path, sign_key)?;
+    if let Some(kid) = key_id {
+        validate_key_id(kid)?;
+        if sign_key.is_none() {
+            return Err("--key-id requires --sign-key-env".to_string());
+        }
+    }
+    let effective_keyring: Option<ProvenanceKeyring> = match (verify_keyring, sign_key) {
+        (Some(kr), Some(k)) => {
+            let mut merged = kr.clone();
+            match key_id {
+                Some(kid) => merged.add_named_key(kid, k)?,
+                None => {
+                    if merged.legacy_key.is_none() {
+                        merged.legacy_key = Some(k.to_vec());
+                    }
+                }
+            }
+            Some(merged)
+        }
+        (Some(kr), None) => Some(kr.clone()),
+        (None, Some(k)) => {
+            let mut kr = ProvenanceKeyring::default();
+            match key_id {
+                Some(kid) => kr.add_named_key(kid, k)?,
+                None => kr.legacy_key = Some(k.to_vec()),
+            }
+            Some(kr)
+        }
+        (None, None) => None,
+    };
+
+    let existing = parse_and_verify_ledger(log_path, effective_keyring.as_ref())?;
     let seq = existing.len() + 1;
     let prev_chain_sha256 = existing
         .last()
@@ -1261,14 +1431,18 @@ pub fn append_provenance_receipt(
         block_sha256,
         module_sha256,
     );
-    let hmac_sha256 = sign_key.map(|k| hmac_sha256_hex(k, chain_sha256.as_bytes()));
+    let hmac_sha256 = sign_key.map(|k| compute_receipt_hmac(k, &chain_sha256, key_id));
 
-    let line = match &hmac_sha256 {
-        Some(sig) => format!(
+    let line = match (&hmac_sha256, key_id) {
+        (Some(sig), Some(kid)) => format!(
+            "{{\"schema\":\"vexil.provenance_receipt.v1\",\"seq\":{},\"prev_chain_sha256\":\"{}\",\"witness_sha256\":\"{}\",\"block_sha256\":\"{}\",\"module_sha256\":\"{}\",\"chain_sha256\":\"{}\",\"key_id\":\"{}\",\"hmac_sha256\":\"{}\"}}\n",
+            seq, prev_chain_sha256, witness_sha256, block_sha256, module_sha256, chain_sha256, kid, sig
+        ),
+        (Some(sig), None) => format!(
             "{{\"schema\":\"vexil.provenance_receipt.v1\",\"seq\":{},\"prev_chain_sha256\":\"{}\",\"witness_sha256\":\"{}\",\"block_sha256\":\"{}\",\"module_sha256\":\"{}\",\"chain_sha256\":\"{}\",\"hmac_sha256\":\"{}\"}}\n",
             seq, prev_chain_sha256, witness_sha256, block_sha256, module_sha256, chain_sha256, sig
         ),
-        None => format!(
+        (None, _) => format!(
             "{{\"schema\":\"vexil.provenance_receipt.v1\",\"seq\":{},\"prev_chain_sha256\":\"{}\",\"witness_sha256\":\"{}\",\"block_sha256\":\"{}\",\"module_sha256\":\"{}\",\"chain_sha256\":\"{}\"}}\n",
             seq, prev_chain_sha256, witness_sha256, block_sha256, module_sha256, chain_sha256
         ),
@@ -1300,30 +1474,55 @@ pub fn append_provenance_receipt(
         block_sha256: block_sha256.to_string(),
         module_sha256: module_sha256.to_string(),
         chain_sha256,
+        key_id: key_id.map(|s| s.to_string()),
         hmac_sha256,
     })
 }
 
-/// Verify the entire append-only provenance ledger (hash chain + optional HMAC-SHA256)
-/// and confirm a matching `(witness_sha256, block_sha256)` entry exists.
-pub fn verify_provenance_receipt(
+/// Append a hash-chained provenance receipt (with optional HMAC-SHA256 signature)
+/// to an external JSONL ledger, verifying any existing chain before appending.
+#[allow(dead_code)]
+pub fn append_provenance_receipt(
     log_path: &Path,
     witness_sha256: &str,
     block_sha256: &str,
+    module_sha256: &str,
     sign_key: Option<&[u8]>,
-) -> Result<usize, String> {
+) -> Result<ProvenanceReceipt, String> {
+    append_provenance_receipt_with_key_id(
+        log_path,
+        witness_sha256,
+        block_sha256,
+        module_sha256,
+        sign_key,
+        None,
+        None,
+    )
+}
+
+/// Verify the entire append-only provenance ledger (hash chain + optional rotated HMAC-SHA256 keyring)
+/// and confirm a matching `(witness_sha256, block_sha256)` entry exists.
+pub fn verify_provenance_receipt_with_keyring(
+    log_path: &Path,
+    witness_sha256: &str,
+    block_sha256: &str,
+    keyring: Option<&ProvenanceKeyring>,
+) -> Result<VerifiedReceipt, String> {
     if !log_path.exists() {
         return Err(format!(
             "provenance receipt log `{}` does not exist",
             log_path.display()
         ));
     }
-    let entries = parse_and_verify_ledger(log_path, sign_key)?;
+    let entries = parse_and_verify_ledger(log_path, keyring)?;
     for e in entries.iter().rev() {
         if constant_time_eq(e.witness_sha256.as_bytes(), witness_sha256.as_bytes())
             && constant_time_eq(e.block_sha256.as_bytes(), block_sha256.as_bytes())
         {
-            return Ok(e.seq);
+            return Ok(VerifiedReceipt {
+                seq: e.seq,
+                key_id: e.key_id.clone(),
+            });
         }
     }
     Err(format!(
@@ -1332,6 +1531,23 @@ pub fn verify_provenance_receipt(
         witness_sha256,
         block_sha256
     ))
+}
+
+/// Verify the entire append-only provenance ledger (hash chain + optional HMAC-SHA256)
+/// and confirm a matching `(witness_sha256, block_sha256)` entry exists.
+#[allow(dead_code)]
+pub fn verify_provenance_receipt(
+    log_path: &Path,
+    witness_sha256: &str,
+    block_sha256: &str,
+    sign_key: Option<&[u8]>,
+) -> Result<usize, String> {
+    let kr = sign_key.map(|k| ProvenanceKeyring {
+        named: Vec::new(),
+        legacy_key: Some(k.to_vec()),
+    });
+    verify_provenance_receipt_with_keyring(log_path, witness_sha256, block_sha256, kr.as_ref())
+        .map(|v| v.seq)
 }
 
 #[cfg(test)]
@@ -1664,6 +1880,120 @@ unsafe def bad_u : Nat := 0
             assert!(err_legacy.contains("(9 terms)"), "err_legacy={}", err_legacy);
             assert!(!err_legacy.contains(placeholder), "err_legacy should diff against legacy expected: {}", err_legacy);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_provenance_key_id_rotation_and_keyring_verification() {
+        let dir = std::env::temp_dir().join(format!("vexil_kid_rot_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rotated.jsonl");
+
+        let w1 = "a".repeat(64);
+        let b1 = "b".repeat(64);
+        let m1 = "c".repeat(64);
+        let w2 = "d".repeat(64);
+        let b2 = "e".repeat(64);
+        let w3 = "1".repeat(64);
+        let b3 = "2".repeat(64);
+
+        let k_legacy = b"legacy-v445-secret";
+        let k1 = b"ci-signing-key-2026-q4";
+        let k2 = b"ci-signing-key-2027-q1";
+
+        // Seq 1: legacy v4.4.2-v4.4.5 receipt without key_id
+        let r1 = append_provenance_receipt(&log, &w1, &b1, &m1, Some(k_legacy)).unwrap();
+        assert_eq!(r1.seq, 1);
+        assert_eq!(r1.key_id, None);
+
+        // Build keyring containing legacy + k1 to rotate cleanly on seq 2
+        let mut kr1 = ProvenanceKeyring::parse_env_str("ci-2026-q4=ci-signing-key-2026-q4").unwrap();
+        kr1.legacy_key = Some(k_legacy.to_vec());
+        let r2 = append_provenance_receipt_with_key_id(
+            &log,
+            &w2,
+            &b2,
+            "",
+            Some(k1),
+            Some("ci-2026-q4"),
+            Some(&kr1),
+        )
+        .unwrap();
+        assert_eq!(r2.seq, 2);
+        assert_eq!(r2.key_id.as_deref(), Some("ci-2026-q4"));
+
+        // Rotate again to k2 for seq 3 using keyring with both old and new keys
+        let mut kr2 = ProvenanceKeyring::parse_env_str(
+            "ci-2026-q4=ci-signing-key-2026-q4;ci-2027-q1=ci-signing-key-2027-q1",
+        )
+        .unwrap();
+        kr2.legacy_key = Some(k_legacy.to_vec());
+        let r3 = append_provenance_receipt_with_key_id(
+            &log,
+            &w3,
+            &b3,
+            "",
+            Some(k2),
+            Some("ci-2027-q1"),
+            Some(&kr2),
+        )
+        .unwrap();
+        assert_eq!(r3.seq, 3);
+        assert_eq!(r3.key_id.as_deref(), Some("ci-2027-q1"));
+
+        // Verify all 3 historical entries with the rotated keyring
+        let v1 = verify_provenance_receipt_with_keyring(&log, &w1, &b1, Some(&kr2)).unwrap();
+        assert_eq!(v1, VerifiedReceipt { seq: 1, key_id: None });
+        let v2 = verify_provenance_receipt_with_keyring(&log, &w2, &b2, Some(&kr2)).unwrap();
+        assert_eq!(
+            v2,
+            VerifiedReceipt {
+                seq: 2,
+                key_id: Some("ci-2026-q4".to_string())
+            }
+        );
+        let v3 = verify_provenance_receipt_with_keyring(&log, &w3, &b3, Some(&kr2)).unwrap();
+        assert_eq!(
+            v3,
+            VerifiedReceipt {
+                seq: 3,
+                key_id: Some("ci-2027-q1".to_string())
+            }
+        );
+
+        // Missing old key in keyring must fail chain verification
+        let mut kr_missing_old =
+            ProvenanceKeyring::parse_env_str("ci-2027-q1=ci-signing-key-2027-q1").unwrap();
+        kr_missing_old.legacy_key = Some(k_legacy.to_vec());
+        let err_unknown =
+            verify_provenance_receipt_with_keyring(&log, &w3, &b3, Some(&kr_missing_old))
+                .unwrap_err();
+        assert!(err_unknown.contains("unknown key_id `ci-2026-q4`"), "err={}", err_unknown);
+
+        // Wrong secret for k2 must fail HMAC verification with key_id in message
+        let mut kr_bad_k2 = ProvenanceKeyring::parse_env_str(
+            "ci-2026-q4=ci-signing-key-2026-q4;ci-2027-q1=wrong-secret",
+        )
+        .unwrap();
+        kr_bad_k2.legacy_key = Some(k_legacy.to_vec());
+        let err_bad =
+            verify_provenance_receipt_with_keyring(&log, &w3, &b3, Some(&kr_bad_k2)).unwrap_err();
+        assert!(err_bad.contains("ci-2027-q1"), "err={}", err_bad);
+
+        // Tampering key_id in ledger JSONL (swapping ci-2027-q1 -> ci-2026-q4) must fail HMAC
+        let raw = fs::read_to_string(&log).unwrap();
+        let swapped = raw.replace("\"key_id\":\"ci-2027-q1\"", "\"key_id\":\"ci-2026-q4\"");
+        fs::write(&log, swapped).unwrap();
+        let err_swap =
+            verify_provenance_receipt_with_keyring(&log, &w3, &b3, Some(&kr2)).unwrap_err();
+        assert!(err_swap.contains("HMAC-SHA256"), "err={}", err_swap);
+
+        // Invalid key_id characters must be rejected
+        assert!(validate_key_id("bad key!").is_err());
+        assert!(validate_key_id("a|b").is_err());
+        assert!(validate_key_id("").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
