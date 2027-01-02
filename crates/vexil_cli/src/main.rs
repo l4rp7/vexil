@@ -6,6 +6,7 @@ mod mcp;
 mod mcp_v4;
 mod preprint;
 mod sidecar;
+mod self_update;
 mod wrap_bundle;
 
 use std::env;
@@ -33,6 +34,7 @@ USAGE:
   vexil sci-exec <ir> [--dry-run] [--compact | --receipt-mode full|compact]
   vexil wrap     [--bundle <dir>] [--domain <d>] [--name <n>] [--apptainer]
   vexil wrap-verify <bundle_dir>            (Verify SHA-256 integrity of a wrapped bundle)
+  vexil self-update [--check] [--version vX.Y.Z] (Opt-in SHA-256 verified update; zero background checks)
   vexil kernel-check <witness.json> [--source <file.vxl>]
   vexil cert-verify <cert.json> [--source <file.vxl>]
   vexil paper-export <file.vxl> --witness <witness.json> [-o <out.md>] [--lean <out.lean>]
@@ -492,6 +494,23 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("wrap error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "self-update" => {
+            if let Err(e) = validate_cli_flags(&args, &["--version"], &["--check", "--no-color"]) {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+            let opts = self_update::SelfUpdateOptions {
+                check_only: args.iter().any(|a| a == "--check"),
+                target_tag: flag_value(&args, "--version").map(|s| s.to_string()),
+            };
+            match self_update::run_self_update(&opts) {
+                Ok(msg) => println!("{}", msg),
+                Err(e) => {
+                    eprintln!("self-update error: {}", e);
                     process::exit(1);
                 }
             }

@@ -49,6 +49,8 @@ curl -fsSL https://raw.githubusercontent.com/l4rp7/vexil/main/install.sh | sh
 cargo install vexil_cli
 ```
 
+> **Updates & Privacy:** Vexil never phones home or checks for updates in the background. When you want to update a prebuilt binary, run `vexil self-update --check` or `vexil self-update` explicitly (verifies GitHub Release `.sha256` checksums fail-closed before replacing the binary).
+
 Prebuilt Windows (`x86_64`), macOS (`arm64` + `x86_64`), and static Linux (`x86_64-musl`) archives with `.sha256` checksums are attached to every [GitHub Release](https://github.com/l4rp7/vexil/releases).
 
 ### 2. Run a Verified Kernel & Tamper-Evident Bundle
